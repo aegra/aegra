@@ -553,10 +553,8 @@ class RedisSettings(EnvBase):
             _parse_sentinel_url(self.REDIS_URL)
         return self
 
-    # Replay buffer bounds (per run). Values-mode streams store the whole
-    # graph state per event, so both knobs must be sizable by the deployment.
-    # TTL default matches REPLAY_RETENTION_SECONDS in services/base_broker.py
-    # (drift pinned by test_broker_factory.py).
+    # Values-mode events hold the whole graph state, so deployments need
+    # control over replay bounds to fit their Redis memory budget.
     REDIS_REPLAY_TTL_SECONDS: int = Field(default=600, gt=0)
     REDIS_REPLAY_MAX_EVENTS: int = Field(default=10_000, gt=0)
 

@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import structlog
@@ -27,6 +27,7 @@ from aegra_api.config import CorsConfig, HttpConfig, get_config_dir, load_http_c
 from aegra_api.core.app_loader import load_custom_app
 from aegra_api.core.auth_deps import require_auth
 from aegra_api.core.auth_enforcement import apply_auth_enforcement
+from aegra_api.core.auth_middleware import get_auth_backend
 from aegra_api.core.database import db_manager
 from aegra_api.core.health import router as health_router
 from aegra_api.core.migrations import run_migrations_async
@@ -46,6 +47,8 @@ from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.lease_reaper import lease_reaper
 from aegra_api.services.run_preparation import get_default_durability
 from aegra_api.services.thread_ttl import get_thread_ttl_config, thread_ttl_sweeper
+from aegra_api.services.webhook_delivery import webhook_dispatcher
+from aegra_api.services.webhook_policy import get_webhook_settings
 from aegra_api.settings import settings
 from aegra_api.utils.setup_logging import setup_logging
 
@@ -88,6 +91,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan context manager for startup/shutdown"""
     # Resolve the durability default up front: an invalid value fails the boot, not every run.
     get_default_durability()
+    # Same for webhooks: a bad URL policy or an unset header variable fails the boot.
+    get_webhook_settings()
+    # A configured auth.path that cannot load must stop the boot; it never falls back to anonymous.
+    get_auth_backend()
 
     # Multi-pod K8s: set RUN_MIGRATIONS_ON_STARTUP=false + run `aegra db upgrade`
     # out-of-band. See docs/guides/deployment.mdx.
@@ -107,69 +114,67 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _log_connection_help(e)
         raise
 
-    # Observability
-    setup_observability()
+    # Each cleanup is registered once its step has started; they run in reverse start order
+    # on shutdown (ttl sweeper → cron → reaper → executor drains jobs → webhooks → broker → Redis → DB).
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(db_manager.close)
 
-    # Initialize LangGraph service
-    langgraph_service = get_langgraph_service()
-    await langgraph_service.initialize()
+        # Observability
+        setup_observability()
 
-    # Initialize Redis broker (if enabled)
-    if settings.redis.REDIS_BROKER_ENABLED:
-        try:
-            await redis_manager.initialize()
-        except (ConnectionError, OSError) as e:
-            logger.error(
-                "Cannot connect to Redis. "
-                "Set REDIS_BROKER_ENABLED=false for single-instance mode without Redis, "
-                "or ensure Redis is running at REDIS_URL.",
-                redis_url=settings.redis.REDIS_URL,
-                error=str(e),
+        # Initialize LangGraph service
+        langgraph_service = get_langgraph_service()
+        await langgraph_service.initialize()
+
+        # Initialize Redis broker (if enabled)
+        if settings.redis.REDIS_BROKER_ENABLED:
+            try:
+                await redis_manager.initialize()
+            except (ConnectionError, OSError) as e:
+                logger.error(
+                    "Cannot connect to Redis. "
+                    "Set REDIS_BROKER_ENABLED=false for single-instance mode without Redis, "
+                    "or ensure Redis is running at REDIS_URL.",
+                    redis_url=settings.redis.REDIS_URL,
+                    error=str(e),
+                )
+                raise
+            stack.push_async_callback(redis_manager.close)
+        else:
+            logger.warning(
+                "Running without Redis broker. Background runs have no crash recovery "
+                "or horizontal scaling. Set REDIS_BROKER_ENABLED=true and configure "
+                "REDIS_URL for production use.",
             )
-            raise
-    else:
-        logger.warning(
-            "Running without Redis broker. Background runs have no crash recovery "
-            "or horizontal scaling. Set REDIS_BROKER_ENABLED=true and configure "
-            "REDIS_URL for production use.",
-        )
 
-    # Start broker manager (cleanup task for in-memory, cancel listener for Redis)
-    await broker_manager.start()
+        # Start broker manager (cleanup task for in-memory, cancel listener for Redis)
+        await broker_manager.start()
+        stack.push_async_callback(broker_manager.stop)
 
-    # Start executor (spawns worker coroutines when Redis is enabled)
-    await executor.start()
+        # Registered before the executor so it drains after it: runs finalized while draining queue webhooks.
+        stack.push_async_callback(webhook_dispatcher.stop)
 
-    # Start lease reaper (recovers crashed worker runs, Redis mode only)
-    if settings.redis.REDIS_BROKER_ENABLED:
-        await lease_reaper.start()
+        # Start executor (spawns worker coroutines when Redis is enabled)
+        await executor.start()
+        stack.push_async_callback(executor.stop)
 
-    # Start cron scheduler (fires due cron jobs)
-    if settings.cron.CRON_ENABLED:
-        await cron_scheduler.start()
+        # Start lease reaper (recovers crashed worker runs, Redis mode only)
+        if settings.redis.REDIS_BROKER_ENABLED:
+            await lease_reaper.start()
+            stack.push_async_callback(lease_reaper.stop)
 
-    # Start thread TTL sweeper (deletes/compacts expired threads); resolving
-    # the config here also fails fast on an invalid retention policy.
-    if get_thread_ttl_config() is not None:
-        await thread_ttl_sweeper.start()
+        # Start cron scheduler (fires due cron jobs)
+        if settings.cron.CRON_ENABLED:
+            await cron_scheduler.start()
+            stack.push_async_callback(cron_scheduler.stop)
 
-    yield
+        # Start thread TTL sweeper (deletes/compacts expired threads); resolving
+        # the config here also fails fast on an invalid retention policy.
+        if get_thread_ttl_config() is not None:
+            await thread_ttl_sweeper.start()
+            stack.push_async_callback(thread_ttl_sweeper.stop)
 
-    # Shutdown order: ttl sweeper → cron → reaper → executor (drains jobs) → broker → Redis → DB
-    if get_thread_ttl_config() is not None:
-        await thread_ttl_sweeper.stop()
-    if settings.cron.CRON_ENABLED:
-        await cron_scheduler.stop()
-    if settings.redis.REDIS_BROKER_ENABLED:
-        await lease_reaper.stop()
-    await executor.stop()
-    await broker_manager.stop()
-
-    # Close Redis broker (if enabled)
-    if settings.redis.REDIS_BROKER_ENABLED:
-        await redis_manager.close()
-
-    await db_manager.close()
+        yield
 
 
 # Define core exception handlers

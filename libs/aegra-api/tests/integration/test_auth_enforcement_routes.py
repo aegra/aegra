@@ -292,15 +292,15 @@ def test_cron_create_keeps_value_mutation(client_metadata: dict[str, Any], monke
 
 
 @pytest.mark.parametrize(
-    ("body", "merge_fields"),
+    ("body", "merge_metadata"),
     [
         # The client sent no metadata, so the stamp merges onto the stored metadata instead of replacing it.
-        pytest.param({"enabled": False}, {"metadata"}, id="handler-only-metadata-merges"),
-        pytest.param({"metadata": {"team_id": "spoofed"}}, set(), id="handler-wins-over-the-clients-value"),
+        pytest.param({"enabled": False}, True, id="handler-only-metadata-merges"),
+        pytest.param({"metadata": {"team_id": "spoofed"}}, False, id="handler-wins-over-the-clients-value"),
     ],
 )
 def test_cron_update_keeps_value_mutation(
-    body: dict[str, Any], merge_fields: set[str], monkeypatch: pytest.MonkeyPatch
+    body: dict[str, Any], merge_metadata: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A crons.update handler injecting metadata in place must reach the stored cron."""
     auth = Auth()
@@ -327,7 +327,7 @@ def test_cron_update_keeps_value_mutation(
     assert response.status_code == 200, response.text
     request = service.update_cron.await_args.args[1]
     assert request.metadata == {"team_id": "team999"}
-    assert service.update_cron.await_args.kwargs["merge_fields"] == merge_fields
+    assert service.update_cron.await_args.kwargs["merge_metadata"] is merge_metadata
 
 
 def test_cron_create_authorizes_every_layer_of_its_chain(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -466,6 +466,39 @@ def test_cron_update_create_run_handler_sees_the_merged_run(monkeypatch: pytest.
         client.patch("/runs/crons/cron-1", json={"input": {"q": 2}})
 
     assert seen == [{**seen[0], "assistant_id": "agent", "input": {"q": 2}, "context": {"a": 1}, "thread_id": "t-1"}]
+
+
+def test_cron_update_handler_context_edit_reaches_neither_the_authorized_run_nor_the_cron(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Context comes from threads.create_run, so the run that handler authorizes is the run the cron keeps."""
+    auth = Auth()
+    seen: list[dict[str, Any]] = []
+
+    @auth.on.crons.update
+    async def add_context(ctx: Any, value: Any) -> None:
+        value["context"] = {**(value.get("context") or {}), "tier": "gold"}
+
+    @auth.on.threads.create_run
+    async def record(ctx: Any, value: Any) -> bool:
+        seen.append(dict(value))
+        return True
+
+    stored = SimpleNamespace(
+        assistant_id="agent", thread_id="t-1", payload={"input": {"q": 1}, "context": {"a": 1}}, enabled=True
+    )
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    update_cron = AsyncMock(side_effect=RuntimeError("stop after update"))
+    monkeypatch.setattr(CronService, "update_cron", update_cron)
+    app = _build_app(auth, monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.patch("/runs/crons/cron-1", json={"enabled": True})
+
+    assert seen[0]["context"] == {"a": 1}
+    call = update_cron.await_args
+    assert call is not None
+    assert call.args[1].context is None
 
 
 def test_store_get_handler_receives_parsed_namespace(monkeypatch: pytest.MonkeyPatch) -> None:

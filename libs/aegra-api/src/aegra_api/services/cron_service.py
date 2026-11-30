@@ -4,7 +4,6 @@ Handles CRUD operations on cron records and delegates run creation
 to the existing run preparation pipeline.
 """
 
-from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
@@ -310,12 +309,12 @@ class CronService:
         request: CronUpdate,
         user_identity: str,
         *,
-        merge_fields: Collection[str] = frozenset(),
+        merge_metadata: bool = False,
     ) -> CronResponse:
         """Update an existing cron job and return the updated ``CronResponse``.
 
-        ``merge_fields`` names dict fields an auth handler set without the client
-        sending them; those merge onto the stored value instead of replacing it.
+        ``merge_metadata`` means an auth handler set the metadata without the client
+        sending any, so it merges onto the stored metadata instead of replacing it.
         """
         # Before the row lock: the check can wait on DNS.
         await ensure_webhook_allowed(request.webhook)
@@ -352,14 +351,11 @@ class CronService:
 
         # Client-sent metadata replaces the stored dict (SDK behavior); handler-only metadata merges onto it.
         if request.metadata is not None:
-            stored_metadata = (cron.metadata_dict or {}) if "metadata" in merge_fields else {}
+            stored_metadata = (cron.metadata_dict or {}) if merge_metadata else {}
             values["metadata_dict"] = {**stored_metadata, **request.metadata}
 
         # Merge payload fields into existing payload
         new_payload = _build_payload(request)
-        for field in merge_fields:
-            if isinstance(new_payload.get(field), dict):
-                new_payload[field] = {**(existing_payload.get(field) or {}), **new_payload[field]}
         if new_payload:
             existing_payload.update(new_payload)
             values["payload"] = existing_payload

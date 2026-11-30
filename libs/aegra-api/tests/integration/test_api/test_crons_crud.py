@@ -876,10 +876,12 @@ _CREATE_BODY: dict[str, Any] = {
 
 
 class TestCreateKeepsHandlerEdits:
-    """A crons.create handler's edits must reach the request the service stores."""
+    """A crons.create handler's metadata edits must reach the stored request; its config and context edits must not."""
 
     @pytest.mark.parametrize("path", ["/runs/crons", "/threads/t-001/runs/crons"])
-    def test_in_place_edits_are_stored(self, client: TestClient, mock_cron_service: AsyncMock, path: str) -> None:
+    def test_in_place_metadata_is_stored_but_not_context(
+        self, client: TestClient, mock_cron_service: AsyncMock, path: str
+    ) -> None:
         mock_cron_service.create_cron.return_value = AsyncMock()
 
         with patch("aegra_api.api.crons.handle_event", side_effect=_stamp_in_place):
@@ -888,10 +890,10 @@ class TestCreateKeepsHandlerEdits:
         assert resp.status_code == 200, resp.text
         request = mock_cron_service.create_cron.await_args.args[0]
         assert request.metadata == {"client": "sent", "owner": "test-user"}
-        assert request.context == {"tier": "gold"}
+        assert request.context is None
 
     @pytest.mark.parametrize("path", ["/runs/crons", "/threads/t-001/runs/crons"])
-    def test_returned_edits_win_over_in_place_ones(
+    def test_returned_metadata_wins_over_in_place_edits_and_config_is_not_stored(
         self, client: TestClient, mock_cron_service: AsyncMock, path: str
     ) -> None:
         mock_cron_service.create_cron.return_value = AsyncMock()
@@ -902,7 +904,7 @@ class TestCreateKeepsHandlerEdits:
         assert resp.status_code == 200, resp.text
         request = mock_cron_service.create_cron.await_args.args[0]
         assert request.metadata == {"client": "sent", "team": "a"}
-        assert request.config == {"recursion_limit": 5, "tags": ["scheduled"]}
+        assert request.config == {"recursion_limit": 5}
 
     def test_no_handler_edit_leaves_the_request_as_sent(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
         mock_cron_service.create_cron.return_value = AsyncMock()
@@ -927,9 +929,11 @@ class TestCreateKeepsHandlerEdits:
 
 
 class TestUpdateKeepsHandlerEdits:
-    """A crons.update handler's edits must reach the service, marked when only the handler set them."""
+    """A crons.update handler's metadata edits must reach the service, marked when only the handler set them."""
 
-    def test_edits_join_the_fields_the_client_sent(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+    def test_metadata_edit_joins_the_metadata_the_client_sent(
+        self, client: TestClient, mock_cron_service: AsyncMock
+    ) -> None:
         mock_cron_service.update_cron.return_value = _cron_response()
 
         with patch("aegra_api.api.crons.handle_event", side_effect=_stamp_in_place):
@@ -940,10 +944,10 @@ class TestUpdateKeepsHandlerEdits:
         assert resp.status_code == 200, resp.text
         args = mock_cron_service.update_cron.await_args
         assert args.args[1].metadata == {"client": "sent", "owner": "test-user"}
-        assert args.args[1].context == {"region": "eu", "tier": "gold"}
-        assert args.kwargs["merge_fields"] == set()
+        assert args.args[1].context == {"region": "eu"}
+        assert args.kwargs["merge_metadata"] is False
 
-    def test_fields_only_the_handler_set_are_marked_for_merging(
+    def test_metadata_only_the_handler_set_is_marked_for_merging(
         self, client: TestClient, mock_cron_service: AsyncMock
     ) -> None:
         mock_cron_service.update_cron.return_value = _cron_response()
@@ -954,8 +958,8 @@ class TestUpdateKeepsHandlerEdits:
         assert resp.status_code == 200, resp.text
         args = mock_cron_service.update_cron.await_args
         assert args.args[1].metadata == {"owner": "test-user"}
-        assert args.args[1].context == {"tier": "gold"}
-        assert args.kwargs["merge_fields"] == {"metadata", "context"}
+        assert args.args[1].context is None
+        assert args.kwargs["merge_metadata"] is True
 
     def test_a_webhook_edit_is_not_applied(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
         mock_cron_service.update_cron.return_value = _cron_response()
@@ -966,7 +970,7 @@ class TestUpdateKeepsHandlerEdits:
         assert resp.status_code == 200, resp.text
         args = mock_cron_service.update_cron.await_args
         assert args.args[1].webhook == "https://client.example.com/cb"
-        assert args.kwargs["merge_fields"] == set()
+        assert args.kwargs["merge_metadata"] is False
 
     def test_no_handler_edit_marks_nothing(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
         mock_cron_service.update_cron.return_value = _cron_response()
@@ -976,4 +980,4 @@ class TestUpdateKeepsHandlerEdits:
         assert resp.status_code == 200, resp.text
         args = mock_cron_service.update_cron.await_args
         assert args.args[1].metadata is None
-        assert args.kwargs["merge_fields"] == set()
+        assert args.kwargs["merge_metadata"] is False

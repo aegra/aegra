@@ -48,8 +48,9 @@ from aegra_api.services.run_preparation import _authorize_assistant_read, _autho
 router = APIRouter(tags=["Crons"], dependencies=auth_dependency)
 logger = structlog.getLogger(__name__)
 
-# Fields a crons handler may stamp; the cron stores them and every firing reads config and context.
-_HANDLER_EDITABLE_FIELDS = ("metadata", "config", "context")
+# A crons handler stamps metadata only: config and context come from the threads.create_run
+# handler, which sees and authorizes exactly the run the cron fires.
+_HANDLER_EDITABLE_FIELDS = ("metadata",)
 
 
 async def _authorize_cron_create(
@@ -68,8 +69,8 @@ async def _authorize_cron_create(
     * thread-scoped create: ``crons.create`` → ``assistants.read`` → ``threads.read`` → ``threads.create_run``
     * stateless create:     ``crons.create`` → ``assistants.read`` → ``threads.search`` → ``threads.create_run``
 
-    The ``crons.create`` handler's edits to metadata, config, and context are
-    folded into ``request``, so the stored cron carries them.
+    The ``crons.create`` handler's metadata edits are folded into ``request``,
+    so the stored cron carries them.
     """
     cron_value: dict[str, object] = request.model_dump()
     if thread_id is not None:
@@ -193,7 +194,7 @@ async def update_cron(
         if field in request.model_fields_set:
             value[field] = getattr(request, field)
     filters = await handle_event(ctx, value)
-    merge_fields = apply_handler_edits(request, filters, value, _HANDLER_EDITABLE_FIELDS)
+    merge_metadata = "metadata" in apply_handler_edits(request, filters, value, _HANDLER_EDITABLE_FIELDS)
 
     cron = await service.get_owned_cron(cron_id, user.identity)
     patch_payload = _build_payload(request)
@@ -208,7 +209,7 @@ async def update_cron(
             thread_id=cron.thread_id,
         )
 
-    return await service.update_cron(cron_id, request, user.identity, merge_fields=merge_fields)
+    return await service.update_cron(cron_id, request, user.identity, merge_metadata=merge_metadata)
 
 
 # ---------------------------------------------------------------------------

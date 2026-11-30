@@ -229,7 +229,7 @@ Deletion is permanent. When a cron is bound to a thread and that thread is delet
 
 ## Authorization handlers
 
-A `crons.create` or `crons.update` handler can add to the cron's `metadata`, `config`, and `context`, either by mutating `value` in place or by returning those fields in a dict. The cron stores what the handler adds, and every firing runs with the stored `config` and `context`. `webhook` is not one of those fields: the cron keeps the URL the client sent, whatever the handler does with `value["webhook"]`.
+A `crons.create` or `crons.update` handler can add to the cron's `metadata`, either by mutating `value` in place or by returning `metadata` in a dict. The cron stores what the handler adds, so a `crons` handler filter on that metadata finds the cron in search, count and delete. The `config` and `context` every firing runs with come from the `threads.create_run` handler, which a cron create or update calls with the run the cron fires (see Limitations); a `crons` handler's edits to `config`, `context` and `webhook` are not applied, and the cron keeps the webhook URL the client sent.
 
 ```python
 @auth.on.crons.create
@@ -237,7 +237,7 @@ async def stamp_owner(ctx, value):
     value["metadata"] = {**(value.get("metadata") or {}), "owner": ctx.user.identity}
 ```
 
-On update, a field (`metadata`, `config`, or `context`) the client sends replaces the stored value and carries the handler's additions. A field only the handler sets merges onto the stored value, so `client.crons.update(cron_id, enabled=False)` keeps the cron's metadata.
+On update, metadata the client sends replaces the stored metadata and carries the handler's additions. Metadata only the handler sets merges onto the stored metadata, so `client.crons.update(cron_id, enabled=False)` keeps the cron's metadata.
 
 ## Limitations
 

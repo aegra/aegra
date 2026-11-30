@@ -70,6 +70,7 @@ async def sessions() -> AsyncIterator[SessionFactory]:
     """Hand out sessions on independent connections, or skip without a database."""
     engine = create_async_engine(settings.db.database_url)
     try:
+        cron_table = None
         try:
             async with engine.begin() as conn:
                 cron_table = await conn.scalar(text("SELECT to_regclass('public.crons')"))

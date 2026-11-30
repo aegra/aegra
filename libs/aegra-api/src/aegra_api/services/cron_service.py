@@ -32,6 +32,7 @@ from aegra_api.services.langgraph_service import LangGraphService, get_langgraph
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
+from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
 
 logger = structlog.getLogger(__name__)
 
@@ -349,10 +350,14 @@ class CronService:
         if request.enabled is not None:
             values["enabled"] = request.enabled
 
-        # Client-sent metadata replaces the stored dict (SDK behavior); handler-only metadata merges onto it.
+        # Client-sent metadata replaces the stored dict (SDK behavior). Handler-only metadata merges in the
+        # UPDATE itself: ``cron`` may still hold the route's read from before the row lock.
         if request.metadata is not None:
-            stored_metadata = (cron.metadata_dict or {}) if merge_metadata else {}
-            values["metadata_dict"] = {**stored_metadata, **request.metadata}
+            values["metadata_dict"] = (
+                jsonb_shallow_merge(CronORM.metadata_dict, jsonb_patch(request.metadata, "metadata_patch"))
+                if merge_metadata
+                else request.metadata
+            )
 
         # Merge payload fields into existing payload
         new_payload = _build_payload(request)

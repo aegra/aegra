@@ -399,19 +399,22 @@ class TestUpdateCronMergeMetadata:
         return mock_session.execute.await_args_list[0].args[0].compile().params
 
     @pytest.mark.asyncio
-    async def test_merges_handler_only_metadata_onto_the_stored_metadata(
+    async def test_merges_handler_only_metadata_in_the_update_statement(
         self,
         cron_service: CronService,
         mock_session: AsyncMock,
     ) -> None:
-        existing = _make_cron_orm(metadata_dict={"client": "kept"})
+        # The loaded row can predate the lock, so its metadata must not be written back.
+        existing = _make_cron_orm(metadata_dict={"client": "stale"})
         mock_session.scalar.side_effect = [existing, existing]
 
         await cron_service.update_cron(
             "cron-001", CronUpdate(metadata={"owner": "u"}), "test-user", merge_metadata=True
         )
 
-        assert self._update_params(mock_session)["metadata"] == {"client": "kept", "owner": "u"}
+        params = self._update_params(mock_session)
+        assert params["metadata_patch"] == {"owner": "u"}
+        assert "metadata" not in params
 
     @pytest.mark.asyncio
     async def test_replaces_metadata_the_client_sent(

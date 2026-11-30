@@ -229,7 +229,7 @@ Deletion is permanent. When a cron is bound to a thread and that thread is delet
 
 ## Authorization handlers
 
-A `crons.create` or `crons.update` handler can add to the cron's `metadata`, either by mutating `value` in place or by returning `metadata` in a dict. The cron stores what the handler adds, so a `crons` handler filter on that metadata finds the cron in search, count and delete. The `config` and `context` every firing runs with come from the `threads.create_run` handler, which a cron create or update calls with the run the cron fires (see Limitations); a `crons` handler's edits to `config`, `context` and `webhook` are not applied, and the cron keeps the webhook URL the client sent.
+A `crons.create` or `crons.update` handler can add to the cron's `metadata`, either by mutating `value` in place or by returning `metadata` in a dict. The cron stores what the handler adds, so a `crons` handler filter on that metadata finds the cron in search, count and delete. A `crons` handler's edits to `config`, `context` and `webhook` are not applied, and the cron keeps the webhook URL the client sent. To add `config` or `context` to a cron, return it from the `threads.create_run` handler, which a cron create or update calls with the run the cron fires (see Limitations).
 
 ```python
 @auth.on.crons.create

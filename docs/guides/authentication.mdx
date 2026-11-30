@@ -270,12 +270,12 @@ Handlers may also inject data by mutating `value` in place. Setting
 that metadata on the new thread. `@auth.on.crons.create` and
 `@auth.on.crons.update` handlers inject `metadata` the same way, and the cron
 stores it, so a `crons` filter on that metadata finds the cron. A cron handler's
-edits to `config`, `context` and `webhook` are not applied: the `config` and
-`context` every firing uses come from the `threads.create_run` handler, and the
-cron keeps the webhook URL the client sent. A thread or cron handler can also
-return the `metadata` it sets in a dict; the returned dict wins over an in-place
-edit. On cron update, metadata only the handler set merges onto the stored
-metadata instead of replacing it.
+edits to `config`, `context` and `webhook` are not applied. To add `config` or
+`context` to a cron, return it from the `threads.create_run` handler; the cron
+keeps the webhook URL the client sent. A thread or cron handler can also return
+the `metadata` it sets in a dict; the returned dict wins over an in-place edit.
+On cron update, metadata only the handler set merges onto the stored metadata
+instead of replacing it.
 
 <Note>
 Route-to-handler mapping lives in `core/auth_registry.py`. A route that is not

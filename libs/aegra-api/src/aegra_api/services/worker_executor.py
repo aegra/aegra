@@ -606,7 +606,8 @@ async def _done_key_set(client: Any, done_key: str) -> bool:
     """Whether the worker has set the run's done key; a Redis error reads as not yet."""
     try:
         return bool(await client.exists(done_key))
-    except RedisError:
+    except RedisError as exc:
+        logger.debug("Redis done-key check failed, falling back to the database", done_key=done_key, error=str(exc))
         return False
 
 

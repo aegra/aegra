@@ -582,7 +582,9 @@ class TestWorkerExecutorIsFinished:
         client = AsyncMock()
         client.exists = AsyncMock(side_effect=RedisConnectionError("redis down"))
 
-        assert await self._is_finished(client, "running") is False
+        with patch(f"{MODULE}.logger.debug") as mock_debug:
+            assert await self._is_finished(client, "running") is False
+        mock_debug.assert_called_once()
 
 
 # ------------------------------------------------------------------

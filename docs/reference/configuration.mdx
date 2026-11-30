@@ -436,7 +436,7 @@ The call runs in the background, so it never delays the response or the sweep, a
 
 Each deleted thread gets its own call, and calls for threads deleted together, such as one TTL sweep or one prune, run concurrently with no limit on how many. A function that calls out to another service should bound its own concurrent requests.
 
-A file path loads as a module of its own, separate from the same file imported elsewhere. A value that does not load, a function that is not `async`, or an unknown key under `hooks` stops the server at startup. This key is specific to Aegra.
+A file path loads as a module of its own, separate from the same file imported elsewhere. An empty `hooks` object or `"thread_deleted": null` sets no hook, the same as leaving `hooks` out. A value that does not load, a function that is not `async`, or an unknown key under `hooks` stops the server at startup. This key is specific to Aegra.
 
 ## Common configurations
 

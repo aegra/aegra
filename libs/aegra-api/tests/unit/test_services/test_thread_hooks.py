@@ -59,6 +59,14 @@ class TestLoadThreadDeletedHook:
 
         assert load_thread_deleted_hook() is None
 
+    @pytest.mark.parametrize("hooks", [{}, {"thread_deleted": None}])
+    def test_returns_none_for_empty_hooks_or_null_thread_deleted(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hooks: object
+    ) -> None:
+        _write_config(tmp_path, monkeypatch, hooks)
+
+        assert load_thread_deleted_hook() is None
+
     def test_loads_file_path_relative_to_config_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         config_dir = tmp_path / "config"
         config_dir.mkdir()

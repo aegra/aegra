@@ -447,6 +447,26 @@ async def test_cron_review_guards_reject_bad_http_requests(payload: dict[str, An
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_cron_create_and_update_reject_empty_timezone() -> None:
+    payload = {"assistant_id": "cron_example", "schedule": "0 9 * * *", "enabled": False, "input": {"messages": []}}
+    cron = await _create_cron_via_http({**payload, "timezone": "UTC"})
+    try:
+        status, body = await _post_json("/runs/crons", {**payload, "timezone": ""})
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            updated = await client.patch(f"/runs/crons/{cron['cron_id']}", json={"timezone": ""})
+
+        assert (status, updated.status_code) == (422, 422)
+        assert body["message"].startswith("Invalid timezone:")
+        assert updated.json()["message"].startswith("Invalid timezone:")
+        crons = await get_e2e_client().crons.search(assistant_id=cron["assistant_id"])
+        stored = next(row for row in crons if row["cron_id"] == cron["cron_id"])
+        assert stored["payload"]["timezone"] == "UTC"
+    finally:
+        await get_e2e_client().crons.delete(cron["cron_id"])
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_cron_with_timezone() -> None:
     """Create a cron with an IANA timezone; verify the timezone is stored in payload."""
     client = get_e2e_client()

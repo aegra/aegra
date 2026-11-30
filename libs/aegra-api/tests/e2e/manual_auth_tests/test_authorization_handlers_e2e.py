@@ -245,9 +245,9 @@ class TestAuthorizationMetadataInjection:
             paused = await client.crons.update(cron_id, enabled=False)
             assert paused["metadata"] == {"client": "sent", "team_id": "team777"}
 
-            # Metadata the client sends replaces the stored metadata and carries the stamp.
-            edited = await client.crons.update(cron_id, metadata={"client": "edited"})
-            assert edited["metadata"] == {"client": "edited", "team_id": "team777"}
+            # Metadata the client sends replaces the stored metadata, dropping "client", and carries the stamp.
+            edited = await client.crons.update(cron_id, metadata={"note": "edited"})
+            assert edited["metadata"] == {"note": "edited", "team_id": "team777"}
         finally:
             await client.crons.delete(cron_id)
 

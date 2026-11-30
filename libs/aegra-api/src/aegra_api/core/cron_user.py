@@ -22,7 +22,7 @@ CronUserResolver = Callable[[str], Awaitable[User | Mapping[str, Any] | None]]
 
 
 def load_cron_user_resolver() -> CronUserResolver | None:
-    """Return the async function ``auth.cron_user`` names, or None when it names none.
+    """Return the async function ``auth.cron_user`` names, or None when the key is absent.
 
     Raises instead of falling back, so a server whose resolver does not load stops
     at startup rather than firing crons as the bare scheduler user.
@@ -36,7 +36,7 @@ def load_cron_user_resolver() -> CronUserResolver | None:
     """
     auth_config = load_auth_config()
     path = auth_config.get("cron_user") if auth_config else None
-    if not path:
+    if path is None:
         return None
 
     target, name = split_import_path(path)

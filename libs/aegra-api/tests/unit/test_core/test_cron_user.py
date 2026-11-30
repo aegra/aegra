@@ -93,6 +93,14 @@ def test_rejects_a_path_without_a_variable_name(tmp_path: Path, monkeypatch: pyt
         load_cron_user_resolver()
 
 
+def test_rejects_an_empty_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write_config(tmp_path, {"path": "./deploy_auth.py:auth", "cron_user": ""})
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ValueError, match="missing ':'"):
+        load_cron_user_resolver()
+
+
 def test_rejects_a_missing_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_config(tmp_path, {"cron_user": "./missing.py:cron_user"})
     monkeypatch.chdir(tmp_path)

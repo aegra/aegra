@@ -313,6 +313,8 @@ def load_auth_config() -> AuthConfig | None:
         )
     if "path" in auth_config and not isinstance(auth_config["path"], str):
         raise ConfigError("'auth.path' must be a string such as './auth.py:auth'")
+    if "cron_user" in auth_config and not isinstance(auth_config["cron_user"], str):
+        raise ConfigError("'auth.cron_user' must be a string such as './auth.py:cron_user'")
     if ignored := sorted(_UNSUPPORTED_AUTH_KEYS & set(auth_config)):
         logger.warning(f"auth keys {ignored} are not supported by Aegra and have no effect")
 

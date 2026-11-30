@@ -14,6 +14,7 @@ Per-request invocation is handled by ``invoke_factory()`` with the appropriate
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import inspect
 import typing
@@ -290,7 +291,8 @@ def validate_context(context: dict[str, Any] | None, graph_id: str) -> None:
         return
 
     try:
-        _instantiate_context(context, ctx_type)
+        # Validate a copy: a mode="before" validator may mutate its input, and this result is discarded.
+        _instantiate_context(copy.deepcopy(context), ctx_type)
     # Rejections are ValueErrors (ValidationError included). Anything else, a validator's
     # TypeError too, is the server's fault and must stay a 500 rather than echo its message.
     except ValueError as exc:

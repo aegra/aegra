@@ -15,7 +15,7 @@ from langgraph_sdk.runtime import (
     _ExecutionRuntime,
     _ReadRuntime,
 )
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 from structlog.testing import capture_logs
 
 from aegra_api.services.graph_factory import (
@@ -732,6 +732,25 @@ class TestValidateContext:
 
         with pytest.raises(TypeError, match="post-init bug"):
             validate_context({"value": 1}, "g")
+
+    def test_validation_leaves_the_context_untouched(self) -> None:
+        """The validated context is what gets persisted and run, so a mutating validator must only see a copy."""
+
+        class _LegacyCtx(BaseModel):
+            value: int
+
+            @model_validator(mode="before")
+            @classmethod
+            def _rename(cls, data: dict[str, Any]) -> dict[str, Any]:
+                return {"value": data.pop("legacy")}
+
+        _FACTORY_CONTEXT_TYPES["g"] = _LegacyCtx
+        context = {"legacy": 3, "nested": {"kept": True}}
+
+        validate_context(context, "g")
+
+        assert context == {"legacy": 3, "nested": {"kept": True}}
+        assert coerce_context(context, "g").value == 3
 
     def test_wrong_type_names_the_offending_field(self) -> None:
         _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx

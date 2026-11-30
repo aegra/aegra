@@ -12,6 +12,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.config import JsonDict
 
 from aegra_api.utils.status_compat import validate_run_status
 
@@ -76,6 +77,14 @@ class RunCreate(BaseModel):
     multitask_strategy: str | None = Field(
         None,
         description="Strategy for handling concurrent runs on same thread: 'reject', 'interrupt', 'rollback', or 'enqueue'.",
+    )
+    webhook: str | None = Field(
+        None,
+        description=(
+            "Absolute http(s) URL that receives a POST with the run, its final values and any error once the run "
+            "reaches a terminal status. Must pass the server's webhooks.url policy; a URL the server will not call "
+            "returns 422."
+        ),
     )
 
     # Human-in-the-loop fields (core HITL functionality)
@@ -222,6 +231,34 @@ class Run(BaseModel):
         if not isinstance(v, str):
             raise ValueError(f"Status must be a string, got {type(v)}")
         return validate_run_status(v)
+
+
+def _drop_required(schema: JsonDict) -> None:
+    schema.pop("required", None)
+
+
+class RunListItem(Run):
+    """A run in the thread runs list. With `select`, only the selected fields are present."""
+
+    # Schema only: a `select` row omits fields Run requires, so strict generated clients would reject it.
+    model_config = ConfigDict(from_attributes=True, json_schema_extra=_drop_required)
+
+
+# Every Run field; a drift test keeps this in step with the model.
+RunSelectField = Literal[
+    "run_id",
+    "thread_id",
+    "assistant_id",
+    "status",
+    "input",
+    "output",
+    "error_message",
+    "config",
+    "context",
+    "user_id",
+    "created_at",
+    "updated_at",
+]
 
 
 class RunStatus(BaseModel):

@@ -246,8 +246,6 @@ async def test_lifespan_fails_on_default_graph_id_that_names_no_graph(
     Resolution happens before migrations or the database connection, so the
     error is the config's, not a downstream symptom of it.
     """
-    import aegra_api.main as main_module
-
     monkeypatch.chdir(tmp_path)
     (tmp_path / "aegra.json").write_text(
         json.dumps(

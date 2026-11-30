@@ -1,4 +1,6 @@
 import json
+from collections.abc import AsyncIterator
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
@@ -46,17 +48,21 @@ def _thread_row():
 
 
 @pytest.fixture()
-def client() -> TestClient:
+def client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     # Build app with threads router only
     app = create_test_app(include_runs=False, include_threads=True)
 
     # Provide a DummySession that returns a thread row for scalar()
     class Session(DummySessionBase):
-        async def scalar(self, _stmt):
+        async def scalar(self, _stmt: Any) -> DummyThread:
             return _thread_row()
 
-    # Override the ORM get_session dependency
+    # Override the ORM get_session dependency (still used by POST /threads)
     app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+
+    # History endpoints use _get_session_maker rather than Depends(get_session),
+    # so patch the session-maker entry point directly.
+    monkeypatch.setattr("aegra_api.api.threads._get_session_maker", lambda: Session)
 
     return make_client(app)
 
@@ -190,6 +196,35 @@ def test_get_history_basic(client: TestClient, mock_langgraph):
         assert s["checkpoint"]["checkpoint_ns"] == "nsB"
 
 
+def test_history_metadata_reaches_langgraph_as_filter(client: TestClient) -> None:
+    """A metadata filter (the SDK's getHistory({metadata})) reaches LangGraph as `filter`."""
+    filters: list[dict[str, Any] | None] = []
+
+    class SignatureAgent(FakeAgent):
+        # Pregel.aget_state_history's keyword-only signature, with no **kwargs:
+        # an argument LangGraph doesn't take fails here as it does in a real graph.
+        async def aget_state_history(  # type: ignore[override]
+            self,
+            config: dict[str, Any],
+            *,
+            filter: dict[str, Any] | None = None,
+            before: dict[str, Any] | None = None,
+            limit: int | None = None,
+        ) -> AsyncIterator[Any]:
+            filters.append(filter)
+            return
+            yield  # intentional — presence of `yield` makes this an async generator
+
+    with patch_langgraph_service(agent=SignatureAgent(snapshots=[])):
+        thread_id = _ensure_thread(client)
+        post = client.post(f"/threads/{thread_id}/history", json={"limit": 1, "metadata": {"step": 2}})
+        get = client.get(f"/threads/{thread_id}/history", params={"metadata": json.dumps({"step": 3})})
+
+    assert post.status_code == 200, post.text
+    assert get.status_code == 200, get.text
+    assert filters == [{"step": 2}, {"step": 3}]
+
+
 def test_history_invalid_limit(client: TestClient, mock_langgraph):
     thread_id = _ensure_thread(client)
 
@@ -290,3 +325,39 @@ class TestBeforeParameterFormats:
 
         assert len(captured) == 1
         assert captured[0] is None
+
+
+def test_post_history_session_released_before_state_history_iterates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for #517: the thread-lookup session must close before aget_state_history runs."""
+    app = create_test_app(include_runs=False, include_threads=True)
+    session_closed: list[bool] = []
+
+    class Session(DummySessionBase):
+        async def scalar(self, _stmt: Any) -> DummyThread:
+            return _thread_row()
+
+        async def __aexit__(self, *_exc_info: object) -> bool:
+            session_closed.append(True)
+            return False
+
+    app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+    monkeypatch.setattr("aegra_api.api.threads._get_session_maker", lambda: Session)
+
+    class AssertingAgent(FakeAgent):
+        async def aget_state_history(self, config: dict[str, Any], **kwargs: Any) -> AsyncIterator[Any]:
+            if not session_closed:
+                raise AssertionError("thread-lookup session still open when aget_state_history started")
+            async for snapshot in super().aget_state_history(config, **kwargs):
+                yield snapshot
+
+    client = make_client(app)
+    thread_id = _ensure_thread(client)
+    session_closed.clear()
+    agent = AssertingAgent([make_snapshot({"messages": ["hello"]}, {"configurable": {"checkpoint_id": "cp_1"}})])
+
+    with patch_langgraph_service(agent=agent):
+        resp = client.post(f"/threads/{thread_id}/history", json={"limit": 10})
+
+    assert resp.status_code == 200, resp.text
+    assert session_closed, "session was never released"
+    assert len(resp.json()) == 1

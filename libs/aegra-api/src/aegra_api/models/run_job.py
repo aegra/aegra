@@ -33,6 +33,10 @@ class RunIdentity(BaseModel):
     # Run-row columns the completion webhook reports; carried here because stateless
     # cleanup can delete the row before the webhook is built.
     assistant_id: str | None = None
+    """Which assistant's configuration the run executes with.
+
+    ``None`` when the run's assistant row is gone (the column is nullable).
+    """
     created_at: datetime | None = None
 
 

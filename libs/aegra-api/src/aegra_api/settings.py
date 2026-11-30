@@ -552,6 +552,9 @@ class RedisSettings(EnvBase):
     # Non-negative retries after the initial attempt (up to 4 calls total) on
     # connection and timeout errors, with exponential backoff 50ms..1s.
     REDIS_RETRY_ATTEMPTS: int = Field(default=3, ge=0)
+    # Connect and read timeout (seconds) for each sentinel query, so one unresponsive sentinel
+    # cannot stall master discovery before the others are asked.
+    REDIS_SENTINEL_SOCKET_TIMEOUT: float = Field(default=5.0, gt=0)
 
     @property
     def sentinel(self) -> SentinelConfig | None:

@@ -101,6 +101,8 @@ class RedisManager:
         the master.
         """
         sentinel_kwargs = self._connection_kwargs()
+        sentinel_kwargs["socket_connect_timeout"] = settings.redis.REDIS_SENTINEL_SOCKET_TIMEOUT
+        sentinel_kwargs["socket_timeout"] = settings.redis.REDIS_SENTINEL_SOCKET_TIMEOUT
         if config.sentinel_username is not None:
             sentinel_kwargs["username"] = config.sentinel_username
         if config.sentinel_password is not None:

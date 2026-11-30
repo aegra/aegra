@@ -1,5 +1,6 @@
 """Unit tests for RedisManager"""
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -7,6 +8,7 @@ import redis.asyncio as aioredis
 from redis.asyncio.connection import SSLConnection
 from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import (
+    MasterNotFoundError,
     Sentinel,
     SentinelConnectionPool,
     SentinelManagedConnection,
@@ -426,6 +428,55 @@ class TestRedisManagerSentinel:
         assert blocking_conn.retry_on_error == []
         assert blocking_conn.db == 1
         assert manager._pool.make_connection().retry.get_retries() == settings.redis.REDIS_RETRY_ATTEMPTS
+
+    @pytest.mark.asyncio
+    async def test_sentinel_queries_are_bounded_by_the_sentinel_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Discovery asks sentinels in turn, so each query needs a deadline; the data-node hop is untouched."""
+        self._use_sentinel_url(monkeypatch, "redis+sentinel://a.example:26379/mymaster")
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SENTINEL_SOCKET_TIMEOUT", 2.5)
+        manager = RedisManager()
+        config = redis_manager_module.settings.redis.sentinel
+        assert config is not None
+
+        manager._connect_sentinel(config)
+
+        assert manager._sentinel is not None
+        sentinel_conn = manager._sentinel.sentinels[0].connection_pool.make_connection()
+        assert sentinel_conn.socket_connect_timeout == 2.5
+        assert sentinel_conn.socket_timeout == 2.5
+        assert manager._pool is not None
+        assert manager._pool.connection_kwargs.get("socket_timeout") is None
+
+    @pytest.mark.asyncio
+    async def test_an_unresponsive_sentinel_does_not_hang_discovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A sentinel that accepts the connection and never replies must time out, not stall startup."""
+        accepted: list[asyncio.StreamWriter] = []
+
+        async def _never_reply(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            accepted.append(writer)
+
+        server = await asyncio.start_server(_never_reply, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            self._use_sentinel_url(monkeypatch, f"redis+sentinel://127.0.0.1:{port}/mymaster")
+            monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SENTINEL_SOCKET_TIMEOUT", 0.2)
+            monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_RETRY_ATTEMPTS", 0)
+            manager = RedisManager()
+            config = redis_manager_module.settings.redis.sentinel
+            assert config is not None
+            manager._connect_sentinel(config)
+            assert manager._sentinel is not None
+
+            with pytest.raises(MasterNotFoundError):
+                await asyncio.wait_for(manager._sentinel.discover_master("mymaster"), timeout=5)
+
+            assert accepted, "the sentinel was never reached, so the timeout was not what ended discovery"
+            await manager.close()
+        finally:
+            for writer in accepted:
+                writer.close()
+            server.close()
+            await server.wait_closed()
 
     @pytest.mark.asyncio
     async def test_close_disposes_sentinel_clients(self) -> None:

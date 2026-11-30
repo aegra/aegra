@@ -150,6 +150,8 @@ redis+sentinel://[username:password@]host[:port][,host[:port]...]/<master_name>[
 | userinfo | Credentials for the **data nodes**, exactly as in a plain `redis://` URL |
 | `sentinel_username` / `sentinel_password` | Credentials for the **sentinels**, which usually differ from the data nodes' |
 
+`REDIS_SENTINEL_SOCKET_TIMEOUT` (default `5` seconds) bounds the connect and the read of each sentinel query. Sentinels are asked one after another, so without it a sentinel that accepts the connection and then stops answering would stall discovery before the healthy ones were asked. It applies per attempt, and `REDIS_RETRY_ATTEMPTS` applies to sentinel queries too.
+
 Sentinel is opt-in and changes nothing else: a `redis://` or `rediss://` URL takes the direct path as before. A malformed sentinel URL is rejected at startup rather than at the first connection.
 
 #### TLS

@@ -24,6 +24,7 @@ from aegra_api.services.thread_hooks import (
     thread_deleted_event,
     thread_hook_dispatcher,
 )
+from aegra_api.settings import settings
 
 _HOOK_SOURCE = "async def on_thread_deleted(event):\n    pass\n\ndef sync_hook(event):\n    pass\n\nvalue = 1\n"
 
@@ -59,8 +60,15 @@ class TestLoadThreadDeletedHook:
         assert load_thread_deleted_hook() is None
 
     def test_loads_file_path_relative_to_config_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        (tmp_path / "hooks.py").write_text(_HOOK_SOURCE)
-        _write_config(tmp_path, monkeypatch, {"thread_deleted": "./hooks.py:on_thread_deleted"})
+        config_dir = tmp_path / "config"
+        config_dir.mkdir()
+        (config_dir / "hooks.py").write_text(_HOOK_SOURCE)
+        config = config_dir / "aegra.json"
+        config.write_text(json.dumps({"graphs": {}, "hooks": {"thread_deleted": "./hooks.py:on_thread_deleted"}}))
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.setattr(settings.app, "AEGRA_CONFIG", str(config))
+        monkeypatch.chdir(elsewhere)
 
         hook = load_thread_deleted_hook()
 

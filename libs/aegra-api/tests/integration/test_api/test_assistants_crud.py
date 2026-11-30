@@ -1,6 +1,7 @@
 """Integration tests for assistants CRUD operations"""
 
 import secrets
+from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
 
@@ -90,8 +91,11 @@ class TestCreateAssistant:
         assert data["graph_id"] == "test-graph"
         mock_assistant_service.create_assistant.assert_called_once()
 
-    def test_create_assistant_without_graph_id(self, client: TestClient, mock_assistant_service: MagicMock) -> None:
-        """graph_id may be omitted: the request boundary no longer rejects it.
+    @pytest.mark.parametrize("body", [{"name": "Test Assistant"}, {"name": "Test Assistant", "graph_id": None}])
+    def test_create_assistant_without_graph_id(
+        self, client: TestClient, mock_assistant_service: MagicMock, body: dict[str, Any]
+    ) -> None:
+        """graph_id may be omitted, or sent as null as the SDK does: the request boundary rejects neither.
 
         Which graph it resolves to is the service's business; the API layer only
         has to let the create through.
@@ -99,7 +103,7 @@ class TestCreateAssistant:
         assistant = make_assistant()
         mock_assistant_service.create_assistant.return_value = assistant
 
-        resp = client.post("/assistants", json={"name": "Test Assistant"})
+        resp = client.post("/assistants", json=body)
 
         assert resp.status_code == 200
         assert mock_assistant_service.create_assistant.call_args.args[0].graph_id is None

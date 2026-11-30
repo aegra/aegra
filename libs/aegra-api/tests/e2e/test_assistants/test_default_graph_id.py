@@ -17,9 +17,10 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
+from httpx import HTTPStatusError
 
 from aegra_api.settings import settings
-from tests.e2e._utils import elog
+from tests.e2e._utils import elog, get_e2e_client
 
 
 @pytest.fixture
@@ -45,6 +46,21 @@ async def test_create_without_graph_id_is_rejected_naming_the_graphs(http_client
     # Naming the real registered graphs is the part that makes this actionable,
     # and the part a mocked service cannot prove.
     assert "agent" in message
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_sdk_create_with_graph_id_none_reaches_the_default_rule() -> None:
+    """The SDK always sends ``graph_id``; passing ``None`` sends null, which resolves like an omission."""
+    client = get_e2e_client()
+
+    with pytest.raises(HTTPStatusError) as exc_info:
+        await client.assistants.create(graph_id=None, name="SDK null graph id")
+
+    assert exc_info.value.response.status_code == 422
+    message = exc_info.value.response.json()["message"]
+    elog("SDK create with graph_id=None rejected", {"message": message})
+    assert "graph_id is required" in message
 
 
 @pytest.mark.e2e

@@ -704,6 +704,35 @@ class TestValidateContext:
         with pytest.raises(RuntimeError, match="credential service"):
             validate_context({"name": "test"}, "g")
 
+    def test_a_validator_type_error_is_not_blamed_on_the_caller(self) -> None:
+        """Pydantic leaves a validator's TypeError unwrapped: it is a bug in the validator, not bad input."""
+
+        class _BuggyValidator(BaseModel):
+            value: int
+
+            @field_validator("value")
+            @classmethod
+            def _lower(cls, value: int) -> int:
+                return str.lower(value)  # type: ignore[arg-type]  # the bug under test
+
+        _FACTORY_CONTEXT_TYPES["g"] = _BuggyValidator
+
+        with pytest.raises(TypeError, match="lower"):
+            validate_context({"value": 1}, "g")
+
+    def test_a_dataclass_post_init_type_error_is_not_blamed_on_the_caller(self) -> None:
+        @dataclasses.dataclass
+        class _BuggyPostInit:
+            value: int
+
+            def __post_init__(self) -> None:
+                raise TypeError("post-init bug")
+
+        _FACTORY_CONTEXT_TYPES["g"] = _BuggyPostInit
+
+        with pytest.raises(TypeError, match="post-init bug"):
+            validate_context({"value": 1}, "g")
+
     def test_wrong_type_names_the_offending_field(self) -> None:
         _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
 
@@ -774,6 +803,43 @@ class TestValidateContext:
         assert [e["loc"] for e in exc_info.value.errors] == [["context"]]
         assert "surprise" in exc_info.value.errors[0]["msg"]
 
+    def test_a_dataclass_accepts_its_init_vars(self) -> None:
+        """An InitVar is a constructor parameter, not a field, and must not read as an unexpected key."""
+
+        @dataclasses.dataclass
+        class _SeededCtx:
+            value: int
+            seed: dataclasses.InitVar[int]
+            total: int = dataclasses.field(init=False, default=0)
+
+            def __post_init__(self, seed: int) -> None:
+                self.total = self.value + seed
+
+        _FACTORY_CONTEXT_TYPES["g"] = _SeededCtx
+
+        validate_context({"value": 1, "seed": 2}, "g")
+        assert coerce_context({"value": 1, "seed": "2"}, "g").total == 3
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"value": 1}, "g")
+        assert exc_info.value.errors[0]["loc"] == ["context", "seed"]
+
+        with pytest.raises(ContextValidationError):
+            validate_context({"value": 1, "seed": 2, "total": 9}, "g")
+
+    def test_a_dataclass_with_a_kwargs_init_accepts_any_key(self) -> None:
+        @dataclasses.dataclass(init=False)
+        class _OpenCtx:
+            value: int
+
+            def __init__(self, value: int, **extra: Any) -> None:
+                self.value = value
+                self.extra = extra
+
+        _FACTORY_CONTEXT_TYPES["g"] = _OpenCtx
+
+        validate_context({"value": 1, "anything": 2}, "g")
+
     def test_a_dataclass_pydantic_cannot_describe_falls_back_to_construction(self) -> None:
         """No schema to build, so the field check is whatever __init__ does."""
 
@@ -791,6 +857,24 @@ class TestValidateContext:
 
         with pytest.raises(ContextValidationError):
             validate_context({"nope": 1}, "g")
+
+    def test_a_fallback_dataclass_post_init_type_error_is_not_blamed_on_the_caller(self) -> None:
+        """With no schema, the signature decides what the caller got wrong; the constructor's own bugs stay 500s."""
+
+        class _Opaque:
+            pass
+
+        @dataclasses.dataclass
+        class _BuggyOpaqueCtx:
+            field: _Opaque
+
+            def __post_init__(self) -> None:
+                raise TypeError("post-init bug")
+
+        _FACTORY_CONTEXT_TYPES["g"] = _BuggyOpaqueCtx
+
+        with pytest.raises(TypeError, match="post-init bug"):
+            validate_context({"field": _Opaque()}, "g")
 
     def test_errors_do_not_echo_submitted_values(self) -> None:
         """The 422 body must not reflect the caller's own values back at them."""

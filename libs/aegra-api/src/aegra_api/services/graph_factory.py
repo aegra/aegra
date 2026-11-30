@@ -291,10 +291,9 @@ def validate_context(context: dict[str, Any] | None, graph_id: str) -> None:
 
     try:
         _instantiate_context(context, ctx_type)
-    # A rejection only. ValidationError is a ValueError, a dataclass raises
-    # TypeError for a bad field, and anything else is the server's fault: it
-    # must stay a 500 rather than blame the caller and echo its message.
-    except (TypeError, ValueError) as exc:
+    # Rejections are ValueErrors (ValidationError included). Anything else, a validator's
+    # TypeError too, is the server's fault and must stay a 500 rather than echo its message.
+    except ValueError as exc:
         raise ContextValidationError(graph_id, ctx_type, _context_errors(exc)) from exc
 
 
@@ -323,20 +322,35 @@ def _instantiate_context(context: dict[str, Any], ctx_type: type) -> Any:
         # would accept {"value": "abc"} for ``value: int`` and hand the graph a str.
         validator = _dataclass_validator(ctx_type)
         if validator is None:
+            _check_constructor_arguments(context, ctx_type, partial=False)
             return ctx_type(**context)
-        unexpected = sorted(set(context) - {f.name for f in dataclasses.fields(ctx_type)})
-        if unexpected:
-            # TypeAdapter ignores extras; __init__ is what refuses them.
-            raise TypeError(f"unexpected keyword argument {unexpected[0]!r}")
+        # TypeAdapter ignores extras, so the constructor's signature refuses them, InitVars allowed.
+        _check_constructor_arguments(context, ctx_type, partial=True)
         return validator.validate_python(context)
     return context
+
+
+def _check_constructor_arguments(context: dict[str, Any], ctx_type: type, *, partial: bool) -> None:
+    """Reject keys ``ctx_type(**context)`` would refuse, and with ``partial=False`` missing ones too.
+
+    Raises:
+        ValueError: If the constructor's signature cannot bind *context*.
+    """
+    signature = inspect.signature(ctx_type)
+    try:
+        if partial:
+            signature.bind_partial(**context)
+        else:
+            signature.bind(**context)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _context_errors(exc: Exception) -> list[dict[str, Any]]:
     """Render *exc* as Pydantic-shaped error entries rooted at ``context``.
 
-    Anything that is not a ``ValidationError`` — notably a dataclass's
-    ``TypeError`` — collapses to one entry. ``input`` is dropped rather than
+    Anything that is not a ``ValidationError`` — notably a constructor argument
+    mismatch — collapses to one entry. ``input`` is dropped rather than
     echoing the submitted values back.
     """
     if isinstance(exc, ValidationError):
@@ -381,7 +395,7 @@ def coerce_context(context: dict[str, Any] | None, graph_id: str) -> Any:
 
     try:
         return _instantiate_context(context, ctx_type)
-    except (TypeError, ValueError) as exc:
+    except ValueError as exc:
         logger.error(
             "context_coercion_failed",
             graph_id=graph_id,

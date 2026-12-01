@@ -60,7 +60,7 @@ The `@auth.authenticate` decorator registers your authentication function. It re
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `identity` | `string` | Unique user identifier |
+| `identity` | `string` | Unique user identifier. `system` is reserved for the assistants Aegra creates from `aegra.json`, and a request authenticated as `system` is rejected |
 
 ### Optional fields
 
@@ -269,6 +269,12 @@ Handlers may also inject data by mutating `value` in place. Setting
 `value["metadata"]["team_id"]` in an `@auth.on.threads.create` handler stores
 that metadata on the new thread.
 
+To pin a run value from a `create_run` handler, set it in `config["configurable"]`.
+Before the run starts, Aegra moves root-level keys of `config` into `configurable`,
+but a key already in `configurable` wins. A run's `checkpoint` can only set
+`checkpoint_id`, `checkpoint_ns` and `checkpoint_map`. So neither a root key nor a
+checkpoint can replace a value your handler pinned.
+
 <Note>
 Route-to-handler mapping lives in `core/auth_registry.py`. A route that is not
 registered there fails the test suite, so a new endpoint cannot silently skip
@@ -420,10 +426,18 @@ auth_user["role"]            # any custom field you returned
 auth_user["team_id"]         # any custom field you returned
 ```
 
-Convenience shortcuts are also available directly on `config["configurable"]`:
+Aegra also sets these keys directly on `config["configurable"]`. It drops any
+value a request, an assistant config or a checkpoint sends for them (from `config`,
+`configurable` and `config.metadata`) and logs a warning, so graph code can trust them:
 
-- `config["configurable"]["user_id"]` -- the user's identity
-- `config["configurable"]["user_display_name"]` -- the user's display name
+- `langgraph_auth_user_id`: the user's identity
+- `langgraph_auth_permissions`: the user's permission strings
+- `thread_id`, `run_id`, `assistant_id` and `graph_id`: the run being executed
+
+`user_id` and `user_display_name` are shorthand for the user's identity and display
+name. With an auth module configured, Aegra sets them the same way. Without one,
+every caller is `anonymous`, so a client may set them to name its own user, as
+LangGraph templates do; read `langgraph_auth_user_id` when the value must come from auth.
 
 ## Provider examples
 

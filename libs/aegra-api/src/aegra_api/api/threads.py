@@ -47,7 +47,7 @@ from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
 from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
-from aegra_api.utils.run_utils import strip_pinned_config_keys
+from aegra_api.utils.run_utils import checkpoint_coordinates
 
 router = APIRouter(tags=["Threads"], dependencies=auth_dependency)
 logger = structlog.getLogger(__name__)
@@ -540,7 +540,7 @@ async def update_thread_state(
         if request.checkpoint_id:
             config["configurable"]["checkpoint_id"] = request.checkpoint_id
         if request.checkpoint:
-            config["configurable"].update(strip_pinned_config_keys(request.checkpoint))
+            config["configurable"].update(checkpoint_coordinates(request.checkpoint))
         if request.checkpoint_ns:
             config["configurable"]["checkpoint_ns"] = request.checkpoint_ns
 
@@ -767,7 +767,7 @@ async def get_thread_history_post(
 
         config: dict[str, Any] = create_thread_config(thread_id, user)
         if checkpoint:
-            cfg_cp = strip_pinned_config_keys(checkpoint)
+            cfg_cp = checkpoint_coordinates(checkpoint)
             if checkpoint_ns is not None:
                 cfg_cp.setdefault("checkpoint_ns", checkpoint_ns)
             config["configurable"].update(cfg_cp)

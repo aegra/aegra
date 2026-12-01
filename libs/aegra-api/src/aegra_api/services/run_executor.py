@@ -323,6 +323,8 @@ def _build_run_config(job: RunJob) -> dict[str, Any]:
         job.identity.run_id,
         job.identity.thread_id,
         job.user,
+        assistant_id=job.identity.assistant_id,
+        graph_id=job.identity.graph_id,
         additional_config=job.execution.config,
         checkpoint=job.execution.checkpoint,
         trigger=job.trigger,

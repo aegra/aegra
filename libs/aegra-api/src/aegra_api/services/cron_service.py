@@ -16,6 +16,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import CursorResult, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Cron as CronORM
@@ -256,7 +257,7 @@ class CronService:
         assistant = await self.session.scalar(
             select(AssistantORM).where(
                 AssistantORM.assistant_id == resolved_assistant_id,
-                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == "system"),
+                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == SYSTEM_USER_ID),
             )
         )
         if not assistant:

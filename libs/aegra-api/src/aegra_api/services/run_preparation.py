@@ -331,11 +331,9 @@ async def _prepare_run(
 
     Validates inputs, resolves the assistant, persists the RunORM record,
     builds a RunJob, submits it to the executor, and returns the triple
-    ``(run_id, run_model, job)``. ``trigger`` names the cron firing a
-    scheduled run serves; it reaches the graph as pinned config keys. Cron
-    fires pass ``validate_webhook=False``: their webhook passed at cron
-    create/update and is re-checked before each call, so a later policy change
-    skips the call instead of blocking the run.
+    ``(run_id, run_model, job)``. Cron fires pass ``validate_webhook=False``:
+    their webhook passed at cron create/update and is re-checked before each call,
+    so a later policy change skips the call instead of blocking the run.
     """
     if validate_webhook:
         await ensure_webhook_allowed(request.webhook)

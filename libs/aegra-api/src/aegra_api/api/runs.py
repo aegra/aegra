@@ -751,6 +751,7 @@ async def delete_run(
     # Force: cancel first. A queued run is dropped in place, a live one is asked to stop
     # (see _request_run_interruption).
     was_active = run_orm.status in (*ACTIVE_RUN_STATES, QUEUED_RUN_STATE)
+    was_claimed = run_orm.claimed_by is not None
     if force and was_active:
         logger.info(f"[delete_run] force-cancelling active run run_id={run_id}")
         # The row is deleted only once the run is terminal, so whoever ended it has already sent
@@ -799,8 +800,9 @@ async def delete_run(
     if task and not task.done():
         task.cancel()
 
-    if was_active:
-        # Whatever was parked behind the deleted run may start now.
+    if was_active and not was_claimed:
+        # Whatever was parked behind the deleted run may start now. Behind a run a worker had
+        # claimed, that worker's exit or the reaper promotes it (see _request_run_interruption).
         await dispatch_next_queued_run(thread_id)
 
     # 204 No Content

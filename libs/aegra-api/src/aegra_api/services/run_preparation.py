@@ -39,8 +39,8 @@ from aegra_api.services.run_status import (
     QUEUED_RUN_STATE,
     EndedRun,
     ended_run_of,
-    has_live_executor,
     mark_interrupt_requested,
+    may_still_execute,
     report_ended,
     set_thread_status,
 )
@@ -378,13 +378,15 @@ async def _apply_multitask_strategy(
         # The rollback target is the run that actually executed, never a queued one.
         if strategy == "rollback" and rollback_target is None:
             rollback_target = run.run_id
-        if run.status == "running" and has_live_executor(run, now=now):
+        if run.status == "running" and may_still_execute(run):
             # Its row stays ``running`` until its task has exited (own finalize writes ``interrupted``);
             # the stamp outlives a lost pub/sub cancel: heartbeat, reaper, drain and sweep honour it.
+            # A claim whose lease expired waits too: a late worker stops on the stamp, a dead one's
+            # run is ended by the reaper, and either then promotes the run parked below.
             mark_interrupt_requested(run, now=now)
             wait_for_running = True
             continue
-        # Never started (its start CAS fails once this commits) or its executor is gone:
+        # Never started (its start CAS fails once this commits) or no task and no worker claim:
         # nothing can still write for it, so it is interrupted here and nobody waits for it.
         run.status = "interrupted"
         run.claimed_by = None

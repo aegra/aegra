@@ -1113,18 +1113,22 @@ class TestGatePreemptionOccupancy:
         assert "_interrupt_requested_at" in active.execution_params
 
     @pytest.mark.asyncio
-    async def test_expired_lease_run_is_interrupted_in_place(self) -> None:
+    async def test_expired_lease_run_still_holds_the_thread(self) -> None:
         active = _fake_run(run_id="run-1", status="running", live=True)
-        active.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        expired = datetime.now(UTC) - timedelta(minutes=1)
+        active.lease_expires_at = expired
         session = _session_with_active([active])
 
         should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
 
-        assert should_run is True  # no live owner: the same predicate interrupt_unowned_run uses
+        # An expired lease does not prove the worker stopped: a late one stops on the stamp, a dead
+        # one's run is ended by the reaper, and only then does the parked run start.
+        assert should_run is False
         assert cancel_ids == ["run-1"]
-        assert active.status == "interrupted"
-        assert active.claimed_by is None
-        assert active.lease_expires_at is None
+        assert active.status == "running"
+        assert active.claimed_by == "worker-1"
+        assert active.lease_expires_at == expired
+        assert "_interrupt_requested_at" in active.execution_params
 
     @pytest.mark.asyncio
     async def test_local_task_counts_as_live(self, monkeypatch: pytest.MonkeyPatch) -> None:

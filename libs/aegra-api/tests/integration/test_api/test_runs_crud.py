@@ -1,5 +1,6 @@
 """Integration tests for runs CRUD operations"""
 
+from datetime import UTC, datetime, timedelta
 from typing import Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -811,8 +812,8 @@ class TestDeleteRun:
         mock_dispatch.assert_not_awaited()
 
     def test_delete_run_force_waits_for_a_worker_owned_run_to_stop(self) -> None:
-        """A worker-owned run stops asynchronously: the row is removed and the queue promoted only
-        after its terminal write lands, not while it may still be writing checkpoints."""
+        """A worker-owned run stops asynchronously: the row is removed only after its terminal write
+        lands, and that write's own finalize is what promotes the queue, not the delete."""
         app = create_test_app(include_runs=True, include_threads=False)
 
         run = _run_row(status="running")
@@ -853,7 +854,92 @@ class TestDeleteRun:
         mock_streaming.cancel_run.assert_awaited_once_with("test-run-123")  # asked the worker to stop
         assert reads["n"] >= 3  # polled until the terminal write showed up
         assert any("DELETE FROM runs" in stmt for stmt in executed)  # only then is the row removed
-        mock_dispatch.assert_awaited_once_with("test-thread-123")
+        mock_dispatch.assert_not_awaited()  # the worker's finalize dispatches behind its own run
+
+    def test_delete_run_force_expired_lease_run_leaves_the_queue_to_the_reaper(self) -> None:
+        """A claimed run whose lease expired is reconciled and deleted, but its worker may only be
+        late: the queue behind it is promoted by that worker's exit or the reaper, not by the delete."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="running")
+        run.claimed_by = "worker-0"
+        run.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        executed: list[str] = []
+
+        async def reconcile(*_args: Any, **_kwargs: Any) -> bool:
+            run.status = "interrupted"
+            run.claimed_by = None
+            return True
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+            def expire_all(self) -> None:
+                pass
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", side_effect=reconcile) as mock_reconcile,
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        mock_reconcile.assert_awaited_once()
+        assert any("DELETE FROM runs" in stmt for stmt in executed)
+        mock_dispatch.assert_not_awaited()
+
+    def test_delete_run_force_never_claimed_run_promotes_the_queue(self) -> None:
+        """A run no worker ever claimed has no task left once reconciled: the delete frees the thread."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="pending")
+        executed: list[str] = []
+
+        async def reconcile(*_args: Any, **_kwargs: Any) -> bool:
+            run.status = "interrupted"
+            return True
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+            def expire_all(self) -> None:
+                pass
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", side_effect=reconcile),
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        assert any("DELETE FROM runs" in stmt for stmt in executed)
+        mock_dispatch.assert_awaited_with("test-thread-123")
 
 
 class TestJoinRun:

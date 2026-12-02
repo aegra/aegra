@@ -162,14 +162,10 @@ def queued_threads_stmt() -> Select[tuple[str]]:
     return stmt
 
 
-def has_live_executor(run: RunORM, *, now: datetime | None = None) -> bool:
-    """Whether a task may still be executing ``run``: a local task in this process, or a worker
-    claim whose lease has not expired (the ownership predicate ``interrupt_unowned_run`` uses)."""
-    if active_runs.get(run.run_id) is not None:
-        return True
-    if run.claimed_by is None:
-        return False
-    return run.lease_expires_at is None or run.lease_expires_at >= (now or datetime.now(UTC))
+def may_still_execute(run: RunORM) -> bool:
+    """Whether a task may still be executing ``run``: a local task in this process, or a worker claim.
+    An expired lease does not prove its worker stopped (it may only be late), so the claim counts."""
+    return active_runs.get(run.run_id) is not None or run.claimed_by is not None
 
 
 async def start_run(run_id: str, *, user_id: str) -> bool:

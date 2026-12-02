@@ -81,6 +81,12 @@ replacement for as long as it keeps running. A pre-empted run that had not start
 can no longer start, so it is marked `interrupted` right away and the new run begins
 immediately.
 
+A run whose worker has stopped renewing its lease is treated the same as one still
+executing: an expired lease does not prove the worker stopped, it may only be late. The
+new run stays parked until that worker stops on the stamp at its next heartbeat or the
+lease reaper ends the run (within `REAPER_INTERVAL_SECONDS`), so a double-text never
+starts a run earlier than the reaper would hand the old one to another worker.
+
 ## Behavior notes
 
 - **`rollback` mechanism.** The active run is cancelled, then the new run is
@@ -128,7 +134,9 @@ immediately.
   a run's own finalize, a cancel, a force-delete — dispatches that thread's next
   queued run, so a cancelled head never strands the queue; it does so only once
   nothing can still be executing the freed run (a live task's own exit is what
-  promotes the queue). A force-delete of a run owned by a worker waits, bounded, for
+  promotes the queue). Behind a run a worker had claimed, a cancel or a force-delete
+  never promotes the queue itself, even when the lease has expired: that worker's exit
+  or the lease reaper's next pass does. A force-delete of a run owned by a worker waits, bounded, for
   it to stop before the row is removed — and answers `409` instead if it has not
   stopped within that window — and deleting a thread drops its parked runs
   before cancelling the active one, so neither can start a successor on a thread

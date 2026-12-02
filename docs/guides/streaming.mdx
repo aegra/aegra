@@ -385,7 +385,7 @@ curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \
 | `["researcher:<task_id>", "search:<task_id>", "fetch:<task_id>"]` | No (depth 2) |
 | `["writer:<task_id>"]` | No (not under a requested prefix) |
 
-With several prefixes, each event is measured against the prefix it matches. Without `namespaces`, `depth` counts from the root graph, so `"depth": 0` keeps only root graph events. Events with an empty namespace (root graph and lifecycle events) bypass the `namespaces` and `depth` filters, but the `channels` and `since` filters still apply to them.
+With several prefixes, each event is measured against the prefix it matches. Without `namespaces`, `depth` counts from the root graph, so `"depth": 0` keeps only root graph events. Events with an empty namespace (root graph events, including the run's root lifecycle events) bypass the `namespaces` and `depth` filters, but the `channels` and `since` filters still apply to them. Subgraph lifecycle events carry the subgraph's namespace, so they are filtered like any other subgraph event.
 
 ### Channels
 

@@ -466,7 +466,6 @@ class TestNamespaceFilter:
         assert [e["params"]["data"] for e in events] == [{"top": 1}]
 
     async def test_depth_is_relative_to_the_namespace_prefix(self, manager: BrokerManager) -> None:
-        """depth counts levels below each requested prefix, not the absolute namespace length."""
         await _seed(
             manager,
             "run-1",
@@ -484,7 +483,6 @@ class TestNamespaceFilter:
         assert [e["params"]["data"] for e in events] == [{"self": 1}, {"child": 2}]
 
     async def test_depth_zero_keeps_each_prefix_namespace_itself(self, manager: BrokerManager) -> None:
-        """depth=0 selects exactly the requested namespaces, whatever each prefix's length."""
         await _seed(
             manager,
             "run-1",

@@ -370,7 +370,7 @@ data: {"type":"event","seq":3,"event_id":"...:3","method":"lifecycle","params":{
 
 ### Filtering by subgraph
 
-Add `namespaces` to receive only some subgraphs' events, and `depth` to limit how far below them to go. Each entry in `namespaces` is a namespace prefix; segments match with or without their runtime `:<task_id>` suffix. `depth` counts levels below the prefix that matched:
+Add `namespaces` to receive only some subgraphs' events, and `depth` to limit how far below them to go. Each entry in `namespaces` is a namespace prefix. A segment without a `:<task_id>` suffix matches that node under any task id; a segment with a suffix matches only that exact task id, so a copied suffixed namespace will not match events from later tasks. `depth` counts levels below the prefix that matched:
 
 ```bash
 curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \
@@ -385,7 +385,7 @@ curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \
 | `["researcher:<task_id>", "search:<task_id>", "fetch:<task_id>"]` | No (depth 2) |
 | `["writer:<task_id>"]` | No (not under a requested prefix) |
 
-With several prefixes, each event is measured against the prefix it matches. Without `namespaces`, `depth` counts from the root graph, so `"depth": 0` keeps only root graph events. Events with an empty namespace (root graph and lifecycle events) are always delivered.
+With several prefixes, each event is measured against the prefix it matches. Without `namespaces`, `depth` counts from the root graph, so `"depth": 0` keeps only root graph events. Events with an empty namespace (root graph and lifecycle events) bypass the `namespaces` and `depth` filters, but the `channels` and `since` filters still apply to them.
 
 ### Channels
 

@@ -603,7 +603,7 @@ class AssistantService(Authenticated):
                 config=v.config or {},
                 context=v.context or {},
                 graph_id=v.graph_id,
-                user_id=self.user.identity,
+                user_id=assistant.user_id,
                 version=v.version,
                 created_at=v.created_at,
                 updated_at=v.created_at,

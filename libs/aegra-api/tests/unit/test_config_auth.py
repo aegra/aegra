@@ -97,3 +97,16 @@ class TestLoadAuthConfig:
         _write_config(project, {"auth": auth})
 
         assert load_auth_config() == auth
+
+    @pytest.mark.parametrize("mode", ["owner", "handler"])
+    def test_assistant_access_mode_is_accepted(self, project: Path, mode: str) -> None:
+        _write_config(project, {"auth": {"path": "./auth.py:auth", "assistant_access": mode}})
+
+        assert load_auth_config() == {"path": "./auth.py:auth", "assistant_access": mode}
+
+    @pytest.mark.parametrize("mode", ["Handler", "OWNER", "team", "", None, True, 1, ["handler"]])
+    def test_unknown_assistant_access_mode_refuses(self, project: Path, mode: Any) -> None:
+        _write_config(project, {"auth": {"path": "./auth.py:auth", "assistant_access": mode}})
+
+        with pytest.raises(ConfigError, match="'auth.assistant_access' must be 'owner' or 'handler'"):
+            load_auth_config()

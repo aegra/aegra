@@ -283,6 +283,58 @@ registered there fails the test suite, so a new endpoint cannot silently skip
 your handlers.
 </Note>
 
+### Sharing assistants
+
+By default an assistant can be read and run by the user who created it, and the assistants Aegra creates from `aegra.json` by everyone. Your handlers apply on top of that: an `assistants.read` or `assistants.search` filter can hide an assistant from its owner, but it cannot show an assistant to another user.
+
+To let your handlers decide who reads and runs an assistant, set `assistant_access` to `handler`:
+
+```json
+{
+  "auth": {
+    "path": "./my_auth.py:auth",
+    "assistant_access": "handler"
+  }
+}
+```
+
+In this mode Aegra drops the owner check from assistant reads (get, search, count, list, versions, schemas, graph and subgraphs) and from the assistant lookup of a run and of a cron create or update. What `assistants.read` and `assistants.search` return is then the only boundary: a filter scopes the query, `False` denies, and `None` or `True` admits every assistant. Update, delete and set-latest still require the caller to own the assistant.
+
+For team sharing, stamp the team on create and update, and filter reads by it. The assistants Aegra creates carry `created_by: "system"` in their metadata, so add that branch to keep them visible to everyone. Every key the filter reads must be set by your handler, never taken from the request: a caller who could send `created_by: "system"` would show an assistant to every team.
+
+```python
+def stamp(ctx, value):
+    value["metadata"] = {
+        **(value.get("metadata") or {}),
+        "team_id": ctx.user.team_id,
+        "created_by": ctx.user.identity,
+    }
+
+@auth.on.assistants.create
+async def stamp_on_create(ctx, value):
+    stamp(ctx, value)
+
+# Stamped on update too, or the owner could move an assistant into another team.
+@auth.on.assistants.update
+async def stamp_on_update(ctx, value):
+    stamp(ctx, value)
+
+@auth.on.assistants.read
+async def read_in_team(ctx, value):
+    return {"$or": [{"team_id": ctx.user.team_id}, {"created_by": "system"}]}
+
+@auth.on.assistants.search
+async def search_in_team(ctx, value):
+    return {"$or": [{"team_id": ctx.user.team_id}, {"created_by": "system"}]}
+```
+
+[`examples/team_assistants_auth_example.py`](https://github.com/aegra/aegra/blob/main/examples/team_assistants_auth_example.py) is a complete handler.
+
+- The server refuses to start in `handler` mode unless an auth module is loaded and a handler covers both `assistants.read` and `assistants.search` (at any level of the [resolution priority](#resolution-priority)). A handler that returns `None` or `True` there admits every caller to every assistant.
+- Everyone your handler admits can read the assistant's `config` and `context`, and their runs use them. Keep secrets out of both.
+- Threads, runs and crons a user creates on a shared assistant belong to that user. Deleting the assistant still removes every run and cron on it, other users' included: their threads stay, and runs that are still active are not cancelled (see [when a webhook fires](/guides/webhooks#when-it-fires)).
+- A scheduled firing runs without your handlers and looks the assistant up by id. Revoking a user's access to an assistant does not stop the crons they already created on it; delete those crons.
+
 ## Accessing user data in your graph
 
 When auth is enabled, Aegra automatically injects the authenticated user's data into
@@ -568,7 +620,8 @@ This is the default for local development and testing. Every caller shares the `
 No-auth mode applies only when `auth.path` is not set and `AUTH_TYPE` is `noop`. The server stops at startup with the error instead of serving requests as `anonymous` when:
 
 - `auth.path` is set and the module cannot be loaded (the file is missing, the import raises, or the variable is not an `Auth` instance)
-- `auth` is not an object, has a key other than `path` and `disable_studio_auth`, or `auth.path` is not a string. LangGraph's `openapi` and `cache` keys are accepted and have no effect
+- `auth` is not an object, has a key other than `path`, `disable_studio_auth` and `assistant_access`, `auth.path` is not a string, or `auth.assistant_access` is not `owner` or `handler`. LangGraph's `openapi` and `cache` keys are accepted and have no effect
+- `auth.assistant_access` is `handler` and no handler covers `assistants.read` and `assistants.search` (see [sharing assistants](#sharing-assistants))
 - `AUTH_TYPE` is `custom` and `auth.path` is not set, or `AUTH_TYPE` is not `noop` or `custom`
 - `AEGRA_CONFIG` names a file that does not exist. Only the default `aegra.json` falls back to `langgraph.json`
 
@@ -578,6 +631,7 @@ No-auth mode applies only when `auth.path` is not set and `AUTH_TYPE` is `noop`.
 |--------|------|---------|-------------|
 | `auth.path` | `string` | — | Import path to your auth handler (`./file.py:variable`) |
 | `auth.disable_studio_auth` | `bool` | `false` | Disable auth for LangGraph Studio connections |
+| `auth.assistant_access` | `string` | `owner` | Who may read and run an assistant: its owner (`owner`) or whoever your `assistants.read` and `assistants.search` handlers admit (`handler`). See [sharing assistants](#sharing-assistants) |
 
 ## Non-interruptive design
 

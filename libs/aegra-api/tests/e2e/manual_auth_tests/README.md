@@ -62,6 +62,8 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
 - `test_run_config_isolation_e2e.py` — A run's config or checkpoint cannot move it to another user's thread
+- `test_assistant_access_e2e.py` — Without `auth.assistant_access`, an assistant stays with its owner even when every handler allows
+- `test_shared_assistants_e2e.py` — Manual (`-m manual_auth`): with `auth.assistant_access` set to `handler` and `examples/team_assistants_auth_example.py`, a team shares its assistants; the file's docstring gives the server config
 
 ## Notes
 

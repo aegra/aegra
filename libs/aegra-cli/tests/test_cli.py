@@ -506,6 +506,30 @@ class TestDevCommand:
                 assert call_args[listen_idx + 1] == "5678"
                 assert "not-a-valid-host:5678" not in " ".join(map(str, call_args))
 
+    @pytest.mark.parametrize("debug_host", ["", "local", "host"])
+    def test_dev_with_partial_localhost_debug_host_warns_and_falls_back_to_loopback(
+        self, cli_runner: CliRunner, tmp_path: Path, debug_host: str
+    ) -> None:
+        """An empty host binds debugpy to all interfaces; only the exact name is localhost."""
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+
+            with (
+                patch("importlib.util.find_spec", return_value=object()),
+                patch("aegra_cli.cli.subprocess.Popen") as mock_popen,
+            ):
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(
+                    cli,
+                    ["dev", "--no-db-check", "--debug-port", "5678", "--debug-host", debug_host],
+                )
+
+                assert result.exit_code == 0
+                assert "Invalid debug host specified" in result.output
+                call_args = mock_popen.call_args[0][0]
+                listen_idx = call_args.index("--listen")
+                assert call_args[listen_idx + 1] == "5678"
+
     def test_dev_debug_host_non_loopback_warns(self, cli_runner: CliRunner, tmp_path: Path) -> None:
         """Test that using a non-loopback --debug-host prints a warning panel."""
         with cli_runner.isolated_filesystem(temp_dir=tmp_path):
@@ -1221,6 +1245,11 @@ class TestDownCommandExtended:
 class TestServeCommand:
     """Tests for the serve command."""
 
+    @pytest.fixture(autouse=True)
+    def _no_inherited_config(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # serve honors AEGRA_CONFIG wherever it points; other commands leave it set in os.environ.
+        monkeypatch.delenv("AEGRA_CONFIG", raising=False)
+
     def test_serve_help(self, cli_runner: CliRunner) -> None:
         """Test that serve --help shows all options."""
         result = cli_runner.invoke(cli, ["serve", "--help"])
@@ -1235,6 +1264,60 @@ class TestServeCommand:
             result = cli_runner.invoke(cli, ["serve"])
             assert result.exit_code == 1
             assert "Could not find aegra.json" in result.output
+
+    def test_serve_refuses_a_named_config_that_is_missing(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        serve_launch: ServeLaunch,
+    ) -> None:
+        """A local aegra.json without auth must not stand in for the config the deployment named."""
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            monkeypatch.setenv("AEGRA_CONFIG", "prod.json")
+
+            result = cli_runner.invoke(cli, ["serve"])
+
+            assert result.exit_code != 0
+            assert "AEGRA_CONFIG='prod.json' not found" in result.output
+            assert not serve_launch.execvp.called
+            assert not serve_launch.run.called
+
+    def test_serve_uses_a_named_config_outside_cwd(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        serve_launch: ServeLaunch,
+    ) -> None:
+        mounted = tmp_path / "mounted" / "prod.json"
+        mounted.parent.mkdir()
+        mounted.write_text('{"graphs": {}}')
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            monkeypatch.setenv("AEGRA_CONFIG", str(mounted))
+
+            result = cli_runner.invoke(cli, ["serve"])
+
+            assert result.exit_code == 0
+            assert os.environ["AEGRA_CONFIG"] == str(mounted.resolve())
+
+    def test_serve_default_config_name_still_falls_back_to_langgraph_json(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        serve_launch: ServeLaunch,
+    ) -> None:
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("langgraph.json").write_text('{"graphs": {}}')
+            monkeypatch.setenv("AEGRA_CONFIG", "aegra.json")
+
+            result = cli_runner.invoke(cli, ["serve"])
+
+            assert result.exit_code == 0
+            assert os.environ["AEGRA_CONFIG"].endswith("langgraph.json")
 
     def test_serve_runs_uvicorn(
         self, cli_runner: CliRunner, tmp_path: Path, serve_launch: ServeLaunch

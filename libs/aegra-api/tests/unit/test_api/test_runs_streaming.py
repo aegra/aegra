@@ -372,7 +372,7 @@ class TestRunsStreamingEndpoints:
         request = RunCreate(assistant_id="test-assistant", input={})
 
         with (
-            patch("aegra_api.api.runs.handle_event", new_callable=AsyncMock) as mock_handle,
+            patch("aegra_api.services.run_preparation.handle_event", new_callable=AsyncMock) as mock_handle,
             patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
@@ -407,7 +407,7 @@ class TestRunsStreamingEndpoints:
         request = RunCreate(assistant_id="test-assistant", input={})
 
         with (
-            patch("aegra_api.api.runs.handle_event", new_callable=AsyncMock) as mock_handle,
+            patch("aegra_api.services.run_preparation.handle_event", new_callable=AsyncMock) as mock_handle,
             patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
             pytest.raises(HTTPException) as exc,
@@ -438,13 +438,15 @@ class TestRunsStreamingEndpoints:
         )
 
         with (
-            patch("aegra_api.api.runs.handle_event", new_callable=AsyncMock) as mock_handle,
+            patch("aegra_api.services.run_preparation.handle_event", new_callable=AsyncMock) as mock_handle,
             patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
         ):
             mock_session.scalar.return_value = None
-            mock_handle.return_value = {"config": {"injected": True}, "context": {"injected_ctx": 2}}
+            mock_handle.side_effect = lambda ctx, _v: (
+                {"config": {"injected": True}, "context": {"injected_ctx": 2}} if ctx.action == "create_run" else None
+            )
             mock_prepare.return_value = (run_id, MagicMock(), MagicMock())
 
             response = await create_and_stream_run(thread_id, request, mock_user)

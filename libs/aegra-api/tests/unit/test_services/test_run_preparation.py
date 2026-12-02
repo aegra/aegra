@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.dialects import postgresql
 
 from aegra_api.config import CheckpointerConfig
 from aegra_api.models.auth import User
@@ -17,6 +18,7 @@ from aegra_api.services.run_preparation import (
     _resolve_durability,
     _validate_resume_command,
     get_default_durability,
+    update_thread_metadata,
 )
 
 _USER = User(identity="test-user")
@@ -194,3 +196,68 @@ class TestResolveDurability:
     def test_none_without_run_value_or_server_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(mod, "get_default_durability", lambda: None)
         assert _resolve_durability(RunCreate(assistant_id="agent", input={"x": 1})) is None
+
+
+class TestUpdateThreadMetadata:
+    async def test_thread_owned_by_another_user_is_a_404_and_is_not_touched(self) -> None:
+        session = _session_returning(SimpleNamespace(user_id="victim"))
+        session.add = MagicMock()
+
+        with pytest.raises(HTTPException) as exc_info:
+            await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="attacker")
+
+        assert exc_info.value.status_code == 404
+        session.execute.assert_not_awaited()
+        session.add.assert_not_called()
+
+    async def test_missing_thread_is_created_for_the_caller(self) -> None:
+        session = _session_returning(None)
+        session.scalars = AsyncMock(return_value=MagicMock(first=MagicMock(return_value="t-1")))
+
+        await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+
+        # Created with an insert the primary key arbitrates, so two first runs cannot both win.
+        insert = session.scalars.await_args.args[0]
+        assert "ON CONFLICT (thread_id) DO NOTHING" in str(insert.compile(dialect=postgresql.dialect()))
+        created = insert.compile(dialect=postgresql.dialect()).params
+        assert created["user_id"] == "owner"
+        assert created["metadata_json"]["owner"] == "owner"
+        session.execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(("rowcount", "is_404"), [(1, False), (0, True)])
+    async def test_losing_the_create_race_merges_only_into_the_callers_thread(
+        self, rowcount: int, is_404: bool
+    ) -> None:
+        session = _session_returning(None)
+        # The insert wrote nothing: another first run created the thread meanwhile.
+        session.scalars = AsyncMock(return_value=MagicMock(first=MagicMock(return_value=None)))
+        session.execute = AsyncMock(return_value=SimpleNamespace(rowcount=rowcount))
+
+        if is_404:
+            # The incumbent is someone else's: the owner-scoped merge matches nothing.
+            with pytest.raises(HTTPException) as exc_info:
+                await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+            assert exc_info.value.status_code == 404
+        else:
+            await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+
+        where = str(session.execute.await_args.args[0].whereclause.compile(dialect=postgresql.dialect()))
+        assert "thread.user_id" in where
+
+    async def test_thread_gone_before_the_update_is_a_404(self) -> None:
+        session = _session_returning(SimpleNamespace(user_id="owner"))
+        session.execute = AsyncMock(return_value=SimpleNamespace(rowcount=0))
+
+        with pytest.raises(HTTPException) as exc_info:
+            await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+
+        assert exc_info.value.status_code == 404
+
+    async def test_own_thread_update_is_scoped_to_the_caller(self) -> None:
+        session = _session_returning(SimpleNamespace(user_id="owner"))
+
+        await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+
+        stmt = session.execute.await_args.args[0]
+        where = str(stmt.whereclause.compile(dialect=postgresql.dialect()))
+        assert "thread.user_id" in where

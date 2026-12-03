@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import structlog
 from croniter import croniter
@@ -96,7 +96,7 @@ def _resolve_timezone(timezone: str | None) -> ZoneInfo | None:
         return None
     try:
         return ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, KeyError):
+    except (KeyError, ValueError):
         logger.warning("Invalid stored timezone, falling back to UTC", timezone=timezone)
         return None
 
@@ -231,7 +231,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         await ensure_webhook_allowed(request.webhook)
@@ -321,7 +321,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         # Schedule

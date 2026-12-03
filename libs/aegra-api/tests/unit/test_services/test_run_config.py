@@ -1,6 +1,7 @@
 """The LangGraph config the server builds for runs and thread reads."""
 
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any, TypedDict
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -11,9 +12,12 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from aegra_api.models.auth import User
+from aegra_api.models.run_job import CronTrigger
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, inject_user_context
 
 USER = User(identity="user-123", display_name="Test User", permissions=["threads:read"])
+TRIGGER = CronTrigger(cron_id="cron-1", scheduled_time=datetime(2026, 1, 1, 9, 0, tzinfo=UTC))
+CRON_VALUES = {"cron_id": "cron-1", "cron_scheduled_time": "2026-01-01T09:00:00+00:00"}
 SERVER_VALUES = {
     "thread_id": "thread-456",
     "run_id": "run-789",
@@ -48,6 +52,7 @@ def _run_config(
     *,
     additional_config: dict[str, Any] | None = None,
     checkpoint: dict[str, Any] | None = None,
+    trigger: CronTrigger | None = None,
 ) -> dict[str, Any]:
     return create_run_config(
         "run-789",
@@ -57,6 +62,7 @@ def _run_config(
         graph_id="agent",
         additional_config=additional_config,
         checkpoint=checkpoint,
+        trigger=trigger,
     )
 
 
@@ -226,6 +232,33 @@ def test_run_config_server_tracing_metadata_wins() -> None:
     assert config["metadata"] == {"langfuse_user_id": "user-123", "note": "n"}
 
 
+def test_run_config_pins_cron_keys_from_the_trigger() -> None:
+    configurable = _run_config(trigger=TRIGGER)["configurable"]
+
+    assert {k: configurable[k] for k in CRON_VALUES} == CRON_VALUES
+
+
+@pytest.mark.parametrize("key", sorted(CRON_VALUES))
+@pytest.mark.parametrize("source", ["root", "configurable", "checkpoint", "metadata"])
+def test_request_run_carries_no_client_cron_key(key: str, source: str) -> None:
+    config = _spoofed_config(key, source)
+
+    assert key not in config["configurable"]
+    assert key not in config["metadata"]
+
+
+@pytest.mark.parametrize("key", sorted(CRON_VALUES))
+@pytest.mark.parametrize("source", ["root", "configurable", "checkpoint"])
+def test_client_cron_key_cannot_override_the_trigger(key: str, source: str) -> None:
+    spoof: dict[str, Any] = {key: "victim"}
+    if source == "checkpoint":
+        config = _run_config(checkpoint=spoof, trigger=TRIGGER)
+    else:
+        config = _run_config(additional_config=spoof if source == "root" else {"configurable": spoof}, trigger=TRIGGER)
+
+    assert config["configurable"][key] == CRON_VALUES[key]
+
+
 class _State(TypedDict, total=False):
     seen: dict[str, Any]
     count: int
@@ -271,3 +304,18 @@ async def test_graph_runs_on_the_pinned_thread_and_identity_despite_client_keys(
     assert out["count"] == 1
     victim_state = await compiled.aget_state({"configurable": {"thread_id": "victim-thread"}})
     assert victim_state.values["count"] == 101
+
+
+def _record_cron_keys(state: _State, config: RunnableConfig) -> _State:
+    return {"seen": {key: config["configurable"].get(key) for key in CRON_VALUES}}
+
+
+@pytest.mark.parametrize("trigger", [None, TRIGGER])
+def test_graph_sees_only_the_triggers_cron_keys(trigger: CronTrigger | None) -> None:
+    """LangGraph copies root config keys over `configurable`, so forged root cron keys need a real graph."""
+    graph = StateGraph(_State).add_node("record", _record_cron_keys).add_edge(START, "record").add_edge("record", END)
+    forged = {"cron_id": "forged", "cron_scheduled_time": "1999-01-01T00:00:00+00:00"}
+
+    out = graph.compile().invoke({}, _run_config(additional_config=forged, trigger=trigger))
+
+    assert out["seen"] == (CRON_VALUES if trigger else dict.fromkeys(CRON_VALUES))

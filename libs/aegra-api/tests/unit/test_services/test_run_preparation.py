@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy.dialects import postgresql
 
 from aegra_api.config import CheckpointerConfig
+from aegra_api.models.auth import User
 from aegra_api.models.runs import RunCreate
 from aegra_api.services import run_preparation as mod
 from aegra_api.services.run_preparation import (
@@ -19,6 +20,8 @@ from aegra_api.services.run_preparation import (
     get_default_durability,
     update_thread_metadata,
 )
+
+_USER = User(identity="test-user")
 
 
 @pytest.fixture(autouse=True)
@@ -55,14 +58,15 @@ def _patch_fresh_sessions(monkeypatch: pytest.MonkeyPatch, *threads: object) -> 
 class TestValidateResumeCommand:
     async def test_resume_on_interrupted_thread_passes(self) -> None:
         session = _session_returning(_thread("interrupted"))
-        await _validate_resume_command(session, "t1", {"resume": "yes"})
+        await _validate_resume_command(session, "t1", {"resume": "yes"}, _USER)
 
     async def test_resume_none_on_non_interrupted_thread_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """{"resume": None} must still be guarded — None is a valid resume payload."""
+        """{"resume": None} is resume-shaped and must still be guarded — LangGraph's
+        map_command drops a None resume, so it could never execute safely anyway."""
         _patch_fresh_sessions(monkeypatch, _thread("idle"))
         session = _session_returning(_thread("idle"))
         with pytest.raises(HTTPException) as exc:
-            await _validate_resume_command(session, "t1", {"resume": None})
+            await _validate_resume_command(session, "t1", {"resume": None}, _USER)
         assert exc.value.status_code == 400
 
     async def test_resume_settles_when_status_flips_to_interrupted(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -70,23 +74,24 @@ class TestValidateResumeCommand:
         the guard polls a fresh session and accepts once the status settles."""
         _patch_fresh_sessions(monkeypatch, _thread("busy"), _thread("interrupted"))
         session = _session_returning(_thread("busy"))  # first (request-session) read is stale
-        await _validate_resume_command(session, "t1", {"resume": "yes"})
+        await _validate_resume_command(session, "t1", {"resume": "yes"}, _USER)
 
     async def test_resume_on_missing_thread_is_404(self) -> None:
         session = _session_returning(None)
         with pytest.raises(HTTPException) as exc:
-            await _validate_resume_command(session, "t1", {"resume": None})
+            await _validate_resume_command(session, "t1", {"resume": None}, _USER)
         assert exc.value.status_code == 404
 
     async def test_non_resume_command_skips_check(self) -> None:
         session = _session_returning(_thread("idle"))
-        await _validate_resume_command(session, "t1", {"goto": "node"})
+        await _validate_resume_command(session, "t1", {"goto": "node"}, _USER)
         session.scalar.assert_not_awaited()
 
-    async def test_none_command_skips_check(self) -> None:
+    async def test_none_command_on_idle_thread_passes(self) -> None:
+        # Fresh input now checks the thread's interrupt state (multitask HITL gate),
+        # so the thread IS queried — it just passes on a non-interrupted thread.
         session = _session_returning(_thread("idle"))
-        await _validate_resume_command(session, "t1", None)
-        session.scalar.assert_not_awaited()
+        await _validate_resume_command(session, "t1", None, _USER)
 
 
 _CHECKPOINT_ID = "1ef4f797-8335-6428-8001-8a1503f9b875"
@@ -207,13 +212,37 @@ class TestUpdateThreadMetadata:
 
     async def test_missing_thread_is_created_for_the_caller(self) -> None:
         session = _session_returning(None)
-        session.add = MagicMock()
+        session.scalars = AsyncMock(return_value=MagicMock(first=MagicMock(return_value="t-1")))
 
         await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
 
-        created = session.add.call_args.args[0]
-        assert created.user_id == "owner"
-        assert created.metadata_json["owner"] == "owner"
+        # Created with an insert the primary key arbitrates, so two first runs cannot both win.
+        insert = session.scalars.await_args.args[0]
+        assert "ON CONFLICT (thread_id) DO NOTHING" in str(insert.compile(dialect=postgresql.dialect()))
+        created = insert.compile(dialect=postgresql.dialect()).params
+        assert created["user_id"] == "owner"
+        assert created["metadata_json"]["owner"] == "owner"
+        session.execute.assert_not_awaited()
+
+    @pytest.mark.parametrize(("rowcount", "is_404"), [(1, False), (0, True)])
+    async def test_losing_the_create_race_merges_only_into_the_callers_thread(
+        self, rowcount: int, is_404: bool
+    ) -> None:
+        session = _session_returning(None)
+        # The insert wrote nothing: another first run created the thread meanwhile.
+        session.scalars = AsyncMock(return_value=MagicMock(first=MagicMock(return_value=None)))
+        session.execute = AsyncMock(return_value=SimpleNamespace(rowcount=rowcount))
+
+        if is_404:
+            # The incumbent is someone else's: the owner-scoped merge matches nothing.
+            with pytest.raises(HTTPException) as exc_info:
+                await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+            assert exc_info.value.status_code == 404
+        else:
+            await update_thread_metadata(session, "t-1", "asst-1", "agent", user_id="owner")
+
+        where = str(session.execute.await_args.args[0].whereclause.compile(dialect=postgresql.dialect()))
+        assert "thread.user_id" in where
 
     async def test_thread_gone_before_the_update_is_a_404(self) -> None:
         session = _session_returning(SimpleNamespace(user_id="owner"))

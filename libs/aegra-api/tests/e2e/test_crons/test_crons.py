@@ -545,3 +545,46 @@ async def test_cron_example_seconds_schedule_fires_on_live_scheduler() -> None:
         if cron_id is not None:
             await client.crons.delete(cron_id)
         await client.threads.delete(thread_id)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_cron_whose_runs_fail_still_advances_on_live_scheduler() -> None:
+    """A failing cron left due sorts first in every batch and keeps all other crons from firing."""
+    if not settings.cron.CRON_ALLOW_SECONDS_SCHEDULE:
+        pytest.skip("requires CRON_ALLOW_SECONDS_SCHEDULE=true")
+    if settings.cron.CRON_POLL_INTERVAL_SECONDS > 2:
+        pytest.skip("requires CRON_POLL_INTERVAL_SECONDS<=2 for a fast smoke test")
+
+    client = get_e2e_client()
+    assistant = await client.assistants.create(
+        graph_id="agent", config={"tags": ["e2e-cron-failing"]}, if_exists="do_nothing"
+    )
+    assistant_id = assistant["assistant_id"]
+    # A disabled create skips run setup, so a config the run path rejects is stored.
+    cron = await _create_cron_via_http(
+        {
+            "assistant_id": assistant_id,
+            "schedule": "*/2 * * * * *",
+            "input": {"messages": [{"role": "user", "content": f"cron-failing-{uuid4()}"}]},
+            "config": {"configurable": "not-a-mapping"},
+            "enabled": False,
+        }
+    )
+    cron_id = cron["cron_id"]
+
+    try:
+        enabled = await client.crons.update(cron_id, enabled=True)
+        seen = {enabled["next_run_date"]}
+        for _ in range(20):
+            await asyncio.sleep(1)
+            current = next(
+                c for c in await _search_crons_via_http({"assistant_id": assistant_id}) if c["cron_id"] == cron_id
+            )
+            seen.add(current["next_run_date"])
+            if len(seen) >= 3:
+                break
+        elog("failing cron next_run_date values", sorted(seen))
+        assert len(seen) >= 3
+    finally:
+        await client.crons.delete(cron_id)

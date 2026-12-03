@@ -364,6 +364,76 @@ def test_cron_update_create_run_handler_sees_the_merged_run(monkeypatch: pytest.
     assert seen == [{**seen[0], "assistant_id": "agent", "input": {"q": 2}, "context": {"a": 1}, "thread_id": "t-1"}]
 
 
+def _recording_auth(seen: list[tuple[str, str]]) -> Auth:
+    auth = Auth()
+
+    @auth.on
+    async def record(ctx: Any, value: Any) -> bool:
+        seen.append((ctx.resource, ctx.action))
+        return True
+
+    return auth
+
+
+@pytest.mark.parametrize(("thread_id", "thread_event"), [("t-1", ("threads", "read")), (None, ("threads", "search"))])
+def test_cron_update_that_will_fire_walks_the_cron_create_chain(
+    monkeypatch: pytest.MonkeyPatch, thread_id: str | None, thread_event: tuple[str, str]
+) -> None:
+    seen: list[tuple[str, str]] = []
+    stored = SimpleNamespace(assistant_id="agent", thread_id=thread_id, payload={"input": {"q": 1}}, enabled=False)
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    monkeypatch.setattr(CronService, "update_cron", AsyncMock(side_effect=RuntimeError("stop after update")))
+    app = _build_app(_recording_auth(seen), monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.patch("/runs/crons/cron-1", json={"enabled": True})
+
+    assert seen == [("crons", "update"), ("assistants", "read"), thread_event, ("threads", "create_run")]
+
+
+def test_cron_update_that_only_disables_skips_the_assistant_and_thread_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, str]] = []
+    stored = SimpleNamespace(assistant_id="agent", thread_id="t-1", payload={"input": {"q": 1}}, enabled=True)
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    monkeypatch.setattr(CronService, "update_cron", AsyncMock(side_effect=RuntimeError("stop after update")))
+    app = _build_app(_recording_auth(seen), monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.patch("/runs/crons/cron-1", json={"enabled": False})
+
+    assert seen == [("crons", "update")]
+
+
+@pytest.mark.parametrize(
+    ("resource", "thread_id", "message"),
+    [("assistants", None, "Assistant 'agent' not found"), ("threads", "t-1", "Thread 't-1' not found")],
+)
+def test_cron_update_cannot_enable_a_cron_on_an_assistant_or_thread_the_filter_hides(
+    monkeypatch: pytest.MonkeyPatch, resource: str, thread_id: str | None, message: str
+) -> None:
+    from aegra_api.core import auth_scope
+
+    auth = Auth()
+
+    @auth.on
+    async def scope(ctx: Any, value: Any) -> dict[str, Any] | bool:
+        return {"team": "blue"} if (ctx.resource, ctx.action) == (resource, "read") else True
+
+    stored = SimpleNamespace(assistant_id="agent", thread_id=thread_id, payload={"input": {"q": 1}}, enabled=False)
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    update_cron = AsyncMock()
+    monkeypatch.setattr(CronService, "update_cron", update_cron)
+    app = _build_app(auth, monkeypatch)
+    _hidden_rows(app, monkeypatch, (auth_scope, "get_session_maker"))
+
+    with TestClient(app) as client:
+        response = client.patch("/runs/crons/cron-1", json={"enabled": True})
+
+    assert response.status_code == 404
+    assert message in response.text
+    update_cron.assert_not_awaited()
+
+
 def test_store_get_handler_receives_parsed_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
     """GET must dispatch the parsed namespace list, not the raw dot-string.
 
@@ -729,6 +799,8 @@ def _hidden_rows(app: FastAPI, monkeypatch: pytest.MonkeyPatch, *targets: tuple[
 
 FILTERED_THREAD_ROUTES = [
     ("GET", "/threads/t-1/state", None),
+    ("POST", "/threads/t-1/state", {}),
+    ("POST", "/threads/t-1/state", {"subgraphs": True}),
     ("GET", "/threads/t-1/state/ckpt-1", None),
     ("POST", "/threads/t-1/state/checkpoint", {}),
     ("GET", "/threads/t-1/history", None),

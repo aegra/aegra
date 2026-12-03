@@ -9,9 +9,9 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from aegra_api.api.crons import _authorize_cron_create, _create_cron_atomic, _trigger_first_run
+from aegra_api.api.crons import _authorize_cron_create, _create_cron_atomic, _trigger_first_run, update_cron
 from aegra_api.models import Run, User
-from aegra_api.models.crons import CronCreate
+from aegra_api.models.crons import CronCreate, CronUpdate
 
 
 def _make_cron(
@@ -245,3 +245,64 @@ class TestCreateCronAtomic:
 
         assert [c[0] for c in order.mock_calls] == ["rollback", "delete_cron"]
         service.delete_cron.assert_awaited_once_with("cron-1", "u")
+
+
+class TestUpdateCronAuthorization:
+    """A cron the update leaves able to fire is authorized like a new one."""
+
+    @pytest.fixture
+    def user(self) -> User:
+        return User(identity="alice", scopes=[])
+
+    @staticmethod
+    def _service(*, enabled: bool, thread_id: str | None = "t-42") -> Mock:
+        stored = SimpleNamespace(
+            assistant_id="agent-1", thread_id=thread_id, payload={"input": {"q": 1}}, enabled=enabled
+        )
+        return Mock(get_owned_cron=AsyncMock(return_value=stored), update_cron=AsyncMock(return_value="updated"))
+
+    @staticmethod
+    def _events(mock_handle: AsyncMock) -> list[tuple[str, str]]:
+        return [(call.args[0].resource, call.args[0].action) for call in mock_handle.await_args_list]
+
+    @pytest.mark.asyncio
+    async def test_enabling_a_cron_rechecks_its_assistant_and_thread(self, user: User) -> None:
+        service = self._service(enabled=False)
+
+        with _patch_handle_event() as mock_handle:
+            result = await update_cron("cron-1", CronUpdate(enabled=True), user=user, service=service)
+
+        assert result == "updated"
+        assert self._events(mock_handle) == [
+            ("crons", "update"),
+            ("assistants", "read"),
+            ("threads", "read"),
+            ("threads", "create_run"),
+        ]
+        assert mock_handle.await_args_list[2].args[1] == {"thread_id": "t-42"}
+
+    @pytest.mark.asyncio
+    async def test_disabling_a_cron_only_dispatches_crons_update(self, user: User) -> None:
+        service = self._service(enabled=True)
+
+        with _patch_handle_event() as mock_handle:
+            await update_cron("cron-1", CronUpdate(enabled=False), user=user, service=service)
+
+        assert self._events(mock_handle) == [("crons", "update")]
+        service.update_cron.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_assistants_read_denial_stops_the_update(self, user: User) -> None:
+        from fastapi import HTTPException
+
+        async def deny_assistant(ctx: Any, _value: dict[str, object]) -> None:
+            if ctx.resource == "assistants":
+                raise HTTPException(status_code=403, detail="denied")
+
+        service = self._service(enabled=False, thread_id=None)
+
+        with _patch_handle_event(side_effect=deny_assistant), pytest.raises(HTTPException) as exc_info:
+            await update_cron("cron-1", CronUpdate(enabled=True), user=user, service=service)
+
+        assert exc_info.value.status_code == 403
+        service.update_cron.assert_not_awaited()

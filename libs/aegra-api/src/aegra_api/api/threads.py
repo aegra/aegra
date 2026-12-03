@@ -19,6 +19,7 @@ from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
+from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.database import db_manager
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -520,6 +521,9 @@ async def update_thread_state(
     """
     # GET-shim only fires when body has no mutation or checkpoint targeting.
     if request.values is None and request.as_node is None and request.checkpoint_id is None and not request.checkpoint:
+        # The route authorizes as threads.update, whose returned dict is not a filter, so authorize the read here.
+        filters = await handle_event(build_auth_context(user, "threads", "read"), {"thread_id": thread_id})
+        await ensure_thread_visible(thread_id, user, filters)
         return await get_thread_state(
             thread_id=thread_id,
             subgraphs=request.subgraphs or False,

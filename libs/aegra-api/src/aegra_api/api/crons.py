@@ -289,6 +289,8 @@ async def _create_cron_atomic(
     if request.enabled is False:
         return _cron_to_response(cron)
 
+    # Read now: the rollback below expires the row, and an expired attribute cannot load here.
+    cron_id = cron.cron_id
     try:
         return await _trigger_first_run(session, cron, user, thread_id=thread_id)
     except Exception:
@@ -296,12 +298,9 @@ async def _create_cron_atomic(
             # Drop the failed run setup (thread metadata merge, or a failed transaction) so the
             # delete below runs on a clean session; the cron row itself was committed already.
             await session.rollback()
-            await service.delete_cron(cron.cron_id, user.identity)
+            await service.delete_cron(cron_id, user.identity)
         except Exception:
-            logger.exception(
-                "Failed to roll back cron after first-run setup error",
-                cron_id=cron.cron_id,
-            )
+            logger.exception("Failed to roll back cron after first-run setup error", cron_id=cron_id)
         raise
 
 

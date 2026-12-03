@@ -451,6 +451,26 @@ async def test_cron_review_guards_reject_bad_http_requests(payload: dict[str, An
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_cron_create_and_update_reject_empty_timezone() -> None:
+    payload = {"assistant_id": "cron_example", "schedule": "0 9 * * *", "enabled": False, "input": {"messages": []}}
+    cron = await _create_cron_via_http({**payload, "timezone": "UTC"})
+    try:
+        status, body = await _post_json("/runs/crons", {**payload, "timezone": ""})
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            updated = await client.patch(f"/runs/crons/{cron['cron_id']}", json={"timezone": ""})
+
+        assert (status, updated.status_code) == (422, 422)
+        assert body["message"].startswith("Invalid timezone:")
+        assert updated.json()["message"].startswith("Invalid timezone:")
+        crons = await get_e2e_client().crons.search(assistant_id=cron["assistant_id"])
+        stored = next(row for row in crons if row["cron_id"] == cron["cron_id"])
+        assert stored["payload"]["timezone"] == "UTC"
+    finally:
+        await get_e2e_client().crons.delete(cron["cron_id"])
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_cron_with_timezone() -> None:
     """Create a cron with an IANA timezone; verify the timezone is stored in payload."""
     client = get_e2e_client()
@@ -537,3 +557,46 @@ async def test_cron_example_seconds_schedule_fires_on_live_scheduler() -> None:
         if cron_id is not None:
             await client.crons.delete(cron_id)
         await client.threads.delete(thread_id)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_cron_whose_runs_fail_still_advances_on_live_scheduler() -> None:
+    """A failing cron left due sorts first in every batch and keeps all other crons from firing."""
+    if not settings.cron.CRON_ALLOW_SECONDS_SCHEDULE:
+        pytest.skip("requires CRON_ALLOW_SECONDS_SCHEDULE=true")
+    if settings.cron.CRON_POLL_INTERVAL_SECONDS > 2:
+        pytest.skip("requires CRON_POLL_INTERVAL_SECONDS<=2 for a fast smoke test")
+
+    client = get_e2e_client()
+    assistant = await client.assistants.create(
+        graph_id="agent", config={"tags": ["e2e-cron-failing"]}, if_exists="do_nothing"
+    )
+    assistant_id = assistant["assistant_id"]
+    # A disabled create skips run setup, so a config the run path rejects is stored.
+    cron = await _create_cron_via_http(
+        {
+            "assistant_id": assistant_id,
+            "schedule": "*/2 * * * * *",
+            "input": {"messages": [{"role": "user", "content": f"cron-failing-{uuid4()}"}]},
+            "config": {"configurable": "not-a-mapping"},
+            "enabled": False,
+        }
+    )
+    cron_id = cron["cron_id"]
+
+    try:
+        enabled = await client.crons.update(cron_id, enabled=True)
+        seen = {enabled["next_run_date"]}
+        for _ in range(20):
+            await asyncio.sleep(1)
+            current = next(
+                c for c in await _search_crons_via_http({"assistant_id": assistant_id}) if c["cron_id"] == cron_id
+            )
+            seen.add(current["next_run_date"])
+            if len(seen) >= 3:
+                break
+        elog("failing cron next_run_date values", sorted(seen))
+        assert len(seen) >= 3
+    finally:
+        await client.crons.delete(cron_id)

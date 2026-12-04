@@ -171,7 +171,7 @@ Two ways to configure the database connection:
     PGSSLMODE=require
     ```
 
-    The URL is used directly by both SQLAlchemy and LangGraph with the appropriate driver prefix applied automatically. Set `PGSSLMODE` as an env var for managed Postgres (RDS, Azure, GCP) that requires TLS; both drivers read it. See [TLS/SSL options](/reference/environment-variables#tls--ssl) for details, including how `?sslmode=` in the URL is handled.
+    The URL is used directly by both SQLAlchemy and LangGraph with the appropriate driver prefix applied automatically. Set `PGSSLMODE` as an env var for managed Postgres (RDS, Azure, GCP) that requires TLS; both drivers read it. See [TLS/SSL options](/reference/environment-variables#tls-/-ssl) for details, including how `?sslmode=` in the URL is handled.
   </Tab>
   <Tab title="Individual fields">
     Used when `DATABASE_URL` is not set:

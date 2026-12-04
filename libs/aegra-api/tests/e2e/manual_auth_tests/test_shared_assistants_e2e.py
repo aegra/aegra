@@ -211,15 +211,16 @@ class TestTeamSharedAssistants:
         async with httpx.AsyncClient(base_url=get_server_url(), timeout=30.0) as http:
             assistant_id, _ = await _alice_creates(http)
             thread_id = (await http.post("/threads", headers=BOB, json={})).json()["thread_id"]
-            created = await http.post(
-                f"/threads/{thread_id}/runs/crons",
-                headers=BOB,
-                json={"assistant_id": assistant_id, "schedule": "*/5 * * * * *", "input": RUN_INPUT},
-            )
-            assert created.status_code == 200, created.text
-            search = await http.post("/runs/crons/search", headers=BOB, json={"thread_id": thread_id})
-            cron_id = search.json()[0]["cron_id"]
+            cron_id: str | None = None
             try:
+                created = await http.post(
+                    f"/threads/{thread_id}/runs/crons",
+                    headers=BOB,
+                    json={"assistant_id": assistant_id, "schedule": "*/5 * * * * *", "input": RUN_INPUT},
+                )
+                assert created.status_code == 200, created.text
+                search = await http.post("/runs/crons/search", headers=BOB, json={"thread_id": thread_id})
+                cron_id = search.json()[0]["cron_id"]
                 runs: list[dict[str, Any]] = []
                 for _ in range(30):
                     runs = (await http.get(f"/threads/{thread_id}/runs", headers=BOB)).json()
@@ -227,7 +228,9 @@ class TestTeamSharedAssistants:
                         break
                     await asyncio.sleep(1)
             finally:
-                await http.delete(f"/runs/crons/{cron_id}", headers=BOB)
+                if cron_id is not None:
+                    await http.delete(f"/runs/crons/{cron_id}", headers=BOB)
+                await http.delete(f"/threads/{thread_id}", headers=BOB)
 
         elog("Runs fired on the teammate's thread", [{"run_id": r["run_id"], "status": r["status"]} for r in runs])
         assert len(runs) >= 2, "the scheduler did not fire the cron on the shared assistant"

@@ -267,6 +267,43 @@ async def test_legacy_cached_uuid_is_reserved_after_cache_removal(case: Retentio
     assert response.status_code == 409
 
 
+@pytest.mark.parametrize("suffix", ["", "/stream", "/wait"])
+async def test_legacy_id_rejection_leaves_thread_unchanged(case: RetentionCase, suffix: str) -> None:
+    run_id = str(uuid4())
+    broker = case.broker.get_or_create_broker(run_id)
+    broker.mark_finished()
+    original_metadata = {"unrelated": "preserve-me"}
+    async with case.sessions() as session:
+        thread = await session.get(Thread, case.legacy_thread_id)
+        assert thread is not None
+        thread.metadata_json = original_metadata.copy()
+        await session.commit()
+        original_status = thread.status
+        original_updated_at = thread.updated_at
+
+    response = await case.http.post(
+        f"/threads/{case.legacy_thread_id}/runs{suffix}",
+        json={
+            "assistant_id": case.assistant_id,
+            "run_id": run_id,
+            "input": {"messages": [{"type": "human", "content": "must-not-update-thread"}]},
+        },
+        headers={"x-test-owner": "owner-a"},
+    )
+    assert response.status_code == 409
+    async with case.sessions() as session:
+        thread = await session.get(Thread, case.legacy_thread_id)
+        assert thread is not None
+        assert thread.metadata_json == original_metadata
+        assert thread.status == original_status
+        assert thread.updated_at == original_updated_at
+        assert await session.get(Run, run_id) is None
+        reserved = await session.scalar(
+            text("SELECT run_id FROM run_id_reservations WHERE run_id = :run_id"), {"run_id": run_id}
+        )
+        assert reserved == run_id
+
+
 async def test_reproduces_old_replay_leak_without_reservation_protection(
     case: RetentionCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -73,3 +73,12 @@ async def test_redis_checks_replay_counter_and_completion_state(monkeypatch: pyt
         f"{manager._counter_prefix}{RUN_ID}",
         f"{manager._channel_prefix}done:{RUN_ID}",
     )
+
+
+async def test_redis_local_broker_rejects_reuse_without_remote_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = AsyncMock()
+    monkeypatch.setattr("aegra_api.services.redis_broker.redis_manager.get_client", lambda: client)
+    manager = RedisBrokerManager()
+    manager.get_or_create_broker(RUN_ID)
+    assert await manager.has_retained_run_state(RUN_ID)
+    client.exists.assert_not_awaited()

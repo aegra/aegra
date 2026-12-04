@@ -314,7 +314,7 @@ def stamp(ctx, value):
 async def stamp_on_create(ctx, value):
     stamp(ctx, value)
 
-# Stamped on update too, or the owner could move an assistant into another team.
+# Stamped on update too, or the owner's update could move an assistant into another team.
 @auth.on.assistants.update
 async def stamp_on_update(ctx, value):
     stamp(ctx, value)
@@ -332,6 +332,7 @@ async def search_in_team(ctx, value):
 
 - The server refuses to start in `handler` mode unless an auth module is loaded and a handler covers both `assistants.read` and `assistants.search` (at any level of the [resolution priority](#resolution-priority)). A handler that returns `None` or `True` there admits every caller to every assistant.
 - Everyone your handler admits can read the assistant's `config` and `context`, and their runs use them. Keep secrets out of both.
+- Set-latest runs your `assistants.update` handler with the `version` in `value`, then restores the metadata stored with that version. A stamp the handler sets in that call is not applied, so promoting a version that was stamped for another team shares the assistant with that team again. To prevent it, return `False` from `assistants.update` when `value` carries a `version`, and roll back with an update instead, which the handler stamps.
 - Threads, runs and crons a user creates on a shared assistant belong to that user. Deleting the assistant still removes every run and cron on it, other users' included: their threads stay, and runs that are still active are not cancelled (see [when a webhook fires](/guides/webhooks#when-it-fires)).
 - A scheduled firing runs without your handlers and looks the assistant up by id. Revoking a user's access to an assistant does not stop the crons they already created on it; delete those crons.
 

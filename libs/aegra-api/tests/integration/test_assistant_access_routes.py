@@ -219,3 +219,28 @@ def test_write_routes_stay_with_the_owner(
     compiled = seen[-1].whereclause.compile(dialect=postgresql.dialect())
     assert "assistant.user_id" in str(compiled)
     assert "test-user" in compiled.params.values()
+
+
+def _refuse_set_latest() -> Auth:
+    auth = Auth()
+
+    @auth.on.assistants.update
+    async def refuse_a_version(ctx: Any, value: Any) -> bool | None:
+        if value.get("version") is not None:
+            return False
+        return None
+
+    return auth
+
+
+def test_an_update_handler_can_refuse_set_latest_and_still_pass_an_update(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _build_app(_refuse_set_latest(), monkeypatch, [])
+
+    with make_client(app) as client:
+        promoted = client.post("/assistants/a-1/latest", json={"version": 1})
+        patched = client.patch("/assistants/a-1", json={"name": "renamed"})
+
+    assert promoted.status_code == 403
+    assert patched.status_code == 404

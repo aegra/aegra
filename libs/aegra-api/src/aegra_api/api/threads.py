@@ -818,8 +818,8 @@ async def get_thread_history_post(
         # Convert outside the async with so the graph context is closed first
         thread_states = thread_state_service.convert_snapshots_to_thread_states(state_snapshots, thread_id)
 
-        if (include := request.state_field_include()) is not None:
-            return JSONResponse([state.model_dump(mode="json", include=include) for state in thread_states])
+        if request.select:
+            return JSONResponse(request.project_states(thread_states))
         return thread_states
 
     except HTTPException:

@@ -269,12 +269,19 @@ class ThreadHistoryRequest(BaseModel):
     subgraphs: bool | None = Field(False, description="Include states from subgraphs")
     checkpoint_ns: str | None = Field(None, description="Checkpoint namespace")
 
-    def state_field_include(self) -> dict[str, Literal[True] | set[str]] | None:
-        """Build the Pydantic include map once for the whole page of history."""
-        if not self.select:
-            return None
-        include: dict[str, Literal[True] | set[str]] = {field: True for field in self.select if "." not in field}
-        channels = {field.removeprefix("values.") for field in self.select if field.startswith("values.")}
-        if channels and "values" not in include:
-            include["values"] = channels
-        return include
+    def project_states(self, states: list[ThreadState]) -> list[dict[str, Any]]:
+        """Serialize just the requested fields of each checkpoint."""
+        fields = set(self.select or [])
+        channels = {field.removeprefix("values.") for field in fields if field.startswith("values.")}
+        filter_channels = bool(channels) and "values" not in fields
+        if filter_channels:
+            fields.add("values")
+
+        result = []
+        for state in states:
+            if filter_channels:
+                # A channel named __all__ is a literal key, but it is a wildcard in Pydantic's nested include.
+                values = {key: state.values[key] for key in channels if key in state.values}
+                state = state.model_copy(update={"values": values})
+            result.append(state.model_dump(mode="json", include=fields or None))
+        return result

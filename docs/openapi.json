@@ -4911,7 +4911,7 @@
               }
             ],
             "title": "Run Id",
-            "description": "Client-supplied run UUID. Omit to generate one. Existing IDs return 409."
+            "description": "Client-supplied run UUID. Omit to generate one. Used IDs return 409 even after deletion."
           },
           "input": {
             "anyOf": [

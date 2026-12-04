@@ -252,9 +252,22 @@ the field, or sending `null`, keeps server-generated IDs.
 }
 ```
 
-An invalid UUID returns `422`. Reusing an existing run ID returns `409`, including
-on another thread; the existing execution is never overwritten or submitted
-again. This is uniqueness enforcement, not an idempotency-key contract.
+An invalid UUID returns `422`. Reusing a used run ID returns `409`, including
+after run deletion, thread deletion or TTL cleanup. The migration backfills
+existing run IDs; a PostgreSQL trigger reserves every subsequently created ID,
+including server-generated IDs. Reservations retain only identifiers and have
+no cascading foreign key. Do not truncate this table to reclaim IDs.
+
+Previously retired IDs may survive only in broker/replay/counter/completion
+state. The client-ID creation path checks this legacy state and permanently
+reserves detected IDs before rejecting them. An unavailable Redis check or a
+missing reservation trigger fails closed with `503`. Each metadata database
+must have an isolated broker keyspace.
+
+Apply migrations and drain/restart all API/worker processes before enabling
+client IDs; do not mix this implementation with the earlier unsafe client-ID
+implementation. On downgrade, disable client IDs first: removing reservations
+removes lifetime uniqueness. This is not an idempotency-key contract.
 
 Clients must wait for run creation to be acknowledged before cancelling it.
 Knowing a UUID does not reserve an execution that has not been created yet.

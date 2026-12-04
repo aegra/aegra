@@ -347,6 +347,18 @@ class RedisBrokerManager(BaseBrokerManager):
         """Get an existing broker from the local cache, or None."""
         return self._brokers.get(run_id)
 
+    async def has_retained_run_state(self, run_id: str) -> bool:
+        if await super().has_retained_run_state(run_id):
+            return True
+        client = redis_manager.get_client()
+        return bool(
+            await client.exists(
+                f"{self._cache_prefix}{run_id}",
+                f"{self._counter_prefix}{run_id}",
+                f"{self._channel_prefix}done:{run_id}",
+            )
+        )
+
     def cleanup_broker(self, run_id: str) -> None:
         broker = self._brokers.pop(run_id, None)
         if broker:

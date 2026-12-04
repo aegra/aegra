@@ -192,6 +192,13 @@ class Run(Base):
     )
 
 
+class RunIdReservation(Base):
+    """Global identifier tombstones; no user data or cascading foreign key."""
+
+    __tablename__ = "run_id_reservations"
+    run_id: Mapped[str] = mapped_column(Text, primary_key=True)
+
+
 class Cron(Base):
     __tablename__ = "crons"
 

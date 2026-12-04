@@ -20,7 +20,7 @@ ASSISTANT_ID = "00000000-0000-4000-8000-000000000003"
 
 
 class RunIdConflict(UniqueViolationError):
-    constraint_name: str = "runs_pkey"
+    constraint_name: str = "run_id_reservations_pkey"
 
 
 @pytest.fixture
@@ -44,6 +44,7 @@ def session(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     monkeypatch.setattr(mod, "get_langgraph_service", lambda: service)
     monkeypatch.setattr(mod, "update_thread_metadata", AsyncMock())
     monkeypatch.setattr(mod, "set_thread_status", AsyncMock())
+    monkeypatch.setattr(mod, "validate_client_run_id", AsyncMock())
     monkeypatch.setattr(mod, "uuid4", lambda: GENERATED_ID)
     return value
 

@@ -45,7 +45,8 @@ async def cleanup(client: httpx.AsyncClient, thread_id: str, run_id: str | None)
             elog("Run cleanup failed", {"error_type": type(error).__name__})
     try:
         response = await client.delete(f"/threads/{thread_id}")
-        response.raise_for_status()
+        if response.status_code != 404:
+            response.raise_for_status()
     except httpx.HTTPError as error:
         elog("Thread cleanup failed", {"error_type": type(error).__name__})
 
@@ -97,3 +98,36 @@ async def test_concurrent_client_id_creates_only_one_run(client: httpx.AsyncClie
         assert [run.run_id for run in runs] == [run_id]
     finally:
         await cleanup(client, thread.thread_id, run_id)
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("deletion", ["run", "thread"])
+async def test_retired_id_cannot_replay_or_finish_a_new_execution(client: httpx.AsyncClient, deletion: str) -> None:
+    first = await create_thread(client)
+    second = await create_thread(client)
+    run_id = str(uuid4())
+    marker = f"retired-private-marker-{uuid4().hex}"
+    try:
+        body = {
+            "assistant_id": await assistant_id(client),
+            "run_id": run_id,
+            "input": {"messages": [{"type": "human", "content": marker}]},
+            "interrupt_before": ["*"],
+            "stream_mode": ["values"],
+        }
+        old_stream = await client.post(f"/threads/{first.thread_id}/runs/stream", json=body)
+        old_stream.raise_for_status()
+        assert marker in old_stream.text
+        path = f"/threads/{first.thread_id}/runs/{run_id}" if deletion == "run" else f"/threads/{first.thread_id}"
+        deleted = await client.delete(path)
+        assert deleted.status_code == (204 if deletion == "run" else 200)
+        for suffix in ["", "/stream", "/wait"]:
+            attempted = await client.post(f"/threads/{second.thread_id}/runs{suffix}", json=body)
+            assert attempted.status_code == 409
+            assert marker not in attempted.text
+        response = await client.get(f"/threads/{second.thread_id}/runs")
+        response.raise_for_status()
+        assert response.json() == []
+    finally:
+        await cleanup(client, first.thread_id, None)
+        await cleanup(client, second.thread_id, None)

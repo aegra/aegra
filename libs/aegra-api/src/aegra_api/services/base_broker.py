@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any
 
+from aegra_api.core.active_runs import active_runs
 from aegra_api.models.enums import RunCancellationAction
 
 # How long a finished run's events stay replayable, both backends. Reconnects
@@ -55,6 +56,9 @@ class BaseRunBroker(ABC):
 
 class BaseBrokerManager(ABC):
     """Abstract base class for managing multiple RunBroker instances"""
+
+    async def has_retained_run_state(self, run_id: str) -> bool:
+        return self.get_broker(run_id) is not None or run_id in active_runs
 
     @abstractmethod
     def get_or_create_broker(self, run_id: str) -> BaseRunBroker:

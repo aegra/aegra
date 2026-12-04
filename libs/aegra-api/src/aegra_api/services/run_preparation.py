@@ -12,9 +12,11 @@ from uuid import uuid4
 
 import structlog
 from asgi_correlation_id import correlation_id
+from asyncpg import UniqueViolationError
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, CursorResult, case, func, literal_column, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.config import load_checkpointer_config
@@ -31,6 +33,7 @@ from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, Run
 from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
+from aegra_api.services.run_id_reservation import validate_client_run_id
 from aegra_api.services.run_status import set_thread_status
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
 from aegra_api.settings import settings
@@ -331,7 +334,7 @@ async def _prepare_run(
         await ensure_webhook_allowed(request.webhook)
     await _validate_resume_command(session, thread_id, request.command)
 
-    run_id = str(uuid4())
+    run_id = str(request.run_id or uuid4())
     langgraph_service = get_langgraph_service()
     logger.info(
         "Scheduling run",
@@ -371,6 +374,9 @@ async def _prepare_run(
     available_graphs = langgraph_service.list_graphs()
     if assistant.graph_id not in available_graphs:
         raise HTTPException(404, f"Graph '{assistant.graph_id}' not found for assistant")
+
+    if request.run_id is not None:
+        await validate_client_run_id(session, run_id)
 
     # Mark thread as busy and update metadata
     await update_thread_metadata(
@@ -436,7 +442,18 @@ async def _prepare_run(
         execution_params=exec_params,
     )
     session.add(run_orm)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as error:
+        await session.rollback()
+        conflict = error.orig.__cause__ if error.orig is not None else None
+        if (
+            request.run_id is not None
+            and isinstance(conflict, UniqueViolationError)
+            and getattr(conflict, "constraint_name", None) in {"runs_pkey", "run_id_reservations_pkey"}
+        ):
+            raise HTTPException(status_code=409, detail="Run ID already exists") from None
+        raise
 
     run = Run.model_validate(run_orm)
 

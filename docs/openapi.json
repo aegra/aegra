@@ -4900,6 +4900,19 @@
             "title": "Assistant Id",
             "description": "Assistant to execute"
           },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id",
+            "description": "Client-supplied run UUID. Omit to generate one. Reserved IDs return 409 even after deletion. Legacy IDs deleted before migration may be accepted again if no row or runtime state remains."
+          },
           "input": {
             "anyOf": [
               {

@@ -238,6 +238,44 @@ output = await client.runs.join(thread_id=thread_id, run_id=run["run_id"])
 print(output)
 ```
 
+### Client-supplied run IDs
+
+HTTP run-creation requests can include an optional `run_id` UUID. Aegra uses it
+as the execution ID returned in the run record and stream metadata. Omitting
+the field, or sending `null`, keeps server-generated IDs.
+
+```json
+{
+  "assistant_id": "agent",
+  "run_id": "00000000-0000-4000-8000-000000000001",
+  "input": {"messages": [{"type": "human", "content": "Hello"}]}
+}
+```
+
+An invalid UUID returns `422`. Reusing a reserved run ID returns `409`, including
+after run deletion, thread deletion or TTL cleanup. This guarantee covers IDs
+backfilled by the migration, subsequently created IDs, and detected legacy IDs.
+Historical IDs deleted before migration with no remaining row or runtime state
+cannot be recovered and may be accepted again. The migration backfills
+existing run IDs; a PostgreSQL trigger reserves every subsequently created ID,
+including server-generated IDs. Reservations retain only identifiers and have
+no cascading foreign key. Do not truncate this table to reclaim IDs.
+
+Previously retired IDs may survive only in broker/replay/counter/completion
+state. The client-ID creation path checks this legacy state and permanently
+reserves detected IDs before rejecting them. An unavailable Redis check or a
+missing reservation trigger fails closed with `503`. Each metadata database
+must have an isolated broker keyspace.
+
+Apply migrations and drain/restart all API/worker processes before enabling
+client IDs; do not mix this implementation with the earlier unsafe client-ID
+implementation. On downgrade, disable client IDs first: removing reservations
+removes lifetime uniqueness. This is not an idempotency-key contract.
+
+Clients must wait for run creation to be acknowledged before cancelling it.
+Knowing a UUID does not reserve an execution that has not been created yet.
+SDKs that do not expose `run_id` need request customization to send this field.
+
 ## Cancelling runs
 
 Stop a running execution. `cancel` (the default) and `interrupt` are currently

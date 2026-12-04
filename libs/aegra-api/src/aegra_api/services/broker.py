@@ -135,6 +135,9 @@ class BrokerManager(BaseBrokerManager):
     def get_broker(self, run_id: str) -> RunBroker | None:
         return self._brokers.get(run_id)
 
+    async def has_retained_run_state(self, run_id: str) -> bool:
+        return await super().has_retained_run_state(run_id) or run_id in self._event_counters
+
     def cleanup_broker(self, run_id: str) -> None:
         if run_id in self._brokers:
             self._brokers[run_id].mark_finished()

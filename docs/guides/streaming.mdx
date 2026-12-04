@@ -238,6 +238,28 @@ output = await client.runs.join(thread_id=thread_id, run_id=run["run_id"])
 print(output)
 ```
 
+### Client-supplied run IDs
+
+HTTP run-creation requests can include an optional `run_id` UUID. Aegra uses it
+as the execution ID returned in the run record and stream metadata. Omitting
+the field, or sending `null`, keeps server-generated IDs.
+
+```json
+{
+  "assistant_id": "agent",
+  "run_id": "00000000-0000-4000-8000-000000000001",
+  "input": {"messages": [{"type": "human", "content": "Hello"}]}
+}
+```
+
+An invalid UUID returns `422`. Reusing an existing run ID returns `409`, including
+on another thread; the existing execution is never overwritten or submitted
+again. This is uniqueness enforcement, not an idempotency-key contract.
+
+Clients must wait for run creation to be acknowledged before cancelling it.
+Knowing a UUID does not reserve an execution that has not been created yet.
+SDKs that do not expose `run_id` need request customization to send this field.
+
 ## Cancelling runs
 
 Stop a running execution. `cancel` (the default) and `interrupt` are currently

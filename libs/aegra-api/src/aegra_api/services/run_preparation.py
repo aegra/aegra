@@ -12,9 +12,11 @@ from uuid import uuid4
 
 import structlog
 from asgi_correlation_id import correlation_id
+from asyncpg import UniqueViolationError
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, CursorResult, case, func, literal_column, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.config import load_checkpointer_config
@@ -331,7 +333,7 @@ async def _prepare_run(
         await ensure_webhook_allowed(request.webhook)
     await _validate_resume_command(session, thread_id, request.command)
 
-    run_id = str(uuid4())
+    run_id = str(request.run_id or uuid4())
     langgraph_service = get_langgraph_service()
     logger.info(
         "Scheduling run",
@@ -436,7 +438,18 @@ async def _prepare_run(
         execution_params=exec_params,
     )
     session.add(run_orm)
-    await session.commit()
+    try:
+        await session.commit()
+    except IntegrityError as error:
+        await session.rollback()
+        conflict = error.orig.__cause__ if error.orig is not None else None
+        if (
+            request.run_id is not None
+            and isinstance(conflict, UniqueViolationError)
+            and getattr(conflict, "constraint_name", None) == "runs_pkey"
+        ):
+            raise HTTPException(status_code=409, detail="Run ID already exists") from None
+        raise
 
     run = Run.model_validate(run_orm)
 

@@ -68,6 +68,39 @@ async def test_history_endpoint_e2e():
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_selected_history_preserves_checkpoint_tree_without_values() -> None:
+    client = get_e2e_client()
+    assistant = await client.assistants.create(graph_id="stress_test", if_exists="do_nothing")
+    thread_id = (await client.threads.create())["thread_id"]
+    await client.runs.wait(
+        thread_id,
+        assistant["assistant_id"],
+        input={"messages": [{"role": "user", "content": json.dumps({"delay": 0, "steps": 2})}]},
+    )
+    head = (await client.threads.get_history(thread_id, limit=1))[0]
+    parent = head["parent_checkpoint"]
+    assert parent is not None
+    fork = await client.threads.update_state(
+        thread_id, {"messages": [{"role": "user", "content": "edited"}]}, as_node="__start__", checkpoint=parent
+    )
+    history = await client.threads.get_history(thread_id)
+
+    async with httpx.AsyncClient(base_url=settings.app.SERVER_URL) as http:
+        response = await http.post(
+            f"/threads/{thread_id}/history", json={"select": ["checkpoint", "parent_checkpoint"]}
+        )
+    response.raise_for_status()
+
+    selected = response.json()
+    assert selected == [
+        {"checkpoint": state["checkpoint"], "parent_checkpoint": state["parent_checkpoint"]} for state in history
+    ]
+    siblings = {state["checkpoint"]["checkpoint_id"] for state in selected if state["parent_checkpoint"] == parent}
+    assert siblings == {head["checkpoint"]["checkpoint_id"], fork["checkpoint"]["checkpoint_id"]}
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_history_metadata_filter_returns_only_matching_checkpoints() -> None:
     """Regression: a history metadata filter selects checkpoints instead of failing with a 500."""
     client = get_e2e_client()

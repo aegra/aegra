@@ -1,7 +1,7 @@
 """Thread-related Pydantic models for Agent Protocol"""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
@@ -221,6 +221,18 @@ class ThreadState(BaseModel):
     parent_checkpoint_id: str | None = Field(None, description="Parent checkpoint ID (for backward compatibility)")
 
 
+class ThreadHistoryItem(ThreadState):
+    """A history entry may contain only the fields requested by the client."""
+
+    model_config = ConfigDict(json_schema_extra={"required": []})
+
+
+ThreadStateSelectField = (
+    Literal["values", "next", "tasks", "checkpoint", "metadata", "created_at", "parent_checkpoint", "interrupts"]
+    | Annotated[str, Field(pattern=r"^values\.[A-Za-z0-9_-]+$")]
+)
+
+
 class ThreadStateUpdate(BaseModel):
     """Request model for updating thread state"""
 
@@ -244,6 +256,9 @@ class ThreadStateUpdateResponse(BaseModel):
 class ThreadHistoryRequest(BaseModel):
     """Request model for thread history endpoint"""
 
+    select: list[ThreadStateSelectField] | None = Field(
+        None, description="Fields to return per checkpoint. Use values.<key> to select a single state channel."
+    )
     limit: int | None = Field(10, ge=1, le=1000, description="Number of states to return")
     before: dict[str, Any] | str | None = Field(
         None,
@@ -253,3 +268,13 @@ class ThreadHistoryRequest(BaseModel):
     checkpoint: dict[str, Any] | None = Field(None, description="Checkpoint for subgraph filtering")
     subgraphs: bool | None = Field(False, description="Include states from subgraphs")
     checkpoint_ns: str | None = Field(None, description="Checkpoint namespace")
+
+    def state_field_include(self) -> dict[str, Literal[True] | set[str]] | None:
+        """Build the Pydantic include map once for the whole page of history."""
+        if not self.select:
+            return None
+        include: dict[str, Literal[True] | set[str]] = {field: True for field in self.select if "." not in field}
+        channels = {field.removeprefix("values.") for field in self.select if field.startswith("values.")}
+        if channels and "values" not in include:
+            include["values"] = channels
+        return include

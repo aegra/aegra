@@ -128,6 +128,33 @@ def _ensure_thread(client: TestClient) -> str:
     return resp.json()["thread_id"]
 
 
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_history_returns_only_selected_checkpoint_fields(client: TestClient, mock_langgraph, method: str) -> None:
+    path = f"/threads/{_ensure_thread(client)}/history"
+    full = client.post(path, json={}).json()
+    assert len(full) == 2
+    fields = ["checkpoint", "parent_checkpoint"]
+
+    if method == "get":
+        response = client.get(path, params=[("select", field) for field in fields])
+    else:
+        response = client.post(path, json={"select": fields})
+
+    assert response.status_code == 200
+    assert response.json() == [{field: state[field] for field in fields} for state in full]
+
+
+@pytest.mark.parametrize("method", ["get", "post"])
+def test_history_rejects_unknown_select_field(client: TestClient, mock_langgraph, method: str) -> None:
+    path = f"/threads/{_ensure_thread(client)}/history"
+    if method == "get":
+        response = client.get(path, params={"select": "files"})
+    else:
+        response = client.post(path, json={"select": ["files"]})
+
+    assert response.status_code == 422
+
+
 def test_post_history_basic(client: TestClient, mock_langgraph):
     thread_id = _ensure_thread(client)
 

@@ -5,11 +5,12 @@ import contextlib
 import json
 import warnings
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +44,7 @@ from aegra_api.models import (
 )
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, AgentProtocolError
 from aegra_api.models.search_limit import effective_search_limit
+from aegra_api.models.threads import ThreadHistoryItem, ThreadStateSelectField
 from aegra_api.services.run_status import interrupt_run_before_delete
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
@@ -735,12 +737,12 @@ async def get_thread_state_at_checkpoint_post(
     return output
 
 
-@router.post("/threads/{thread_id}/history", response_model=list[ThreadState], responses={**NOT_FOUND})
+@router.post("/threads/{thread_id}/history", response_model=list[ThreadHistoryItem], responses={**NOT_FOUND})
 async def get_thread_history_post(
     thread_id: str,
     request: ThreadHistoryRequest,
     user: User = Depends(get_current_user),
-) -> list[ThreadState]:
+) -> list[ThreadState] | JSONResponse:
     """Get the checkpoint history for a thread (POST variant).
 
     Returns a list of past states ordered from newest to oldest. Use `limit`
@@ -816,6 +818,8 @@ async def get_thread_history_post(
         # Convert outside the async with so the graph context is closed first
         thread_states = thread_state_service.convert_snapshots_to_thread_states(state_snapshots, thread_id)
 
+        if (include := request.state_field_include()) is not None:
+            return JSONResponse([state.model_dump(mode="json", include=include) for state in thread_states])
         return thread_states
 
     except HTTPException:
@@ -828,7 +832,7 @@ async def get_thread_history_post(
         raise HTTPException(500, f"Error retrieving thread history: {str(e)}") from e
 
 
-@router.get("/threads/{thread_id}/history", response_model=list[ThreadState], responses={**NOT_FOUND})
+@router.get("/threads/{thread_id}/history", response_model=list[ThreadHistoryItem], responses={**NOT_FOUND})
 async def get_thread_history_get(
     thread_id: str,
     limit: int = Query(10, ge=1, le=1000, description="Number of states to return"),
@@ -836,8 +840,9 @@ async def get_thread_history_get(
     subgraphs: bool | None = Query(False, description="Include states from subgraphs"),
     checkpoint_ns: str | None = Query(None, description="Checkpoint namespace"),
     metadata: str | None = Query(None, description="JSON-encoded metadata filter"),
+    fields: Annotated[list[ThreadStateSelectField] | None, Query(alias="select")] = None,
     user: User = Depends(get_current_user),
-) -> list[ThreadState]:
+) -> list[ThreadState] | JSONResponse:
     """Get the checkpoint history for a thread.
 
     Returns a list of past states ordered from newest to oldest. Use `limit`
@@ -852,6 +857,7 @@ async def get_thread_history_get(
         except Exception as e:
             raise HTTPException(422, f"Invalid metadata query param: {e}") from e
     req = ThreadHistoryRequest(
+        select=fields,
         limit=limit,
         before=before,
         metadata=parsed_metadata,

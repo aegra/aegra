@@ -252,8 +252,11 @@ the field, or sending `null`, keeps server-generated IDs.
 }
 ```
 
-An invalid UUID returns `422`. Reusing a used run ID returns `409`, including
-after run deletion, thread deletion or TTL cleanup. The migration backfills
+An invalid UUID returns `422`. Reusing a reserved run ID returns `409`, including
+after run deletion, thread deletion or TTL cleanup. This guarantee covers IDs
+backfilled by the migration, subsequently created IDs, and detected legacy IDs.
+Historical IDs deleted before migration with no remaining row or runtime state
+cannot be recovered and may be accepted again. The migration backfills
 existing run IDs; a PostgreSQL trigger reserves every subsequently created ID,
 including server-generated IDs. Reservations retain only identifiers and have
 no cascading foreign key. Do not truncate this table to reclaim IDs.

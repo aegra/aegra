@@ -38,7 +38,11 @@ class RunCreate(BaseModel):
 
     assistant_id: str = Field(..., description="Assistant to execute")
     run_id: UUID | None = Field(
-        None, description="Client-supplied run UUID. Omit to generate one. Used IDs return 409 even after deletion."
+        None,
+        description=(
+            "Client-supplied run UUID. Omit to generate one. Reserved IDs return 409 even after deletion. "
+            "Legacy IDs deleted before migration may be accepted again if no row or runtime state remains."
+        ),
     )
     input: dict[str, Any] | None = Field(
         None,

@@ -14,19 +14,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 from langgraph_sdk import Auth
 from sqlalchemy.dialects import postgresql
 
 from aegra_api import config as config_module
-from aegra_api.api import assistants, crons, runs, stateless_runs
+from aegra_api.api import assistants, crons, stateless_runs
 from aegra_api.core import auth_handlers, auth_scope
-from aegra_api.core.auth_deps import get_current_user, require_auth
 from aegra_api.core.auth_enforcement import apply_auth_enforcement, reset_dispatch_state
 from aegra_api.core.auth_scope import get_assistant_access
 from aegra_api.core.orm import get_session
-from aegra_api.models.auth import User
 from aegra_api.services.cron_service import CronService
+from tests.fixtures.clients import create_test_app, make_client
 
 
 @pytest.fixture(autouse=True)
@@ -71,11 +69,8 @@ def _build_app(auth: Auth, monkeypatch: pytest.MonkeyPatch, seen: list[Any]) -> 
     stored = SimpleNamespace(assistant_id="a-1", thread_id=None, payload={"input": {}}, enabled=False)
     monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
     monkeypatch.setattr(auth_scope, "get_session_maker", lambda: asynccontextmanager(_recording_session(seen)))
-    app = FastAPI()
-    caller = User(identity="bob", display_name="Bob")
-    app.dependency_overrides[require_auth] = lambda: caller
-    app.dependency_overrides[get_current_user] = lambda: caller
-    for module in (assistants, runs, stateless_runs, crons):
+    app = create_test_app(include_threads=False)
+    for module in (assistants, crons):
         app.include_router(module.router)
     app.dependency_overrides[get_session] = _recording_session(seen)
     apply_auth_enforcement(app)
@@ -115,11 +110,11 @@ SEARCH_ROUTES: list[Route] = [
 
 @pytest.mark.parametrize(("method", "path", "body"), READ_ROUTES)
 def test_assistants_read_deny_still_stops_the_route(
-    mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
+    *, mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _build_app(_deny("read"), monkeypatch, [])
 
-    with TestClient(app) as client:
+    with make_client(app) as client:
         response = client.request(method, path, json=body)
 
     assert response.status_code == 403, f"{mode} mode: {method} {path} skipped assistants.read"
@@ -127,11 +122,11 @@ def test_assistants_read_deny_still_stops_the_route(
 
 @pytest.mark.parametrize(("method", "path", "body"), SEARCH_ROUTES)
 def test_assistants_search_deny_still_stops_the_route(
-    mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
+    *, mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app = _build_app(_deny("search"), monkeypatch, [])
 
-    with TestClient(app) as client:
+    with make_client(app) as client:
         response = client.request(method, path, json=body)
 
     assert response.status_code == 403, f"{mode} mode: {method} {path} skipped assistants.search"
@@ -157,12 +152,12 @@ def _team_filter_auth() -> Auth:
     ],
 )
 def test_assistant_the_filter_hides_is_a_404_and_the_owner_goes_only_in_handler_mode(
-    mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
+    *, mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[Any] = []
     app = _build_app(_team_filter_auth(), monkeypatch, seen)
 
-    with TestClient(app) as client:
+    with make_client(app) as client:
         response = client.request(method, path, json=body)
 
     assert response.status_code == 404
@@ -171,7 +166,7 @@ def test_assistant_the_filter_hides_is_a_404_and_the_owner_goes_only_in_handler_
     where, params = str(compiled), list(compiled.params.values())
     assert "@>" in where and {"team": "red"} in params
     if mode == "owner":
-        assert "assistant.user_id" in where and "bob" in params
+        assert "assistant.user_id" in where and "test-user" in params
     else:
         assert "user_id" not in where
 
@@ -185,15 +180,15 @@ def test_assistant_the_filter_hides_is_a_404_and_the_owner_goes_only_in_handler_
     ],
 )
 def test_write_routes_stay_with_the_owner(
-    mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
+    *, mode: str, method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[Any] = []
     app = _build_app(Auth(), monkeypatch, seen)
 
-    with TestClient(app) as client:
+    with make_client(app) as client:
         response = client.request(method, path, json=body)
 
     assert response.status_code == 404
     compiled = seen[-1].whereclause.compile(dialect=postgresql.dialect())
     assert "assistant.user_id" in str(compiled)
-    assert "bob" in compiled.params.values()
+    assert "test-user" in compiled.params.values()

@@ -272,8 +272,6 @@ async def test_lifespan_refuses_handler_assistant_access_without_an_auth_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With no handler to decide, handler mode would open every assistant to every caller, so the boot stops."""
-    import aegra_api.main as main_module
-
     importlib.reload(main_module)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "aegra.json").write_text(json.dumps({"graphs": {}, "auth": {"assistant_access": "handler"}}))

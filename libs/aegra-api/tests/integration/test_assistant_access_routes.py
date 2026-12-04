@@ -132,6 +132,33 @@ def test_assistants_search_deny_still_stops_the_route(
     assert response.status_code == 403, f"{mode} mode: {method} {path} skipped assistants.search"
 
 
+def _admit_everyone() -> Auth:
+    auth = Auth()
+
+    @auth.on.assistants.search
+    async def admit(ctx: Any, value: Any) -> None:
+        return None
+
+    return auth
+
+
+def test_unfiltered_count_selects_from_the_assistant_table(mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    app = _build_app(_admit_everyone(), monkeypatch, seen)
+
+    with make_client(app) as client:
+        response = client.post("/assistants/count", json={})
+
+    assert response.status_code == 200
+    compiled = seen[-1].compile(dialect=postgresql.dialect())
+    sql, params = str(compiled), list(compiled.params.values())
+    assert "FROM assistant" in sql
+    if mode == "owner":
+        assert "assistant.user_id" in sql and "test-user" in params
+    else:
+        assert "user_id" not in sql
+
+
 def _team_filter_auth() -> Auth:
     auth = Auth()
 

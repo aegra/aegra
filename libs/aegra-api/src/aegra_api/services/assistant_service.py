@@ -337,7 +337,7 @@ class AssistantService(Authenticated):
         filters = await self._dispatch("search", value)
 
         # Same scope as search_assistants, so the count matches what search returns
-        stmt = select(func.count()).where(assistant_read_scope(self.user.identity))
+        stmt = select(func.count()).select_from(AssistantORM).where(assistant_read_scope(self.user.identity))
 
         if request.name:
             stmt = stmt.where(AssistantORM.name.ilike(f"%{_escape_like(request.name)}%", escape="\\"))

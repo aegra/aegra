@@ -835,6 +835,7 @@ async def get_thread_history_post(
 @router.get("/threads/{thread_id}/history", response_model=list[ThreadHistoryItem], responses={**NOT_FOUND})
 async def get_thread_history_get(
     thread_id: str,
+    *,
     limit: int = Query(10, ge=1, le=1000, description="Number of states to return"),
     before: str | None = Query(None, description="Return states before this checkpoint ID"),
     subgraphs: bool | None = Query(False, description="Include states from subgraphs"),

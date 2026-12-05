@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import TypedDict
+from typing import Literal, TypedDict, get_args
 
 import structlog
 
@@ -117,6 +117,10 @@ class CheckpointerConfig(TypedDict, total=False):
     """Default checkpoint durability for runs that do not set one: 'sync', 'async' or 'exit'."""
 
 
+AssistantAccess = Literal["owner", "handler"]
+ASSISTANT_ACCESS_MODES: tuple[AssistantAccess, ...] = get_args(AssistantAccess)
+
+
 class AuthConfig(TypedDict, total=False):
     """Auth configuration options."""
 
@@ -129,6 +133,11 @@ class AuthConfig(TypedDict, total=False):
     """
     disable_studio_auth: bool
     """Disable authentication for LangGraph Studio connections"""
+    assistant_access: AssistantAccess
+    """Who may read and run an assistant.
+    - 'owner' (default) - its owner, plus everyone for the assistants Aegra creates; handlers can only narrow that
+    - 'handler' - whoever the assistants.read / assistants.search handlers admit; writes stay with the owner
+    """
 
 
 # LangGraph accepts these in `auth`; Aegra does not implement them, and neither affects who gets in.
@@ -309,6 +318,10 @@ def load_auth_config() -> AuthConfig | None:
         )
     if "path" in auth_config and not isinstance(auth_config["path"], str):
         raise ConfigError("'auth.path' must be a string such as './auth.py:auth'")
+    if "assistant_access" in auth_config and auth_config["assistant_access"] not in ASSISTANT_ACCESS_MODES:
+        raise ConfigError(
+            f"'auth.assistant_access' must be 'owner' or 'handler', not {auth_config['assistant_access']!r}"
+        )
     if ignored := sorted(_UNSUPPORTED_AUTH_KEYS & set(auth_config)):
         logger.warning(f"auth keys {ignored} are not supported by Aegra and have no effect")
 

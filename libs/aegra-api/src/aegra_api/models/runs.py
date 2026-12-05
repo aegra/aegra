@@ -10,11 +10,13 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    field_serializer,
     field_validator,
     model_validator,
 )
 from pydantic.config import JsonDict
 
+from aegra_api.core.serializers.langgraph import normalize_message_roles, with_message_roles
 from aegra_api.utils.status_compat import validate_run_status
 
 logger = structlog.getLogger(__name__)
@@ -183,6 +185,11 @@ class RunCreate(BaseModel):
         warn_unknown_keys(cls, data)
         return data
 
+    @field_validator("input")
+    @classmethod
+    def normalize_input_messages(cls, value: Any) -> Any:
+        return normalize_message_roles(value)
+
     @field_validator("after_seconds", mode="after")
     @classmethod
     def reject_delayed_start(cls, after_seconds: int | None) -> int | None:
@@ -285,6 +292,10 @@ class Run(BaseModel):
     user_id: str = Field(..., description="Identifier of the user who owns this run.")
     created_at: datetime = Field(..., description="Timestamp when the run was created.")
     updated_at: datetime = Field(..., description="Timestamp when the run was last updated.")
+
+    @field_serializer("output")
+    def serialize_output(self, output: Any) -> Any:
+        return with_message_roles(output)
 
     @field_validator("status", mode="before")
     @classmethod

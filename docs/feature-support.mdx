@@ -32,6 +32,10 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Thread state inspection | Supported | Get current state, values, and next nodes for any thread. Thread objects also carry the latest `values` and `interrupts`. |
 | Thread history | Supported | Full checkpoint history with replay capability and metadata filtering. |
 
+Thread responses, checkpoint state, history, and run results include a `role` that mirrors
+LangChain's `type` when the message has no role. For example, `user` comes back as `human`
+and `assistant` as `ai`. Streamed events keep their existing format.
+
 ### Runs and execution
 
 | Feature | Status | Notes |

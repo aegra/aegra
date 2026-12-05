@@ -22,6 +22,7 @@ from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker, get_session
+from aegra_api.core.serializers.langgraph import with_message_roles
 from aegra_api.core.sse import create_end_event, get_sse_headers, make_sse_response, sse_to_bytes
 from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
 from aegra_api.models.enums import RunCancellationAction
@@ -256,7 +257,11 @@ async def list_runs(
     rows = result.all()
     logger.info(f"[list_runs] total={len(rows)} user={user.identity} thread_id={thread_id}")
     if names:
-        return JSONResponse(jsonable_encoder([{name: getattr(row, name) for name in names} for row in rows]))
+        selected_rows = [{name: getattr(row, name) for name in names} for row in rows]
+        for selected in selected_rows:
+            if isinstance(output := selected.get("output"), dict):
+                selected["output"] = with_message_roles(output)
+        return JSONResponse(jsonable_encoder(selected_rows))
     return [Run.model_validate(r) for r in rows]
 
 

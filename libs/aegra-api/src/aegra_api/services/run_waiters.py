@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
+from aegra_api.core.serializers.langgraph import with_message_roles
 from aegra_api.services.executor import executor
 from aegra_api.settings import settings
 
@@ -47,7 +48,7 @@ def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = Fa
     if run_orm is None:
         return error_envelope("RunNotFound", f"Run '{run_id}' no longer exists")
     if run_orm.status in _STATES_WITH_OUTPUT:
-        return run_orm.output or {}
+        return with_message_roles(run_orm.output or {})
     if run_orm.status == "error":
         return error_envelope("Error", run_orm.error_message or "Run failed")
     if run_orm.status == "timeout":

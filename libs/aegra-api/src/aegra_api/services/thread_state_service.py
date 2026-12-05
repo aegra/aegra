@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 
 from aegra_api.core.serializers import LangGraphSerializer
+from aegra_api.core.serializers.langgraph import with_message_roles
 from aegra_api.models.threads import ThreadCheckpoint, ThreadState
 
 logger = structlog.getLogger(__name__)
@@ -56,7 +57,7 @@ class ThreadStateService:
             )
 
             return ThreadState(
-                values=values,
+                values=with_message_roles(values),
                 next=next_nodes,
                 tasks=tasks,
                 interrupts=interrupts,

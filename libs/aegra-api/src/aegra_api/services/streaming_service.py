@@ -6,6 +6,7 @@ from typing import Any
 
 import structlog
 
+from aegra_api.core.active_runs import active_runs
 from aegra_api.core.sse import create_error_event
 from aegra_api.models import Run
 from aegra_api.services.broker import broker_manager
@@ -143,10 +144,10 @@ class StreamingService:
         run_id = run.run_id
         broker = broker_manager.get_broker(run_id)
 
-        # If run is in a terminal state and broker is either missing or finished,
-        # there are no live events to stream. Using get_broker (not get_or_create)
-        # avoids creating a blank broker that would hang forever in aiter().
-        if run.status in ["success", "error", "interrupted"] and (broker is None or broker.is_finished()):
+        # A terminal run has no producer left except the task that may still be
+        # publishing its final end event. Replay can create a blank broker, so
+        # broker state alone cannot tell us whether waiting is useful.
+        if run.status not in ["pending", "running"] and run_id not in active_runs:
             return
 
         if broker is None:

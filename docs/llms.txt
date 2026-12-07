@@ -20,6 +20,8 @@ Aegra is a production-ready server for running LangGraph agents with full persis
 - [Threads and state](guides/threads-and-state.mdx): Thread lifecycle, state persistence, and inspection.
 - [Streaming](guides/streaming.mdx): SSE stream modes, reconnection, and subgraph streaming.
 - [Human-in-the-loop](guides/human-in-the-loop.mdx): Approval gates and user intervention points.
+- [Cron / scheduled jobs](guides/cron.mdx): Trigger agent runs automatically on a schedule using cron expressions.
+- [Webhooks](guides/webhooks.mdx): Get a POST with the result when a run or a cron-fired run finishes.
 - [Store](guides/store.mdx): Namespaced key-value storage.
 - [Semantic store](guides/semantic-store.mdx): Vector embeddings and semantic search with pgvector.
 - [Subgraphs](guides/subgraphs.mdx): Nested graph composition and streaming.
@@ -28,6 +30,8 @@ Aegra is a production-ready server for running LangGraph agents with full persis
 - [Dependencies](guides/dependencies.mdx): Shared Python modules across graphs.
 - [Observability](guides/observability.mdx): OpenTelemetry tracing with Langfuse, Phoenix, and OTLP.
 - [Deployment](guides/deployment.mdx): Docker, PaaS, and Kubernetes deployment.
+- [Worker architecture](guides/worker-architecture.mdx): How Aegra dispatches, executes, and recovers agent runs at scale.
+- [High availability](guides/high-availability.mdx): Configure Aegra for PostgreSQL high availability with multi-host failover.
 - [Contributing](guides/contributing.mdx): Setup guide, code standards, and development workflow for contributors.
 - [PostgreSQL 18 migration](guides/postgres-migration.mdx): Migrate local PostgreSQL data from version 15 to 18.
 

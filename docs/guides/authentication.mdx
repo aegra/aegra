@@ -220,7 +220,7 @@ as their parent, so one rule covers a whole family of endpoints:
 
 | Handler | Also covers |
 |---------|-------------|
-| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, `GET` a run, its `/join` and `/stream`, and a run started on an existing thread |
+| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, a `POST /threads/{id}/state` that only reads the state, `GET` a run, its `/join` and `/stream`, and a run started on an existing thread |
 | `@auth.on.threads.update` | `PATCH /threads/{id}`, `POST /threads/{id}/state`, `PATCH` a run, `POST .../runs/{id}/cancel`, `POST /runs/cancel` |
 | `@auth.on.threads.delete` | `DELETE /threads/{id}`, `DELETE` a run |
 | `@auth.on.threads.create_run` | `POST /threads/{id}/runs`, `/runs/stream`, `/runs/wait`, `/threads/{id}/commands`, and the stateless `POST /runs`, `/runs/stream`, `/runs/wait` |
@@ -253,8 +253,10 @@ Your handler runs **once per event**. A request that legitimately touches
 several resources still checks each one: creating a cron authorizes
 `crons.create`, then `assistants.read`, then the thread, then `threads.create_run`
 with the run the cron fires, so you can deny at any layer. A cron update authorizes
-`threads.create_run` again with the updated run when the cron is enabled after the
-update or the update changes the run (`input`, `config`, `context` and the like).
+`crons.update`, then `assistants.read`, the thread and `threads.create_run` with the
+updated run when the cron is enabled after the update or the update changes the run
+(`input`, `config`, `context` and the like). An update that only disables a cron checks
+`crons.update` alone.
 A `config` or `context` the `create_run` handler returns is stored on the cron and
 applies to every firing. Creating a run likewise authorizes `threads.create_run`, then
 `assistants.read` for the assistant it uses.

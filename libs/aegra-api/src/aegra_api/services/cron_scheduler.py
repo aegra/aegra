@@ -183,7 +183,6 @@ class CronScheduler:
         now = datetime.now(UTC)
         should_delete_thread = should_delete_stateless_thread(cron)
         run_created = False
-        skipped = False
 
         # Liveness check: refuse to forge a User for a deleted/revoked identity.
         if not await _validate_cron_user(cron.user_id):
@@ -222,13 +221,8 @@ class CronScheduler:
             if should_delete_thread:
                 schedule_background_cleanup(_run_id, thread_id, cron.user_id)
         except HTTPException as exc:
-            # Drop the thread writes _prepare_run made before the gate refused the run; the
-            # claim/advance commit below must not carry them along.
-            await session.rollback()
             if exc.status_code == 409:
-                # Busy thread under `reject`, or a HITL pause: that is this occurrence's answer.
-                # Re-firing every tick until the thread frees would be `enqueue` in disguise.
-                skipped = True
+                # Busy thread under `reject`, or a HITL pause: expected, so not logged as an error.
                 logger.info(
                     "Cron occurrence skipped: thread busy",
                     cron_id=cron.cron_id,
@@ -245,21 +239,15 @@ class CronScheduler:
             if should_delete_thread:
                 await CronScheduler._cleanup_failed_stateless_thread(thread_id, cron)
         except Exception:
-            await session.rollback()
             logger.exception("Cron run creation failed unexpectedly", cron_id=cron.cron_id)
             if should_delete_thread:
                 await CronScheduler._cleanup_failed_stateless_thread(thread_id, cron)
 
-        if run_created or skipped:
-            # Delegate advance/disable to CronService so the rule lives in one place.
-            await CronService(session).advance_next_run(cron)
-        else:
-            # Run setup failed: release the claim so the next tick retries,
-            # but leave next_run_date unchanged.
-            await session.execute(
-                update(CronORM).where(CronORM.cron_id == cron.cron_id).values(claimed_until=None, updated_at=now)
-            )
-            await session.commit()
+        if not run_created:
+            await session.rollback()
+        # Advance on failure too: a cron left due sorts first in every batch and starves all other crons.
+        # When the database itself is down this write fails as well, so the claim expires and a later tick retries.
+        await CronService(session).advance_next_run(cron)
 
     @staticmethod
     async def _cleanup_failed_stateless_thread(thread_id: str, cron: CronORM) -> None:

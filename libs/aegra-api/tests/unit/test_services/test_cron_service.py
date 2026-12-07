@@ -1282,7 +1282,8 @@ class TestTimezoneAwareNextRun:
         with_utc = _compute_next_run("0 12 * * *", now=now, timezone="UTC")
         assert without_tz == with_utc
 
-    def test_invalid_timezone_falls_back_to_utc(self) -> None:
+    @pytest.mark.parametrize("timezone", ["Not/ATimezone", ""])
+    def test_invalid_timezone_falls_back_to_utc(self, timezone: str) -> None:
         """Invalid stored timezones must not crash the scheduler.
 
         Create/update validate the TZ at the API boundary (returning 422),
@@ -1292,7 +1293,7 @@ class TestTimezoneAwareNextRun:
         """
         now = datetime(2025, 3, 15, 0, 0, 0, tzinfo=UTC)
         utc_result = _compute_next_run("0 9 * * *", now=now)
-        bad_tz_result = _compute_next_run("0 9 * * *", now=now, timezone="Not/ATimezone")
+        bad_tz_result = _compute_next_run("0 9 * * *", now=now, timezone=timezone)
         assert bad_tz_result == utc_result
 
 
@@ -1324,17 +1325,19 @@ class TestCreateCronTimezone:
         assert added_obj.payload["timezone"] == "America/New_York"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timezone", ["Not/Valid", ""])
     async def test_rejected_invalid_timezone(
         self,
         cron_service: CronService,
         mock_session: AsyncMock,
+        timezone: str,
     ) -> None:
         mock_session.scalar.return_value = _make_assistant_orm()
         req = CronCreate(
             input={"q": 1},
             assistant_id="asst-001",
             schedule="0 9 * * *",
-            timezone="Not/Valid",
+            timezone=timezone,
         )
 
         with pytest.raises(HTTPException) as exc:
@@ -1409,16 +1412,18 @@ class TestUpdateCronTimezone:
         assert execute_params["next_run_date"].tzinfo is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timezone", ["Not/Valid", ""])
     async def test_update_timezone_rejects_invalid_timezone_without_schedule_change(
         self,
         cron_service: CronService,
         mock_session: AsyncMock,
+        timezone: str,
     ) -> None:
         existing = _make_cron_orm(schedule="0 9 * * *", payload={"timezone": "UTC"})
         mock_session.scalar.return_value = existing
 
         with pytest.raises(HTTPException) as exc:
-            await cron_service.update_cron("cron-001", CronUpdate(timezone="Not/Valid"), "test-user")
+            await cron_service.update_cron("cron-001", CronUpdate(timezone=timezone), "test-user")
 
         assert exc.value.status_code == 422
         mock_session.execute.assert_not_awaited()

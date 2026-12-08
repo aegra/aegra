@@ -63,7 +63,7 @@ async with streamable_http_client(url="http://localhost:2026/mcp") as (read, wri
 Each graph becomes one MCP tool:
 
 - **Tool name**: the `graph_id` from `aegra.json` (e.g., `"agent"`, `"assistant"`)
-- **Input schema**: auto-derived from the graph's input schema
+- **Input schema**: auto-derived from the compiled graph when available; per-request factories use a generic object schema so registration does not call the factory without a user
 - **Description**: the graph's `description` field if set in config, otherwise `"Run the {graph_id} agent"`
 
 For example, if `aegra.json` defines:
@@ -99,7 +99,7 @@ For Claude Desktop and other clients that support HTTP headers, pass your token 
 }
 ```
 
-If no auth is configured, all MCP requests are allowed.
+If no Aegra auth handler is configured, the default backend allows anonymous access (same as REST).
 
 ### MCP auth provider (spec-compliant OAuth)
 
@@ -138,14 +138,55 @@ mcp_auth = OIDCProxy(
 
 Because the auth provider is a Python file, you can use any FastMCP auth provider -- `OIDCProxy`, a custom implementation, or anything that implements the FastMCP auth provider interface. You also have full control over constructor parameters, including objects that cannot be expressed in JSON config (custom token verifiers, storage backends, etc.).
 
-See [`examples/mcp_auth_example.py`](../examples/mcp_auth_example.py) for more configurations (PKCE clients, custom token verifiers, extra OAuth params).
+See [`examples/mcp_auth_example.py`](../examples/mcp_auth_example.py) for a confidential-client starting point.
+
+**Public PKCE client** (no `client_secret`):
+
+```python
+import os
+from fastmcp.server.auth.oidc_proxy import OIDCProxy
+
+mcp_auth = OIDCProxy(
+    config_url="https://your-idp.com/.well-known/openid-configuration",
+    client_id=os.environ.get("MCP_OIDC_CLIENT_ID", "your-public-client-id"),
+    jwt_signing_key=os.environ["MCP_OIDC_JWT_SIGNING_KEY"],
+    token_endpoint_auth_method="none",
+    base_url=os.environ.get("SERVER_URL", "http://localhost:2026") + "/mcp",
+)
+```
+
+**Custom token verifier** example:
+
+```python
+import os
+from fastmcp.server.auth.oidc_proxy import OIDCProxy
+from fastmcp.server.auth.providers.introspection import IntrospectionTokenVerifier
+
+verifier = IntrospectionTokenVerifier(
+    introspection_endpoint="https://your-idp.com/oauth2/introspect",
+    client_id="your-client-id",
+    client_secret=os.environ["MCP_OIDC_CLIENT_SECRET"],
+)
+
+mcp_auth = OIDCProxy(
+    config_url="https://your-idp.com/.well-known/openid-configuration",
+    client_id="your-client-id",
+    client_secret=os.environ["MCP_OIDC_CLIENT_SECRET"],
+    base_url=os.environ.get("SERVER_URL", "http://localhost:2026") + "/mcp",
+    token_verifier=verifier,
+    extra_authorize_params={"prompt": "consent", "access_type": "offline"},
+    allowed_client_redirect_uris=["http://localhost:*", "https://*.example.com/*"],
+)
+```
 
 When an auth provider is configured:
 
 1. **FastMCP handles the OAuth flow** -- MCP clients authenticate through the standard OAuth dance.
-2. **Aegra's `@auth.authenticate` handler has the final say** -- the validated upstream token is forwarded to your auth handler as `Authorization: Bearer <upstream-token>`. Your handler decides identity, permissions, and whether to allow the request.
+2. **Aegra's `@auth.authenticate` handler has the final say** -- the validated upstream token is forwarded to your auth handler as `Authorization: Bearer <upstream-token>`. Your handler decides identity, permissions, and whether to allow the request. Requests the Aegra handler rejects return `401`.
 
-This means the auth provider enables the token exchange flow, but never bypasses Aegra's auth. If no `mcp.auth.path` is configured, requests pass through as anonymous.
+This means the auth provider enables the token exchange flow, but never bypasses Aegra's auth. If Aegra auth is configured without an authenticate handler, MCP rejects the request (same as REST). When no Aegra auth is configured, the default backend already returns an anonymous user.
+
+Each tool call also runs the same `@auth.on` path as `POST /runs/wait` (`threads.create_run` and `assistants.read`), including config/context overrides from those handlers.
 
 The `path` format supports the same conventions as `auth.path`:
 - `./mcp_auth.py:mcp_auth` -- load from a file relative to `aegra.json`

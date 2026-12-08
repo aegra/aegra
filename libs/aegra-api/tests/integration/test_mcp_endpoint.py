@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from aegra_api.adapters import mcp_adapter
 from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp, register_mcp_tools
 
 
@@ -27,6 +28,8 @@ async def _make_mcp_app(registry: dict[str, Any] | None = None) -> FastAPI:
     svc._graph_registry = registry or {}
     mock_graph = MagicMock()
     mock_graph.get_input_jsonschema.return_value = {"type": "object"}
+    svc._graph_factories = {}
+    svc._base_graph_cache = {graph_id: mock_graph for graph_id in (registry or {})}
     svc._get_base_graph = AsyncMock(return_value=mock_graph)
 
     await register_mcp_tools(svc)
@@ -45,8 +48,6 @@ def _parse_sse_json(text: str) -> dict[str, Any]:
 @pytest.fixture(autouse=True)
 def _reset_module_state() -> None:
     """Reset module-level state between tests."""
-    from aegra_api.adapters import mcp_adapter
-
     mcp_adapter._final_response_only = None
     mcp_adapter._mcp_app_lifespan = None
     mcp_adapter._mcp_oauth_enabled = False

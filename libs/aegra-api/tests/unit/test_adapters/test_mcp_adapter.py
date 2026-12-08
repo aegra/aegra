@@ -11,6 +11,9 @@ from fastmcp.server.auth.auth import AccessToken
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from starlette.responses import JSONResponse
 
+from starlette.authentication import AuthenticationError
+
+from aegra_api.adapters import mcp_adapter
 from aegra_api.adapters.mcp_adapter import (
     _AuthMiddleware,
     _current_user,
@@ -30,8 +33,6 @@ from aegra_api.models.auth import User
 @pytest.fixture(autouse=True)
 def _reset_module_state() -> None:
     """Reset module-level state between tests."""
-    from aegra_api.adapters import mcp_adapter
-
     mcp_adapter._final_response_only = None
     mcp_adapter._mcp_oauth_enabled = False
     mcp_adapter.mcp_server.auth = None
@@ -47,6 +48,8 @@ def _mock_langgraph_service(registry: dict[str, Any] | None = None) -> MagicMock
         "type": "object",
         "properties": {"messages": {"type": "array"}},
     }
+    svc._graph_factories = {}
+    svc._base_graph_cache = {graph_id: mock_graph for graph_id in (registry or {})}
     svc._get_base_graph = AsyncMock(return_value=mock_graph)
     return svc
 
@@ -110,16 +113,18 @@ async def test_register_mcp_tools_registers_one_tool_per_graph() -> None:
 
 
 @pytest.mark.asyncio
-async def test_register_mcp_tools_skips_graphs_that_fail_to_load() -> None:
-    """Graphs whose _get_base_graph raises are skipped."""
-    registry: dict[str, Any] = {"broken": {"file_path": "broken.py", "export_name": "graph"}}
+async def test_register_mcp_tools_uses_generic_schema_for_factory_graphs() -> None:
+    """Per-request factories register without calling the factory for schema."""
+    registry: dict[str, Any] = {"agent": {"file_path": "agent.py", "export_name": "graph"}}
     svc = _mock_langgraph_service(registry)
-    svc._get_base_graph = AsyncMock(side_effect=RuntimeError("load failed"))
+    svc._graph_factories = {"agent": MagicMock()}
+    svc._base_graph_cache = {}
 
     await register_mcp_tools(svc)
 
-    tools = await mcp_server._local_provider.list_tools()
-    assert len(tools) == 0
+    tool = await mcp_server._local_provider.get_tool("agent")
+    assert tool.parameters == {"type": "object", "additionalProperties": True}
+    svc._get_base_graph.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -189,6 +194,7 @@ async def test_graph_tool_run_executes_graph_and_returns_output() -> None:
         fake_output: dict[str, Any] = {"messages": [{"role": "assistant", "content": "Hello!"}]}
 
         with (
+            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock) as mock_auth,
             patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
             patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
             patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
@@ -205,6 +211,7 @@ async def test_graph_tool_run_executes_graph_and_returns_output() -> None:
 
             result = await tool.run({"messages": [{"role": "user", "content": "hi"}]})
 
+        mock_auth.assert_awaited_once()
         assert len(result.content) == 1
         assert result.content[0].type == "text"
         assert '"Hello!"' in result.content[0].text
@@ -215,8 +222,6 @@ async def test_graph_tool_run_executes_graph_and_returns_output() -> None:
 @pytest.mark.asyncio
 async def test_graph_tool_run_returns_filtered_output_when_final_response_only() -> None:
     """Returns only the last AI message when final_response_only is enabled."""
-    from aegra_api.adapters import mcp_adapter
-
     svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
     tool = _make_graph_tool(service=svc)
 
@@ -236,6 +241,7 @@ async def test_graph_tool_run_returns_filtered_output_when_final_response_only()
         mcp_adapter._final_response_only = True
 
         with (
+            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
             patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
             patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
             patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
@@ -263,8 +269,6 @@ async def test_graph_tool_run_returns_filtered_output_when_final_response_only()
 @pytest.mark.asyncio
 async def test_graph_tool_run_returns_full_output_when_final_response_only_disabled() -> None:
     """Returns full output when final_response_only is disabled (default)."""
-    from aegra_api.adapters import mcp_adapter
-
     svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
     tool = _make_graph_tool(service=svc)
 
@@ -282,6 +286,7 @@ async def test_graph_tool_run_returns_full_output_when_final_response_only_disab
         mcp_adapter._final_response_only = False
 
         with (
+            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
             patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
             patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
             patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
@@ -316,6 +321,7 @@ async def test_graph_tool_run_returns_error_when_run_fails() -> None:
 
     try:
         with (
+            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
             patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
             patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
             patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
@@ -337,6 +343,38 @@ async def test_graph_tool_run_returns_error_when_run_fails() -> None:
 
 
 @pytest.mark.asyncio
+async def test_graph_tool_run_raises_on_interrupted_status() -> None:
+    """Non-success statuses such as interrupted become ToolError."""
+    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
+    tool = _make_graph_tool(service=svc)
+
+    user = User(identity="alice", is_authenticated=True, permissions=[])
+    token = _current_user.set(user)
+
+    try:
+        with (
+            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
+            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
+            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
+            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
+            patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
+            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
+        ):
+            mock_session = AsyncMock()
+            mock_maker.return_value = MagicMock(
+                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
+            )
+            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
+            mock_executor.wait_for_completion = AsyncMock()
+            mock_read.return_value = ("interrupted", {"messages": []}, None)
+
+            with pytest.raises(ToolError, match="interrupted"):
+                await tool.run({"messages": [{"role": "user", "content": "hi"}]})
+    finally:
+        _current_user.reset(token)
+
+
+@pytest.mark.asyncio
 async def test_graph_tool_run_raises_tool_error_on_timeout() -> None:
     """Converts TimeoutError into ToolError."""
     svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
@@ -347,6 +385,7 @@ async def test_graph_tool_run_raises_tool_error_on_timeout() -> None:
 
     try:
         with (
+            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
             patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
             patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
             patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
@@ -373,14 +412,11 @@ async def test_graph_tool_run_raises_tool_error_on_timeout() -> None:
 
 
 @pytest.mark.asyncio
-async def test_auth_middleware_sets_anonymous_when_backend_returns_none() -> None:
-    """When auth backend returns None, middleware sets anonymous user."""
-    captured_users: list[User | None] = []
+async def test_auth_middleware_rejects_when_backend_returns_none() -> None:
+    """When auth backend returns None, middleware rejects with 401 like REST."""
 
     async def _capture_app(scope: Any, receive: Any, send: Any) -> None:
-        captured_users.append(_current_user.get())
-        response = JSONResponse({"ok": True})
-        await response(scope, receive, send)
+        pytest.fail("Inner app should not run when authenticate returns None")
 
     middleware = _AuthMiddleware(_capture_app)
 
@@ -394,10 +430,7 @@ async def test_auth_middleware_sets_anonymous_when_backend_returns_none() -> Non
         ) as client:
             resp = await client.get("/anything")
 
-    assert resp.status_code == 200
-    assert len(captured_users) == 1
-    assert captured_users[0] is not None
-    assert captured_users[0].identity == "anonymous"
+    assert resp.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -423,12 +456,8 @@ async def test_auth_middleware_rejects_non_http_non_lifespan_scopes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_auth_middleware_passes_through_when_oauth_enabled() -> None:
-    """When MCP OAuth is enabled, auth failures pass through to FastMCP."""
-    from starlette.authentication import AuthenticationError
-
-    from aegra_api.adapters import mcp_adapter
-
+async def test_auth_middleware_passes_through_when_oauth_enabled_without_user() -> None:
+    """When MCP OAuth is enabled and no AuthenticatedUser exists, pass through."""
     mcp_adapter._mcp_oauth_enabled = True
 
     inner_called = False
@@ -456,12 +485,37 @@ async def test_auth_middleware_passes_through_when_oauth_enabled() -> None:
 
 
 @pytest.mark.asyncio
+async def test_auth_middleware_rejects_oauth_user_denied_by_aegra() -> None:
+    """Rejected AuthenticatedUser must not pass through to FastMCP."""
+    mcp_adapter._mcp_oauth_enabled = True
+
+    async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
+        pytest.fail("Inner app should NOT run for rejected AuthenticatedUser")
+
+    middleware = _AuthMiddleware(_inner_app)
+    access_token = _make_access_token()
+    scope = _make_authenticated_scope(access_token)
+
+    mock_backend = MagicMock()
+    mock_backend.authenticate = AsyncMock(side_effect=AuthenticationError("denied"))
+
+    responses: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg: dict[str, Any]) -> None:
+        responses.append(msg)
+
+    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
+        await middleware(scope, receive, send)
+
+    assert any(r.get("status") == 401 for r in responses)
+
+
+@pytest.mark.asyncio
 async def test_auth_middleware_rejects_when_oauth_disabled() -> None:
     """Without MCP OAuth, auth failures return 401 directly."""
-    from starlette.authentication import AuthenticationError
-
-    from aegra_api.adapters import mcp_adapter
-
     mcp_adapter._mcp_oauth_enabled = False
 
     async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
@@ -480,7 +534,6 @@ async def test_auth_middleware_rejects_when_oauth_disabled() -> None:
             resp = await client.post("/mcp")
 
     assert resp.status_code == 401
-
 
 @pytest.mark.asyncio
 async def test_auth_middleware_swaps_upstream_token() -> None:

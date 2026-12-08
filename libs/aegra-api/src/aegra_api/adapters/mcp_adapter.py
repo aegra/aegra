@@ -27,6 +27,7 @@ from starlette.responses import JSONResponse as StarletteJSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from aegra_api.api.runs import _apply_create_run_auth
 from aegra_api.config import get_config_dir, load_mcp_config
 from aegra_api.core.auth_deps import _to_user_model
 from aegra_api.core.auth_middleware import get_auth_backend
@@ -36,7 +37,7 @@ from aegra_api.models.auth import User
 from aegra_api.models.runs import RunCreate
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import LangGraphService
-from aegra_api.services.run_cleanup import delete_thread_by_id
+from aegra_api.services.run_cleanup import _CLEANUP_ERRORS, delete_thread_by_id
 from aegra_api.services.run_preparation import _prepare_run
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
@@ -46,6 +47,8 @@ logger = structlog.get_logger(__name__)
 _current_user: contextvars.ContextVar[User | None] = contextvars.ContextVar("_mcp_current_user", default=None)
 _final_response_only: bool | None = None
 mcp_server = FastMCP("aegra")
+
+_GENERIC_INPUT_SCHEMA: dict[str, Any] = {"type": "object", "additionalProperties": True}
 
 
 def _is_final_response_only() -> bool:
@@ -64,6 +67,13 @@ def _extract_final_response(output: dict[str, Any]) -> str:
         if isinstance(msg, dict) and msg.get("type") == "ai":
             return json.dumps(msg)
     return json.dumps(output)
+
+
+def _tool_error_detail(detail: object) -> str:
+    """Flatten HTTPException.detail into a client-safe string."""
+    if isinstance(detail, str):
+        return detail
+    return "Request not allowed"
 
 
 async def _read_run_result(run_id: str, thread_id: str, user_id: str) -> tuple[str, dict[str, Any], str | None]:
@@ -121,7 +131,9 @@ class _AuthMiddleware:
         try:
             result = await backend.authenticate(request)
         except (AuthenticationError, HTTPException) as exc:
-            if _mcp_oauth_enabled:
+            # Pass through only when FastMCP OAuth still needs to challenge a
+            # request that has no upstream AuthenticatedUser yet.
+            if _mcp_oauth_enabled and not isinstance(auth_user, AuthenticatedUser):
                 await self._app(scope, receive, send)
                 return
             logger.warning("mcp_auth_failed", error=str(exc))
@@ -129,13 +141,11 @@ class _AuthMiddleware:
             await response(scope, receive, send)
             return
 
+        # Match REST: a configured Auth without an authenticate handler returns
+        # None and must be rejected, not upgraded to an anonymous user.
         if result is None:
-            anonymous = User(identity="anonymous", is_authenticated=True, permissions=[])
-            token = _current_user.set(anonymous)
-            try:
-                await self._app(scope, receive, send)
-            finally:
-                _current_user.reset(token)
+            response = StarletteJSONResponse(status_code=401, content={"error": "Authentication failed"})
+            await response(scope, receive, send)
             return
 
         _credentials, user_obj = result
@@ -162,15 +172,24 @@ class _GraphTool(Tool):
         thread_id = str(uuid4())
         request = RunCreate(assistant_id=assistant_id, input=arguments)
 
+        # Same auth + config/context merge path as POST /runs/wait.
+        try:
+            await _apply_create_run_auth(user, thread_id, request)
+        except HTTPException as exc:
+            raise ToolError(_tool_error_detail(exc.detail)) from exc
+
         maker = _get_session_maker()
         try:
             try:
                 async with maker() as session:
-                    run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
+                    run_id, _run, _job = await _prepare_run(
+                        session, thread_id, request, user, initial_status="pending"
+                    )
             except HTTPException as exc:
-                raise ToolError(exc.detail) from exc
+                raise ToolError(_tool_error_detail(exc.detail)) from exc
             except Exception as exc:
-                raise ToolError(f"Run preparation failed: {exc}") from exc
+                logger.exception("mcp_run_preparation_failed", graph_id=self.graph_id)
+                raise ToolError("Run preparation failed") from exc
 
             try:
                 await executor.wait_for_completion(run_id, timeout=settings.worker.BG_JOB_TIMEOUT_SECS)
@@ -181,24 +200,39 @@ class _GraphTool(Tool):
         finally:
             try:
                 await delete_thread_by_id(thread_id, user.identity)
-            except Exception:
+            except _CLEANUP_ERRORS:
                 logger.exception("mcp_thread_cleanup_failed", thread_id=thread_id)
 
-        if status == "error":
-            raise ToolError(error_msg or "Graph execution failed")
+        if status != "success":
+            raise ToolError(error_msg or f"Graph execution ended with status '{status}'")
 
         text = _extract_final_response(output) if _is_final_response_only() else json.dumps(output)
         return ToolResult(content=[mcp_types.TextContent(type="text", text=text)])
 
 
+def _input_schema_for_graph(service: LangGraphService, graph_id: str) -> dict[str, Any]:
+    """Resolve a tool schema without calling per-request factories."""
+    if graph_id in service._graph_factories:
+        return dict(_GENERIC_INPUT_SCHEMA)
+
+    graph = service._base_graph_cache.get(graph_id)
+    if graph is None:
+        return dict(_GENERIC_INPUT_SCHEMA)
+
+    try:
+        schema = graph.get_input_jsonschema()
+    except Exception:
+        logger.exception("mcp_input_schema_failed", graph_id=graph_id)
+        return dict(_GENERIC_INPUT_SCHEMA)
+
+    if isinstance(schema, dict):
+        return schema
+    return dict(_GENERIC_INPUT_SCHEMA)
+
+
 async def register_mcp_tools(service: LangGraphService) -> None:
     for graph_id, graph_meta in service._graph_registry.items():
-        try:
-            graph = await service._get_base_graph(graph_id)
-            input_schema = graph.get_input_jsonschema()
-        except Exception:
-            logger.exception("mcp_register_tool_failed", graph_id=graph_id)
-            continue
+        input_schema = _input_schema_for_graph(service, graph_id)
 
         description = (
             graph_meta.get("description", f"Run the {graph_id} agent")

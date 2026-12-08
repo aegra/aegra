@@ -338,8 +338,7 @@ SENTINEL_TLS_SCHEME = "rediss+sentinel"
 DEFAULT_SENTINEL_PORT = 26379
 MAX_PORT = 65535
 _SENTINEL_AUTH_PARAMS = frozenset({"sentinel_username", "sentinel_password"})
-# TLS options, named as redis-py names them on a rediss:// URL so the two
-# schemes stay consistent. Only accepted on the TLS scheme.
+# Named as redis-py names them on a rediss:// URL. Only accepted on the TLS scheme.
 _SENTINEL_TLS_PARAMS = frozenset(
     {
         "ssl_cert_reqs",
@@ -395,11 +394,7 @@ def _parse_ssl_options(query: dict[str, str]) -> dict[str, str | bool]:
 
 
 def _split_redis_url(url: str) -> SplitResult:
-    """urlsplit REDIS_URL, naming the setting when the URL is unparseable.
-
-    Stdlib raises a bare "Invalid IPv6 URL" for an unbalanced bracket, which
-    does not say which setting is at fault.
-    """
+    """urlsplit REDIS_URL, naming the setting in stdlib's bare error for e.g. an unbalanced bracket."""
     try:
         return urlsplit(url)
     except ValueError as exc:
@@ -408,10 +403,8 @@ def _split_redis_url(url: str) -> SplitResult:
 
 
 def _split_sentinel_hosts(netloc_hosts: str) -> tuple[tuple[str, int], ...]:
-    """Split the comma-separated host list of a sentinel URL authority.
-
-    Accepts "host:port", bare "host" (defaulting to 26379), and bracketed IPv6
-    literals such as "[::1]:26379".
+    """Split a sentinel URL's comma-separated hosts: "host:port", bare "host" (port 26379),
+    or bracketed IPv6 such as "[::1]:26379".
     """
     hosts: list[tuple[str, int]] = []
     for entry in netloc_hosts.split(","):
@@ -426,8 +419,7 @@ def _split_sentinel_hosts(netloc_hosts: str) -> tuple[tuple[str, int], ...]:
             host = spec[1:bracket_end]
             rest = spec[bracket_end + 1 :]
             if rest and not rest.startswith(":"):
-                # urlsplit rejects unbalanced brackets before we get here, so
-                # this only guards direct callers of this helper.
+                # urlsplit rejects this first; this guards direct callers of the helper.
                 msg = f"Malformed sentinel endpoint in REDIS_URL: `{spec}`"
                 raise ValueError(msg)
             port_str = rest[1:] if rest.startswith(":") else ""
@@ -452,15 +444,8 @@ def _split_sentinel_hosts(netloc_hosts: str) -> tuple[tuple[str, int], ...]:
 
 
 def _parse_sentinel_url(url: str) -> SentinelConfig:
-    """Parse ``redis+sentinel://[user:pass@]host:port[,host:port]/master[/db]``.
-
-    Userinfo is the *data node's* credentials, matching what it means in a
-    plain ``redis://`` URL. The sentinels' own AUTH, which is usually
-    different, comes from the ``sentinel_username`` / ``sentinel_password``
-    query parameters.
-
-    The ``rediss+sentinel://`` scheme wraps both the sentinel and the data
-    node connections in TLS, configured by the ``ssl_*`` query parameters.
+    """Parse ``redis+sentinel://[user:pass@]host:port[,host:port]/master[/db]``. Userinfo authenticates the
+    data nodes, as in ``redis://``; ``sentinel_username`` / ``sentinel_password`` authenticate the sentinels.
     """
     split = _split_redis_url(url)
     ssl_enabled = split.scheme == SENTINEL_TLS_SCHEME
@@ -507,8 +492,8 @@ def _parse_sentinel_url(url: str) -> SentinelConfig:
 
     ssl_options = _parse_ssl_options(query)
     if ssl_enabled:
-        # redis-py's *async* SSLConnection defaulted check_hostname to False
-        # before 6.0, and our floor is >=5.0.0. Pin it instead of inheriting.
+        # The redis>=5.0.0 floor admits async SSLConnection versions defaulting
+        # check_hostname to False, so pin it rather than inherit.
         ssl_options.setdefault("ssl_check_hostname", True)
 
     return SentinelConfig(
@@ -529,17 +514,6 @@ class RedisSettings(EnvBase):
 
     When REDIS_BROKER_ENABLED is True, SSE streaming uses Redis pub/sub
     instead of in-memory queues, enabling multi-instance deployments.
-
-    REDIS_URL selects how the client connects. ``redis://`` and ``rediss://``
-    dial a single endpoint, as before. ``redis+sentinel://`` instead resolves
-    the current master through Sentinel and re-resolves it after a failover,
-    and ``rediss+sentinel://`` does the same over TLS:
-
-        redis+sentinel://sentinel-a:26379,sentinel-b:26379/mymaster/0
-        rediss+sentinel://sentinel-a:26379/mymaster/0?ssl_ca_certs=/certs/ca.pem
-
-    Sentinel is entirely opt-in -- keep a ``redis://`` URL and nothing about
-    the existing behaviour changes.
     """
 
     REDIS_BROKER_ENABLED: bool = False
@@ -562,6 +536,12 @@ class RedisSettings(EnvBase):
         if _split_redis_url(self.REDIS_URL).scheme not in (SENTINEL_SCHEME, SENTINEL_TLS_SCHEME):
             return None
         return _parse_sentinel_url(self.REDIS_URL)
+
+    @property
+    def redacted_url(self) -> str:
+        """REDIS_URL cut to scheme and hosts, safe to log: userinfo and query can carry passwords."""
+        split = _split_redis_url(self.REDIS_URL)
+        return f"{split.scheme}://{split.netloc.rpartition('@')[2]}"
 
     @model_validator(mode="after")
     def _validate_redis_url(self) -> "RedisSettings":

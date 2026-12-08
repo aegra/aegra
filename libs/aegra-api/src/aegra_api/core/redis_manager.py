@@ -21,13 +21,6 @@ class RedisManager:
 
     Follows the same pattern as DatabaseManager: a global singleton
     initialized during app lifespan and closed on shutdown.
-
-    Connects one of two ways, chosen by REDIS_URL's scheme. A ``redis://``
-    URL dials that endpoint directly. A ``redis+sentinel://`` URL (or
-    ``rediss+sentinel://`` for TLS) goes through Sentinel instead, which
-    resolves the current master at connect time and re-resolves it after a
-    failover. Both paths hand back the same ``redis.asyncio.Redis``, so
-    nothing downstream of ``get_client()`` knows the difference.
     """
 
     def __init__(self) -> None:
@@ -39,12 +32,8 @@ class RedisManager:
 
     @staticmethod
     def _connection_kwargs() -> dict[str, Any]:
-        """Connection settings shared by the direct and Sentinel paths.
-
-        Built fresh per call so each pool gets its own Retry instance.
-        Directly constructed pools default to zero retries; bounded retries
-        survive idle disconnects and failovers. Lease acquisition deduplicates
-        RPUSH replays (#505).
+        """Fresh per call so each pool gets its own Retry. Directly constructed pools default to zero
+        retries; bounded retries survive disconnects and failovers. Leases dedupe RPUSH replays (#505).
         """
         return {
             "decode_responses": True,
@@ -88,17 +77,8 @@ class RedisManager:
         self._blocking_client = aioredis.Redis(connection_pool=self._blocking_pool)
 
     def _connect_sentinel(self, config: SentinelConfig) -> None:
-        """Resolve the master through Sentinel.
-
-        The sentinels and the data nodes are separate servers with separate
-        credentials, so they get separate connection kwargs. ``master_for``
-        returns a client whose pool re-queries the sentinels whenever it needs
-        a connection, which is what makes it follow a failover.
-
-        On the TLS scheme both hops are wrapped: ``ssl=True`` makes
-        ``Redis`` pick ``SSLConnection`` for the sentinels, and
-        ``SentinelConnectionPool`` pick ``SentinelManagedSSLConnection`` for
-        the master.
+        """Sentinels and data nodes are separate servers, so they get separate credentials and kwargs.
+        ``master_for`` pools re-query the sentinels per connection, so they follow a failover.
         """
         sentinel_kwargs = self._connection_kwargs()
         sentinel_kwargs["socket_connect_timeout"] = settings.redis.REDIS_SENTINEL_SOCKET_TIMEOUT
@@ -115,6 +95,7 @@ class RedisManager:
         if config.password is not None:
             master_kwargs["password"] = config.password
 
+        # ssl=True wraps both hops: SSLConnection to sentinels, SentinelManagedSSLConnection to master.
         if config.ssl:
             for kwargs in (sentinel_kwargs, master_kwargs):
                 kwargs["ssl"] = True
@@ -129,8 +110,7 @@ class RedisManager:
             config.master_name,
             max_connections=settings.redis.REDIS_MAX_CONNECTIONS,
         )
-        # Tracked so close() tears the master pool down the same way it does
-        # for the direct path.
+        # Tracked so close() tears the master pool down as on the direct path.
         self._pool = self._client.connection_pool
 
         self._blocking_client = self._sentinel.master_for(
@@ -180,8 +160,7 @@ class RedisManager:
             await self._pool.disconnect()
             self._pool = None
         if self._sentinel:
-            # The sentinel clients hold pools of their own, separate from the
-            # master pool above.
+            # Sentinel clients hold their own pools, separate from the master pool.
             for sentinel_client in self._sentinel.sentinels:
                 await sentinel_client.aclose()
             self._sentinel = None

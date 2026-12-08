@@ -922,3 +922,32 @@ class TestRedisSentinelTLS:
 
         with pytest.raises(ValidationError, match=r"need the rediss\+sentinel:// scheme"):
             RedisSettings(_env_file=None)
+
+
+class TestRedisRedactedURL:
+    """REDIS_URL as logged must never carry credentials."""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("redis://localhost:6379/0", "redis://localhost:6379"),
+            ("rediss://user:s3cret@cache.example.com:6380/1", "rediss://cache.example.com:6380"),
+            (
+                "redis+sentinel://u:datapw@a.example:26379,b.example:26380/mymaster/2"
+                "?sentinel_username=s&sentinel_password=sentpw",
+                "redis+sentinel://a.example:26379,b.example:26380",
+            ),
+            (
+                "rediss+sentinel://:datapw@[::1]:26379/mymaster?sentinel_password=sentpw&ssl_ca_certs=/ca.pem",
+                "rediss+sentinel://[::1]:26379",
+            ),
+        ],
+    )
+    def test_keeps_only_scheme_and_hosts(self, monkeypatch: pytest.MonkeyPatch, url: str, expected: str) -> None:
+        """Userinfo, path and query are dropped; the scheme and every host remain."""
+        monkeypatch.setenv("REDIS_URL", url)
+
+        redacted = RedisSettings(_env_file=None).redacted_url
+
+        assert redacted == expected
+        assert "pw" not in redacted

@@ -513,3 +513,31 @@ async def test_keeps_stopping_remaining_components_when_one_stop_fails(
         "redis.close",
         "db.close",
     ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_connect_failure_logs_url_without_credentials(
+    monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str]
+) -> None:
+    """A failed Redis connect logs the endpoints, never the passwords a sentinel URL can carry."""
+    monkeypatch.setattr(
+        main_module.settings.redis,
+        "REDIS_URL",
+        "redis+sentinel://u:datapw@a.example:26379,b.example:26379/mymaster?sentinel_password=sentpw",
+    )
+    failing_redis = MagicMock()
+    failing_redis.initialize = _recording(lifespan_events, "redis.initialize", error=ConnectionError("refused"))
+    monkeypatch.setattr(main_module, "redis_manager", failing_redis)
+    mock_logger = MagicMock()
+    monkeypatch.setattr(main_module, "logger", mock_logger)
+
+    with pytest.raises(ConnectionError, match="refused"):
+        async with main_module.lifespan(MagicMock()):
+            pass
+
+    mock_logger.error.assert_called_once()
+    logged_url = mock_logger.error.call_args.kwargs["redis_url"]
+    assert logged_url == "redis+sentinel://a.example:26379,b.example:26379"
+    assert "datapw" not in str(mock_logger.error.call_args)
+    assert "sentpw" not in str(mock_logger.error.call_args)

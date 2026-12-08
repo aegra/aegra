@@ -310,10 +310,8 @@ def restrict_to_declared_context(context: dict[str, Any], graph_id: str) -> dict
     parameters = inspect.signature(ctx_type).parameters.values()
     if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
         return context
-    declared = {p.name for p in parameters}
-    if _is_pydantic_model(ctx_type):
-        # The signature names an aliased field by its alias, but populate_by_name accepts the name too.
-        declared |= ctx_type.model_fields.keys()
+    # A pydantic signature names an aliased field by its alias, but populate_by_name accepts the name too.
+    declared = {p.name for p in parameters} | getattr(ctx_type, "model_fields", {}).keys()
     return {key: value for key, value in context.items() if key in declared}
 
 

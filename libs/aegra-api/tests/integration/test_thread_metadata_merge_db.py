@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from aegra_api.api import threads as threads_module
 from aegra_api.api.threads import update_thread
+from aegra_api.core.auth_handlers import AuthContextWrapper
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import ThreadUpdate, User
 from aegra_api.services.run_preparation import update_thread_metadata
@@ -125,7 +126,7 @@ async def test_run_preparation_refuses_another_users_thread(sessions: SessionFac
 async def test_patch_applies_auth_filter_and_preserves_handler_metadata(
     sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch, filters: dict[str, Any]
 ) -> None:
-    async def authorize(ctx, value):
+    async def authorize(ctx: AuthContextWrapper | None, value: dict[str, Any]) -> dict[str, Any]:
         value["metadata"]["stamped"] = True
         return filters
 
@@ -149,7 +150,7 @@ async def test_patch_applies_auth_filter_and_preserves_handler_metadata(
 async def test_patch_returns_404_when_thread_stops_matching_before_write(
     sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    async def authorize(ctx, value):
+    async def authorize(ctx: AuthContextWrapper | None, value: dict[str, Any]) -> dict[str, Any]:
         return {"locked": False}
 
     monkeypatch.setattr(threads_module, "handle_event", authorize)

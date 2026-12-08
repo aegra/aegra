@@ -1294,6 +1294,7 @@ class TestUpdateThread:
             async def execute(self, stmt, *args, **kwargs):
                 # The merge happens in the database; stand in for it.
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass
@@ -1333,6 +1334,7 @@ class TestUpdateThread:
 
             async def execute(self, stmt, *args, **kwargs):
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass
@@ -1377,6 +1379,7 @@ class TestUpdateThread:
 
             async def execute(self, stmt, *args, **kwargs):
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass

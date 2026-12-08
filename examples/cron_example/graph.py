@@ -40,7 +40,7 @@ def tick(state: State, config: RunnableConfig) -> dict[str, Any]:
     """Record a timestamped tick, the total run count, and who the run ran as."""
     run_number = len(state.messages) + 1
     now = datetime.now(UTC).isoformat()
-    # The server sets langgraph_auth_user; a run's own config can override user_display_name.
+    # The server always sets langgraph_auth_user; without an auth module a run's own config can set user_display_name.
     auth_user = config.get("configurable", {}).get("langgraph_auth_user")
     return {
         "messages": [

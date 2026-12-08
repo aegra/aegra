@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from redis import RedisError
 from sqlalchemy.dialects import postgresql
 
@@ -707,6 +707,12 @@ class _RunContext(BaseModel):
     prompt_version: int
 
 
+class _StrictRunContext(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_version: int
+
+
 class TestCreateRunContextValidation:
     """A context the graph's declared type rejects must 422, not create a run."""
 
@@ -843,6 +849,45 @@ class TestCreateRunContextValidation:
             input={},
             config={"configurable": {"prompt_version": "abc"}},
         )
+
+        with self._prepared(mock_session, assistant), pytest.raises(HTTPException) as exc:
+            await create_run("test-thread-123", request, mock_user, mock_session)
+
+        assert exc.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_configurable_fallback_drops_keys_the_type_does_not_declare(
+        self,
+        mock_user: User,
+        mock_session: AsyncMock,
+        assistant: AssistantORM,
+        declared_context_type: None,
+    ) -> None:
+        """Configurable also carries server-set keys, which must not trip ``extra="forbid"``."""
+        _FACTORY_CONTEXT_TYPES["test-graph"] = _StrictRunContext
+        request = RunCreate(
+            assistant_id="test-assistant",
+            input={},
+            config={"configurable": {"prompt_version": 3, "thread_id": "t-1", "assistant_id": "a-1"}},
+        )
+
+        with self._prepared(mock_session, assistant) as mocks:
+            result = await create_run("test-thread-123", request, mock_user, mock_session)
+
+        assert result.context == {"prompt_version": 3}
+        mocks.submit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_explicit_context_keeps_undeclared_keys_for_the_type_to_judge(
+        self,
+        mock_user: User,
+        mock_session: AsyncMock,
+        assistant: AssistantORM,
+        declared_context_type: None,
+    ) -> None:
+        """Only the configurable fallback is filtered: a key the caller put in ``context`` is theirs."""
+        _FACTORY_CONTEXT_TYPES["test-graph"] = _StrictRunContext
+        request = RunCreate(assistant_id="test-assistant", input={}, context={"prompt_version": 3, "typo": 1})
 
         with self._prepared(mock_session, assistant), pytest.raises(HTTPException) as exc:
             await create_run("test-thread-123", request, mock_user, mock_session)

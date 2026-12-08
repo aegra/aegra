@@ -30,7 +30,7 @@ from aegra_api.models.errors import DetailedHTTPException
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
-from aegra_api.services.graph_factory import ContextValidationError, validate_context
+from aegra_api.services.graph_factory import ContextValidationError, restrict_to_declared_context, validate_context
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_status import set_thread_status
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
@@ -376,7 +376,8 @@ async def _prepare_run(
     if not isinstance(configurable, dict):
         raise HTTPException(status_code=422, detail="`config.configurable` must be a mapping")
 
-    if not context:
+    context_from_configurable = not context
+    if context_from_configurable:
         context = configurable.copy()
 
     assistant_stmt = select(AssistantORM).where(
@@ -388,6 +389,8 @@ async def _prepare_run(
         raise HTTPException(404, f"Assistant '{request.assistant_id}' not found")
 
     config = _merge_jsonb(assistant.config, config)
+    if context_from_configurable:
+        context = restrict_to_declared_context(context, assistant.graph_id)
     context = _merge_jsonb(assistant.context, context)
 
     # Validate the assistant's graph exists

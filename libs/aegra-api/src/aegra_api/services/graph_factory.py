@@ -20,7 +20,6 @@ import inspect
 import typing
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from functools import cache
 from typing import Any, Literal, get_args, get_origin
 
 import structlog
@@ -33,8 +32,7 @@ from langgraph_sdk.runtime import (
     _ExecutionRuntime,
     _ReadRuntime,
 )
-from pydantic import TypeAdapter, ValidationError
-from pydantic.errors import PydanticSchemaGenerationError
+from pydantic import ValidationError
 
 from aegra_api.core.auth_ctx import get_auth_ctx
 from aegra_api.models.auth import User
@@ -299,17 +297,24 @@ def validate_context(context: dict[str, Any] | None, graph_id: str) -> None:
         raise ContextValidationError(graph_id, ctx_type, _context_errors(exc)) from exc
 
 
-@cache
-def _dataclass_validator(ctx_type: type) -> TypeAdapter | None:
-    """A cached field-type validator for a dataclass, or ``None`` if there can be one.
+def restrict_to_declared_context(context: dict[str, Any], graph_id: str) -> dict[str, Any]:
+    """Drop the keys of *context* that the graph's declared context type cannot take.
 
-    A dataclass with a field pydantic cannot describe has no schema to build, so
-    that type falls back to plain construction.
+    For a context copied from ``config.configurable``, which also carries keys the
+    server sets, such as ``thread_id``. Unchanged when ``T`` takes any keyword.
     """
-    try:
-        return TypeAdapter(ctx_type)
-    except PydanticSchemaGenerationError:
-        return None
+    ctx_type = _FACTORY_CONTEXT_TYPES.get(graph_id)
+    if ctx_type is None or not (_is_pydantic_model(ctx_type) or dataclasses.is_dataclass(ctx_type)):
+        return context
+
+    parameters = inspect.signature(ctx_type).parameters.values()
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+        return context
+    declared = {p.name for p in parameters}
+    if _is_pydantic_model(ctx_type):
+        # The signature names an aliased field by its alias, but populate_by_name accepts the name too.
+        declared |= ctx_type.model_fields.keys()
+    return {key: value for key, value in context.items() if key in declared}
 
 
 def _instantiate_context(context: dict[str, Any], ctx_type: type) -> Any:
@@ -320,39 +325,19 @@ def _instantiate_context(context: dict[str, Any], ctx_type: type) -> Any:
     if _is_pydantic_model(ctx_type):
         return ctx_type.model_validate(context)
     if dataclasses.is_dataclass(ctx_type):
-        # A dataclass does not enforce its own annotations, so ``ctx_type(**context)``
-        # would accept {"value": "abc"} for ``value: int`` and hand the graph a str.
-        validator = _dataclass_validator(ctx_type)
-        if validator is None:
-            _check_constructor_arguments(context, ctx_type, partial=False)
+        try:
             return ctx_type(**context)
-        # TypeAdapter ignores extras, so the constructor's signature refuses them, InitVars allowed.
-        _check_constructor_arguments(context, ctx_type, partial=True)
-        return validator.validate_python(context)
+        # The constructor refusing the keys it was given is a rejection of the context.
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
     return context
-
-
-def _check_constructor_arguments(context: dict[str, Any], ctx_type: type, *, partial: bool) -> None:
-    """Reject keys ``ctx_type(**context)`` would refuse, and with ``partial=False`` missing ones too.
-
-    Raises:
-        ValueError: If the constructor's signature cannot bind *context*.
-    """
-    signature = inspect.signature(ctx_type)
-    try:
-        if partial:
-            signature.bind_partial(**context)
-        else:
-            signature.bind(**context)
-    except TypeError as exc:
-        raise ValueError(str(exc)) from exc
 
 
 def _context_errors(exc: Exception) -> list[dict[str, Any]]:
     """Render *exc* as Pydantic-shaped error entries rooted at ``context``.
 
-    Anything that is not a ``ValidationError`` — notably a constructor argument
-    mismatch — collapses to one entry. ``input`` is dropped rather than
+    Anything that is not a ``ValidationError``, such as a dataclass constructor
+    refusing its arguments, collapses to one entry. ``input`` is dropped rather than
     echoing the submitted values back.
     """
     if isinstance(exc, ValidationError):

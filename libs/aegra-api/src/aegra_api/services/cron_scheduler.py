@@ -228,16 +228,11 @@ class CronScheduler:
             if should_delete_thread:
                 await CronScheduler._cleanup_failed_stateless_thread(thread_id, cron)
 
-        if run_created:
-            # Delegate advance/disable to CronService so the rule lives in one place.
-            await CronService(session).advance_next_run(cron)
-        else:
-            # Run setup failed: release the claim so the next tick retries,
-            # but leave next_run_date unchanged.
-            await session.execute(
-                update(CronORM).where(CronORM.cron_id == cron.cron_id).values(claimed_until=None, updated_at=now)
-            )
-            await session.commit()
+        if not run_created:
+            await session.rollback()
+        # Advance on failure too: a cron left due sorts first in every batch and starves all other crons.
+        # When the database itself is down this write fails as well, so the claim expires and a later tick retries.
+        await CronService(session).advance_next_run(cron)
 
     @staticmethod
     async def _cleanup_failed_stateless_thread(thread_id: str, cron: CronORM) -> None:

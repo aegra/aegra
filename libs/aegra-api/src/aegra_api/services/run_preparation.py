@@ -7,17 +7,18 @@ resume-command validation, and config/context merging logic.
 import asyncio
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import structlog
 from asgi_correlation_id import correlation_id
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import ColumnElement, case, func, literal_column, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, case, func, literal_column, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.config import load_checkpointer_config
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible, scalar_in_session
@@ -147,7 +148,7 @@ async def update_thread_metadata(
     assistant_id: str,
     graph_id: str,
     *,
-    user_id: str | None = None,
+    user_id: str,
     input_data: dict[str, Any] | None = None,
 ) -> None:
     """Update thread metadata with assistant and graph information.
@@ -161,14 +162,13 @@ async def update_thread_metadata(
     # database, so a PATCH /threads/{id} racing this run cannot drop the keys
     # written here (or have its own dropped).
     thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
+    # Another user can create this id after the route's ownership check; the run must not land on it.
+    if thread is not None and thread.user_id != user_id:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
 
     thread_name = _extract_thread_name(input_data or {})
 
     if not thread:
-        # Auto-create thread if it doesn't exist
-        if not user_id:
-            raise HTTPException(400, "Cannot auto-create thread: user_id is required")
-
         metadata = {
             "owner": user_id,
             "assistant_id": str(assistant_id),
@@ -201,15 +201,21 @@ async def update_thread_metadata(
             )
         )
 
-    await session.execute(
-        update(ThreadORM)
-        .where(ThreadORM.thread_id == thread_id)
-        .values(
-            metadata_json=jsonb_shallow_merge(ThreadORM.metadata_json, *patches),
-            updated_at=datetime.now(UTC),
-        )
-        .execution_options(synchronize_session=False)
+    result = cast(
+        CursorResult,
+        await session.execute(
+            update(ThreadORM)
+            .where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user_id)
+            .values(
+                metadata_json=jsonb_shallow_merge(ThreadORM.metadata_json, *patches),
+                updated_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
+        ),
     )
+    # The thread was deleted (and maybe recreated by another user) since the read above.
+    if result.rowcount == 0:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
 
 
 def _format_context_errors(graph_id: str, errors: list[dict[str, Any]]) -> str:
@@ -325,7 +331,7 @@ async def _authorize_assistant_read(user: User, assistant_id: str, *, session: A
     resolved_id = resolve_assistant_id(str(assistant_id), get_langgraph_service().list_graphs())
     stmt = select(AssistantORM.assistant_id).where(
         AssistantORM.assistant_id == resolved_id,
-        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == "system"),
+        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
         auth_filter,
     )
     if await scalar_in_session(stmt, session) is None:
@@ -382,7 +388,7 @@ async def _prepare_run(
 
     assistant_stmt = select(AssistantORM).where(
         AssistantORM.assistant_id == resolved_assistant_id,
-        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == "system"),
+        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
     )
     assistant = await session.scalar(assistant_stmt)
     if not assistant:

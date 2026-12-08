@@ -52,7 +52,7 @@ This starts Docker (dev executor + [`aegra.auth.json`](../../../../../aegra.auth
 
 Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 
-- Graphs: `examples/react_agent`, `examples/cron_example`
+- Graphs: `examples/react_agent` (`agent`), `examples/cron_example` (`cron_example`) and `examples/stress_test` (`stress_test`, no LLM calls)
 - Auth: `examples/jwt_mock_auth_example.py:auth`
 - Cron user resolver: `examples/jwt_mock_auth_example.py:cron_user`
 - Custom HTTP app: `examples/custom_routes_example.py:app`
@@ -63,6 +63,7 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
 - `test_cron_user_e2e.py` — Scheduled cron firings run as the user `auth.cron_user` returns. The server needs `CRON_ALLOW_SECONDS_SCHEDULE=true` and a short `CRON_POLL_INTERVAL_SECONDS` (the CI job sets both; for `make e2e-auth`, put them in `.env`), otherwise the test skips
+- `test_run_config_isolation_e2e.py` — A run's config or checkpoint cannot move it to another user's thread
 
 ## Notes
 

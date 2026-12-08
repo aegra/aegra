@@ -26,6 +26,7 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 
 from aegra_api.config import get_config_dir, load_auth_config
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.models.errors import AgentProtocolError
 from aegra_api.settings import settings
 
@@ -288,9 +289,6 @@ class LangGraphAuthBackend(AuthenticationBackend):
             credentials = AuthCredentials(permissions)
             user = LangGraphUser(user_data)
 
-            logger.debug(f"Successfully authenticated user: {user.identity}")
-            return credentials, user
-
         except Auth.exceptions.HTTPException as e:
             logger.warning(f"Authentication failed: {e.detail}")
             raise AuthenticationError(e.detail) from e
@@ -298,6 +296,13 @@ class LangGraphAuthBackend(AuthenticationBackend):
         except Exception as e:
             logger.error(f"Unexpected error during authentication: {e}", exc_info=True)
             raise AuthenticationError("Authentication system error") from e
+
+        if user.identity == SYSTEM_USER_ID:
+            logger.error("Auth handler returned the reserved identity; rejecting the request", identity=SYSTEM_USER_ID)
+            raise AuthenticationError(f"Identity '{SYSTEM_USER_ID}' is reserved")
+
+        logger.debug(f"Successfully authenticated user: {user.identity}")
+        return credentials, user
 
 
 @functools.lru_cache(maxsize=1)
@@ -324,6 +329,12 @@ def get_auth_backend() -> AuthenticationBackend:
         )
     logger.debug(f"Using auth backend with type: {auth_type}")
     return backend
+
+
+def auth_module_configured() -> bool:
+    """False when no auth module is loaded and every caller is served as 'anonymous'."""
+    backend = get_auth_backend()
+    return isinstance(backend, LangGraphAuthBackend) and backend.auth_instance is not None
 
 
 def on_auth_error(conn: HTTPConnection, exc: AuthenticationError) -> JSONResponse:

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import structlog
 from croniter import croniter
@@ -16,6 +16,7 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import CursorResult, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Cron as CronORM
@@ -95,7 +96,7 @@ def _resolve_timezone(timezone: str | None) -> ZoneInfo | None:
         return None
     try:
         return ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, KeyError):
+    except (KeyError, ValueError):
         logger.warning("Invalid stored timezone, falling back to UTC", timezone=timezone)
         return None
 
@@ -230,7 +231,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         await ensure_webhook_allowed(request.webhook)
@@ -256,7 +257,7 @@ class CronService:
         assistant = await self.session.scalar(
             select(AssistantORM).where(
                 AssistantORM.assistant_id == resolved_assistant_id,
-                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == "system"),
+                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == SYSTEM_USER_ID),
             )
         )
         if not assistant:
@@ -320,7 +321,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         # Schedule

@@ -52,10 +52,9 @@ Custom routes follow this priority order:
 | Priority | Routes | Behavior |
 |----------|--------|----------|
 | 1 | `/docs`, `/openapi.json` | Always accessible |
-| 1 | `/health`, `/ready`, `/live` | Overridable, like any other core route |
 | 2 | Your custom routes | Take precedence over shadowable routes |
 | 3 | `/`, `/info` | Can be overridden by custom routes |
-| 4 | `/assistants`, `/threads`, `/runs`, `/store` | Core Agent Protocol routes, overridable — see below |
+| 4 | `/assistants`, `/threads`, `/runs`, `/store`, `/health`, `/ready`, `/live` | Core routes, overridable — see below |
 
 You can override the root route `/` and `/info`:
 
@@ -68,7 +67,7 @@ async def custom_root():
 
 ### Overriding an Agent Protocol route
 
-Declaring a path and method that a core route already serves replaces it. The core operation is not registered, your handler serves the requests, and `/openapi.json` describes your handler rather than the one it replaced. Each replacement is logged at startup:
+Declaring a path and method that a core route already serves replaces it. The core operation is not registered, your handler serves the requests, and `/openapi.json` describes your handler rather than the one it replaced. Each replacement is logged as a warning at startup:
 
 ```
 Custom app overrides core route  path=/assistants methods=['POST']
@@ -79,10 +78,12 @@ That log line is worth watching: a path collision you did not intend takes over 
 Only the methods you declare are replaced. Declaring `POST /assistants` leaves `GET /assistants` served by Aegra.
 
 <Warning>
-  Most core routes authorize inside their own handler, so a replacement that
-  does not call the core handler dispatches no `@auth.on` event at all. If you
-  override one to add validation, delegate to the Aegra handler once your check
-  passes — otherwise you have removed the authorization along with the route.
+An override does not inherit the core route's authentication or authorization.
+
+- **Authentication.** Agent Protocol routes require an authenticated user at router level; your route does not. Unless `enable_custom_route_auth` is set, the only authentication it gets is what Aegra's `@auth.on` dispatch brings with it, described next.
+- **Authorization.** Aegra attaches `@auth.on` dispatch by the literal path, so it reaches an override only when the path is spelled exactly as the core route spells it: `/threads/{thread_id}/state` is wired, while `/threads/{id}/state` replaces the same route and gets nothing. Even then, most core routes authorize inside their own handler, so a replacement that does not call the core handler dispatches no `@auth.on` event at all.
+
+If you override a route to add validation, delegate to the Aegra handler once your check passes — otherwise you have removed the authorization along with the route.
 </Warning>
 
 ## Authentication on custom routes

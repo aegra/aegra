@@ -94,8 +94,8 @@ def test_an_unrelated_custom_route_leaves_every_core_operation(non_shadowing_app
         assert expected in paths, expected
 
 
-def test_the_override_is_logged(caplog: pytest.LogCaptureFixture) -> None:
-    """An accidental collision has to be visible at boot, not a silent takeover."""
+def test_the_override_is_logged_as_a_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """An override can change a route's auth, so a collision has to stand out at boot."""
     app = FastAPI()
 
     @app.post(_SELF_DISPATCHING)
@@ -105,7 +105,9 @@ def test_the_override_is_logged(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("INFO"):
         _include_core_routers(app)
 
-    assert any("overrides core route" in record.getMessage() for record in caplog.records)
+    assert any(
+        "overrides core route" in record.getMessage() and record.levelname == "WARNING" for record in caplog.records
+    )
 
 
 def test_a_shadow_of_an_enforced_route_keeps_its_authorization() -> None:

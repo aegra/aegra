@@ -357,12 +357,9 @@ def _add_common_middleware(app: FastAPI, cors_config: CorsConfig | None) -> None
 
 
 def _api_routes(routes: list[Any], prefix: str = "") -> Iterator[tuple[str, APIRoute]]:
-    """Every ``APIRoute`` with the path it is served at, not the one it declares.
+    """Every ``APIRoute`` with the path it is served at, walking included routers.
 
-    FastAPI wraps an included router rather than flattening it, so a custom app
-    built with ``include_router`` has no top-level routes at all, and the routes
-    inside carry their source path — a router included under a prefix declares
-    ``/assistants`` while serving ``/api/assistants``.
+    FastAPI wraps an included router rather than flattening it, and its routes carry their unprefixed path.
     """
     for route in routes:
         if isinstance(route, APIRoute):
@@ -372,36 +369,30 @@ def _api_routes(routes: list[Any], prefix: str = "") -> Iterator[tuple[str, APIR
         if nested is not None:
             context = getattr(route, "include_context", None)
             yield from _api_routes(list(nested.routes), prefix + getattr(context, "prefix", ""))
-        # Anything else holding routes — a Mount, a Host — is a separate
-        # application. This one does not publish its operations, so they cannot
-        # stand in for a core one: dropping the core route for them would leave
-        # the path served but undocumented.
+        # A Mount or Host is a separate app that this schema does not document,
+        # so it cannot stand in for a core operation.
 
 
 _GROUP_NAME = re.compile(r"\(\?P<[^>]+>")
 
 
 def _url_space(path: str) -> str:
-    """The requests *path* matches, so two spellings of one route compare equal.
-
-    Starlette decides what a converter means — ``{id}`` and ``{id:str}`` accept
-    the same requests, ``{p:path}`` does not — so the comparison is its compiled
-    pattern with the parameter names taken out.
-    """
+    """The requests *path* matches, so ``{id}`` and ``{id:str}`` compare equal and ``{p:path}`` does not."""
     pattern, _, _ = compile_path(path)
     return _GROUP_NAME.sub("(", pattern.pattern)
 
 
 def _claimed_operations(app: FastAPI) -> set[tuple[str, str]]:
     """The ``(path, method)`` pairs the app already serves, by URL space."""
-    return {(_url_space(path), method) for path, route in _api_routes(list(app.routes)) for method in route.methods}
+    return {
+        (_url_space(path), method) for path, route in _api_routes(list(app.routes)) for method in route.methods or set()
+    }
 
 
 def _include_core_router(app: FastAPI, router: APIRouter, claimed: set[tuple[str, str]]) -> None:
     """Include *router*, leaving out operations the app already declares.
 
-    The custom route already wins dispatch; dropping the core duplicate is what
-    stops the schema publishing the operation that no longer serves the path.
+    The custom route already wins dispatch; dropping the core duplicate makes the schema agree.
     """
     overridden = [route for route in router.routes if isinstance(route, APIRoute) and _overrides(route, claimed)]
     if not overridden:
@@ -409,10 +400,10 @@ def _include_core_router(app: FastAPI, router: APIRouter, claimed: set[tuple[str
         return
 
     for route in overridden:
-        logger.info(
+        logger.warning(
             "Custom app overrides core route",
             path=route.path,
-            methods=sorted(route.methods),
+            methods=sorted(route.methods or set()),
         )
 
     kept = APIRouter()
@@ -421,21 +412,21 @@ def _include_core_router(app: FastAPI, router: APIRouter, claimed: set[tuple[str
 
 
 def _overrides(route: APIRoute, claimed: set[tuple[str, str]]) -> bool:
-    """Whether the app has taken over *route* entirely.
+    """Whether the app has taken over every method of *route*.
 
-    A partial claim keeps the route: losing an unclaimed method is worse than
-    the duplicate this filtering removes.
+    A partial claim keeps the route whole: losing an unclaimed method is worse than a duplicate.
     """
+    methods = route.methods or set()
     space = _url_space(route.path)
-    claimed_methods = {method for method in route.methods if (space, method) in claimed}
+    claimed_methods = {method for method in methods if (space, method) in claimed}
     if not claimed_methods:
         return False
-    if claimed_methods < route.methods:
+    if claimed_methods < methods:
         logger.warning(
             "Custom app claims only some methods of a core route; keeping it whole",
             path=route.path,
             claimed=sorted(claimed_methods),
-            declared=sorted(route.methods),
+            declared=sorted(methods),
         )
         return False
     return True
@@ -471,8 +462,8 @@ def _include_core_routers(app: FastAPI) -> None:
 
     # Attach @auth.on dispatch from the route registry. Routes must opt out
     # explicitly; forgetting the in-body call no longer disables authorization.
-    # Keyed by path and method, so a custom app's overriding route is wired
-    # exactly as the core one it replaced.
+    # Keyed by the literal path, so an override spelled differently from the
+    # core route it replaced (`{id}` for `{thread_id}`) gets no enforcer.
     apply_auth_enforcement(app)
 
 

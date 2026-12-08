@@ -9,9 +9,8 @@ import pytest
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.auth import AccessToken
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from starlette.responses import JSONResponse
-
 from starlette.authentication import AuthenticationError
+from starlette.responses import JSONResponse
 
 from aegra_api.adapters import mcp_adapter
 from aegra_api.adapters.mcp_adapter import (
@@ -49,7 +48,7 @@ def _mock_langgraph_service(registry: dict[str, Any] | None = None) -> MagicMock
         "properties": {"messages": {"type": "array"}},
     }
     svc._graph_factories = {}
-    svc._base_graph_cache = {graph_id: mock_graph for graph_id in (registry or {})}
+    svc._base_graph_cache = dict.fromkeys(registry or {}, mock_graph)
     svc._get_base_graph = AsyncMock(return_value=mock_graph)
     return svc
 
@@ -65,6 +64,16 @@ def _make_graph_tool(*, graph_id: str = "agent", service: MagicMock | None = Non
         graph_id=graph_id,
         langgraph_service=service,
     )
+
+
+def _mock_session_maker(mock_maker: MagicMock) -> AsyncMock:
+    """Wire ``_get_session_maker()`` so ``async with maker() as session`` works."""
+    mock_session = AsyncMock()
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=mock_session)
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    mock_maker.return_value = MagicMock(return_value=session_cm)
+    return mock_session
 
 
 def _make_access_token(*, client_id: str = "test-client", token: str = "upstream-jwt") -> AccessToken:
@@ -201,10 +210,7 @@ async def test_graph_tool_run_executes_graph_and_returns_output() -> None:
             patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
             patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
         ):
-            mock_session = AsyncMock()
-            mock_maker.return_value = MagicMock(
-                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
-            )
+            mock_session = _mock_session_maker(mock_maker)
             mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
             mock_executor.wait_for_completion = AsyncMock()
             mock_read.return_value = ("success", fake_output, None)
@@ -212,6 +218,9 @@ async def test_graph_tool_run_executes_graph_and_returns_output() -> None:
             result = await tool.run({"messages": [{"role": "user", "content": "hi"}]})
 
         mock_auth.assert_awaited_once()
+        assert mock_auth.await_args is not None
+        assert mock_auth.await_args.kwargs["session"] is mock_session
+        assert mock_auth.await_args.kwargs["thread_exists"] is False
         assert len(result.content) == 1
         assert result.content[0].type == "text"
         assert '"Hello!"' in result.content[0].text
@@ -248,10 +257,7 @@ async def test_graph_tool_run_returns_filtered_output_when_final_response_only()
             patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
             patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
         ):
-            mock_session = AsyncMock()
-            mock_maker.return_value = MagicMock(
-                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
-            )
+            _mock_session_maker(mock_maker)
             mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
             mock_executor.wait_for_completion = AsyncMock()
             mock_read.return_value = ("success", fake_output, None)
@@ -293,10 +299,7 @@ async def test_graph_tool_run_returns_full_output_when_final_response_only_disab
             patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
             patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
         ):
-            mock_session = AsyncMock()
-            mock_maker.return_value = MagicMock(
-                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
-            )
+            _mock_session_maker(mock_maker)
             mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
             mock_executor.wait_for_completion = AsyncMock()
             mock_read.return_value = ("success", fake_output, None)
@@ -328,10 +331,7 @@ async def test_graph_tool_run_returns_error_when_run_fails() -> None:
             patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
             patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
         ):
-            mock_session = AsyncMock()
-            mock_maker.return_value = MagicMock(
-                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
-            )
+            _mock_session_maker(mock_maker)
             mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
             mock_executor.wait_for_completion = AsyncMock()
             mock_read.return_value = ("error", {}, "ValueError: bad input")
@@ -360,10 +360,7 @@ async def test_graph_tool_run_raises_on_interrupted_status() -> None:
             patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
             patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
         ):
-            mock_session = AsyncMock()
-            mock_maker.return_value = MagicMock(
-                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
-            )
+            _mock_session_maker(mock_maker)
             mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
             mock_executor.wait_for_completion = AsyncMock()
             mock_read.return_value = ("interrupted", {"messages": []}, None)
@@ -391,10 +388,7 @@ async def test_graph_tool_run_raises_tool_error_on_timeout() -> None:
             patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
             patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock) as mock_delete,
         ):
-            mock_session = AsyncMock()
-            mock_maker.return_value = MagicMock(
-                __aenter__=AsyncMock(return_value=mock_session), __aexit__=AsyncMock(return_value=False)
-            )
+            _mock_session_maker(mock_maker)
             mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
             mock_executor.wait_for_completion = AsyncMock(side_effect=TimeoutError("deadline exceeded"))
 

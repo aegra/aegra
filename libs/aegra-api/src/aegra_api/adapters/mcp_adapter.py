@@ -8,7 +8,7 @@ import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import mcp.types as mcp_types
@@ -27,7 +27,6 @@ from starlette.responses import JSONResponse as StarletteJSONResponse
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from aegra_api.api.runs import _apply_create_run_auth
 from aegra_api.config import get_config_dir, load_mcp_config
 from aegra_api.core.auth_deps import _to_user_model
 from aegra_api.core.auth_middleware import get_auth_backend
@@ -38,7 +37,7 @@ from aegra_api.models.runs import RunCreate
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import LangGraphService
 from aegra_api.services.run_cleanup import _CLEANUP_ERRORS, delete_thread_by_id
-from aegra_api.services.run_preparation import _prepare_run
+from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
 
@@ -173,15 +172,12 @@ class _GraphTool(Tool):
         request = RunCreate(assistant_id=assistant_id, input=arguments)
 
         # Same auth + config/context merge path as POST /runs/wait.
-        try:
-            await _apply_create_run_auth(user, thread_id, request)
-        except HTTPException as exc:
-            raise ToolError(_tool_error_detail(exc.detail)) from exc
-
+        # MCP always allocates a fresh thread_id, so thread_exists is False.
         maker = _get_session_maker()
         try:
             try:
                 async with maker() as session:
+                    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=False)
                     run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
             except HTTPException as exc:
                 raise ToolError(_tool_error_detail(exc.detail)) from exc
@@ -306,7 +302,7 @@ def mount_mcp(app: FastAPI) -> None:
     mcp_app = mcp_server.http_app(
         path="/",
         stateless_http=True,
-        middleware=[Middleware(_AuthMiddleware)],
+        middleware=[Middleware(cast(Any, _AuthMiddleware))],
     )
 
     if auth_provider is not None and hasattr(auth_provider, "get_well_known_routes"):

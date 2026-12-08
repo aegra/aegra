@@ -29,7 +29,7 @@ async def _make_mcp_app(registry: dict[str, Any] | None = None) -> FastAPI:
     mock_graph = MagicMock()
     mock_graph.get_input_jsonschema.return_value = {"type": "object"}
     svc._graph_factories = {}
-    svc._base_graph_cache = {graph_id: mock_graph for graph_id in (registry or {})}
+    svc._base_graph_cache = dict.fromkeys(registry or {}, mock_graph)
     svc._get_base_graph = AsyncMock(return_value=mock_graph)
 
     await register_mcp_tools(svc)

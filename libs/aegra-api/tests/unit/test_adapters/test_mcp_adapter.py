@@ -535,6 +535,7 @@ async def test_auth_middleware_rejects_when_oauth_disabled() -> None:
 
     assert resp.status_code == 401
 
+
 @pytest.mark.asyncio
 async def test_auth_middleware_swaps_upstream_token() -> None:
     """When scope has AuthenticatedUser, swaps the upstream token into headers."""

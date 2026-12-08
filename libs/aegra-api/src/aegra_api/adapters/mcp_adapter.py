@@ -182,9 +182,7 @@ class _GraphTool(Tool):
         try:
             try:
                 async with maker() as session:
-                    run_id, _run, _job = await _prepare_run(
-                        session, thread_id, request, user, initial_status="pending"
-                    )
+                    run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
             except HTTPException as exc:
                 raise ToolError(_tool_error_detail(exc.detail)) from exc
             except Exception as exc:

@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import structlog
 from croniter import croniter
@@ -16,6 +16,8 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import CursorResult, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.constants import SYSTEM_USER_ID
+from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Cron as CronORM
 from aegra_api.core.orm import get_session
@@ -94,7 +96,7 @@ def _resolve_timezone(timezone: str | None) -> ZoneInfo | None:
         return None
     try:
         return ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, KeyError):
+    except (KeyError, ValueError):
         logger.warning("Invalid stored timezone, falling back to UTC", timezone=timezone)
         return None
 
@@ -229,7 +231,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         await ensure_webhook_allowed(request.webhook)
@@ -255,7 +257,7 @@ class CronService:
         assistant = await self.session.scalar(
             select(AssistantORM).where(
                 AssistantORM.assistant_id == resolved_assistant_id,
-                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == "system"),
+                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == SYSTEM_USER_ID),
             )
         )
         if not assistant:
@@ -319,7 +321,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         # Schedule
@@ -387,9 +389,9 @@ class CronService:
         logger.info("Updated cron job", cron_id=cron_id)
         return _cron_to_response(updated)
 
-    async def delete_cron(self, cron_id: str, user_identity: str) -> None:
-        """Delete a cron job."""
-        cron = await self._get_cron_or_404(cron_id, user_identity, lock=True)
+    async def delete_cron(self, cron_id: str, user_identity: str, *, filters: dict[str, Any] | None = None) -> None:
+        """Delete a cron job. A crons.delete handler filter that excludes it makes it a 404."""
+        cron = await self._get_cron_or_404(cron_id, user_identity, lock=True, filters=filters)
         await self.session.delete(cron)
         await self.session.commit()
         logger.info("Deleted cron job", cron_id=cron_id)
@@ -398,9 +400,13 @@ class CronService:
         self,
         request: CronSearchRequest,
         user_identity: str,
+        *,
+        filters: dict[str, Any] | None = None,
     ) -> list[CronResponse]:
         """Search cron jobs with filters, pagination, and sorting."""
         stmt = select(CronORM).where(CronORM.user_id == user_identity)
+        if (auth_filter := build_metadata_filter(CronORM.metadata_dict, filters)) is not None:
+            stmt = stmt.where(auth_filter)
 
         if request.assistant_id is not None:
             resolved_assistant_id = self._resolve_assistant_identifier(request.assistant_id)
@@ -433,9 +439,13 @@ class CronService:
         self,
         request: CronCountRequest,
         user_identity: str,
+        *,
+        filters: dict[str, Any] | None = None,
     ) -> int:
         """Count cron jobs matching filters."""
         stmt = select(func.count()).select_from(CronORM).where(CronORM.user_id == user_identity)
+        if (auth_filter := build_metadata_filter(CronORM.metadata_dict, filters)) is not None:
+            stmt = stmt.where(auth_filter)
 
         if request.assistant_id is not None:
             resolved_assistant_id = self._resolve_assistant_identifier(request.assistant_id)
@@ -523,6 +533,10 @@ class CronService:
             )
         await self.session.commit()
 
+    async def get_owned_cron(self, cron_id: str, user_identity: str) -> CronORM:
+        """The caller's cron, or 404."""
+        return await self._get_cron_or_404(cron_id, user_identity)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -533,13 +547,16 @@ class CronService:
         user_identity: str,
         *,
         lock: bool = False,
+        filters: dict[str, Any] | None = None,
     ) -> CronORM:
-        """Return the user's cron row or raise a 404 when it does not exist.
+        """Return the user's cron row or raise a 404 when it does not exist or *filters* excludes it.
 
         When *lock* is True the row is selected ``FOR UPDATE`` so concurrent
         scheduler ticks cannot race the API write.
         """
         stmt = select(CronORM).where(CronORM.cron_id == cron_id, CronORM.user_id == user_identity)
+        if (auth_filter := build_metadata_filter(CronORM.metadata_dict, filters)) is not None:
+            stmt = stmt.where(auth_filter)
         if lock:
             stmt = stmt.with_for_update()
         cron = await self.session.scalar(stmt)

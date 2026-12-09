@@ -1063,6 +1063,41 @@ class TestThreadUpdateState:
             assert values is None
             assert cfg["configurable"]["checkpoint_id"] == "body-cp"
 
+    def test_update_state_checkpoint_cannot_replace_server_owned_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt):
+                return thread
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
+        client = make_client(app)
+
+        mock_agent = AsyncMock()
+        mock_agent.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        mock_agent.with_config = Mock(return_value=mock_agent)
+        spoofed = {
+            "checkpoint_id": "body-cp",
+            "thread_id": "victim-thread",
+            "user_id": "victim",
+            "langgraph_auth_user": {"identity": "victim", "permissions": ["admin"]},
+            "tenant_id": "victim",
+        }
+
+        with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
+            mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=mock_agent)
+            resp = client.post("/threads/test-123/state", json={"values": {"a": 1}, "checkpoint": spoofed})
+
+        assert resp.status_code == 200, resp.text
+        configurable = mock_agent.aupdate_state.call_args[0][0]["configurable"]
+        assert configurable["thread_id"] == "test-123"
+        assert configurable["checkpoint_id"] == "body-cp"
+        assert configurable["user_id"] == "test-user"
+        assert configurable["langgraph_auth_user"].identity == "test-user"
+        assert "tenant_id" not in configurable
+
 
 class TestThreadStateCheckpoint:
     """Test GET /threads/{thread_id}/state/{checkpoint_id} endpoint"""

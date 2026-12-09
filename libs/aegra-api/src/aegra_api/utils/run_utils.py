@@ -1,19 +1,70 @@
 import copy
+from collections.abc import Mapping
 from typing import Any
 
 import structlog
+from langchain_core.runnables.config import CONFIG_KEYS
 from langgraph.types import Command, Send
 
 logger = structlog.getLogger(__name__)
 
-# A body-supplied thread_id overrides the route-verified one (the checkpointer
-# keys on thread_id alone), so the server pins these instead of trusting them.
-SERVER_PINNED_CONFIG_KEYS: frozenset[str] = frozenset({"thread_id", "run_id"})
+# Set by the server on every run. The checkpointer keys on thread_id and graphs trust the rest, so a
+# value from a request, an assistant config or a checkpoint is dropped, never honored.
+AUTH_USER_CONFIG_KEYS: frozenset[str] = frozenset(
+    {"langgraph_auth_user", "langgraph_auth_user_id", "langgraph_auth_permissions"}
+)
+SERVER_OWNED_CONFIG_KEYS: frozenset[str] = (
+    frozenset({"thread_id", "run_id", "assistant_id", "graph_id"}) | AUTH_USER_CONFIG_KEYS
+)
+
+# Caller shorthand, server-owned only when an auth module runs. Without one every caller is
+# "anonymous", and a client may name its own user here, as LangGraph templates do.
+USER_SHORTHAND_KEYS: frozenset[str] = frozenset({"user_id", "user_display_name"})
+
+# A client `checkpoint` may only pick a checkpoint inside the thread the server pinned.
+CHECKPOINT_KEYS: frozenset[str] = frozenset({"checkpoint_id", "checkpoint_ns", "checkpoint_map"})
+
+# JSON cannot carry a callback handler, and LangChain fails the run on a dict.
+_DROPPED_ROOT_KEYS: frozenset[str] = frozenset({"callbacks"})
 
 
-def strip_pinned_config_keys(client_config: dict[str, Any]) -> dict[str, Any]:
-    """Drop server-authoritative identity keys from a client-supplied config dict."""
-    return {k: v for k, v in client_config.items() if k not in SERVER_PINNED_CONFIG_KEYS}
+def sanitize_client_config(
+    config: Mapping[str, Any] | None, *, server_owned: frozenset[str] = SERVER_OWNED_CONFIG_KEYS
+) -> dict[str, Any]:
+    """Copy a client run config, dropping `server_owned`, `__` and callback keys.
+
+    Root shorthand moves into `configurable` (explicit value wins), or LangGraph copies it over pinned values.
+    """
+    source = copy.deepcopy(dict(config or {}))
+    configurable = source.pop("configurable", None) or {}
+    metadata = source.pop("metadata", None) or {}
+    if not isinstance(configurable, Mapping):
+        raise ValueError("`config.configurable` must be a mapping")
+    if not isinstance(metadata, Mapping):
+        raise ValueError("`config.metadata` must be a mapping")
+
+    root = {k: v for k, v in source.items() if k in CONFIG_KEYS}
+    configurable = {**{k: v for k, v in source.items() if k not in CONFIG_KEYS and v is not None}, **configurable}
+    dropped = sorted(
+        {k for k in root if k in server_owned or k in _DROPPED_ROOT_KEYS}
+        | {k for k in configurable if k in server_owned or k.startswith("__")}
+        | {f"metadata.{k}" for k in metadata if k in server_owned}
+    )
+    if dropped:
+        logger.warning("Dropped reserved keys from a client run config", keys=dropped)
+
+    sanitized = {k: v for k, v in root.items() if k not in server_owned and k not in _DROPPED_ROOT_KEYS}
+    sanitized["configurable"] = {
+        k: v for k, v in configurable.items() if k not in server_owned and not k.startswith("__")
+    }
+    if metadata:
+        sanitized["metadata"] = {k: v for k, v in metadata.items() if k not in server_owned}
+    return sanitized
+
+
+def checkpoint_coordinates(checkpoint: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Keep only the keys of a client `checkpoint` that pick a checkpoint inside the pinned thread."""
+    return {k: v for k, v in (checkpoint or {}).items() if k in CHECKPOINT_KEYS and v is not None}
 
 
 def map_command_to_langgraph(cmd: dict[str, Any]) -> Command:

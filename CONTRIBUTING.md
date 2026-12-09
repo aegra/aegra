@@ -237,6 +237,16 @@ Your PR must pass:
 - ✅ Tests (pytest)
 - ✅ Conventional Commits validation
 
+### Before You Open a PR
+
+Open an issue first for new config keys or env vars, new endpoints or request fields, anything the LangGraph SDK does not already have a shape for, and new dependencies. Bug fixes and compatibility fixes can go straight to a PR.
+
+### Review
+
+PRs are reviewed in order of impact on the project, not in the order they are opened, so there is no fixed review time. If your PR matters and has had no maintainer review, ping a maintainer on [Discord](https://discord.com/invite/D5M3ZPS25e). That is the fastest way to reach us.
+
+A "no" comes with a reason and the PR is closed, so nothing is left hanging. Reviews on other people's PRs are welcome and help the queue move.
+
 ## 🛠️ Development Workflow
 
 ### Daily Development
@@ -341,7 +351,7 @@ We welcome feature requests! Please:
 
 - **Issues**: For bugs and feature requests
 - **Discussions**: For questions and general discussion
-- **Discord**: [Join our community] (if available)
+- **Discord**: [Join our community](https://discord.com/invite/D5M3ZPS25e)
 
 ## 🎉 Recognition
 

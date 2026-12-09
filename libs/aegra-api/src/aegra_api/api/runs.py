@@ -18,6 +18,7 @@ from sse_starlette import EventSourceResponse
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
+from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker, get_session
@@ -25,7 +26,7 @@ from aegra_api.core.sse import create_end_event, get_sse_headers, make_sse_respo
 from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
-from aegra_api.models.runs import RunSelectField
+from aegra_api.models.runs import RunListItem, RunSelectField
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.services.run_status import interrupt_run_before_delete, interrupt_unowned_run
@@ -106,7 +107,7 @@ async def create_run(
     if existing_thread and existing_thread.user_id != user.identity:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-    await _apply_create_run_auth(user, thread_id, request)
+    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=existing_thread is not None)
 
     _run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -139,7 +140,9 @@ async def create_and_stream_run(
         if existing_thread and existing_thread.user_id != user.identity:
             raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-        await _apply_create_run_auth(user, thread_id, request)
+        await _apply_create_run_auth(
+            user, thread_id, request, session=session, thread_exists=existing_thread is not None
+        )
 
         run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -187,7 +190,7 @@ async def get_run(
     # resource); @auth.on.threads.read covers it.
     ctx = build_auth_context(user, "threads", "read")
     value = {"run_id": run_id, "thread_id": thread_id}
-    await handle_event(ctx, value)
+    await ensure_thread_visible(thread_id, user, await handle_event(ctx, value), session=session)
 
     stmt = select(RunORM).where(
         RunORM.run_id == str(run_id),
@@ -209,7 +212,7 @@ async def get_run(
     return Run.model_validate(run_orm)
 
 
-@router.get("/threads/{thread_id}/runs", response_model=list[Run])
+@router.get("/threads/{thread_id}/runs", response_model=list[RunListItem])
 async def list_runs(
     thread_id: str,
     limit: int = Query(10, ge=1, description="Maximum number of runs to return"),
@@ -384,7 +387,9 @@ async def wait_for_run(
         if existing_thread and existing_thread.user_id != user.identity:
             raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-        await _apply_create_run_auth(user, thread_id, request)
+        await _apply_create_run_auth(
+            user, thread_id, request, session=session, thread_exists=existing_thread is not None
+        )
 
         run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -601,7 +606,7 @@ async def delete_run(
     # resource); @auth.on.threads.delete covers it.
     ctx = build_auth_context(user, "threads", "delete")
     value = {"run_id": run_id, "thread_id": thread_id}
-    await handle_event(ctx, value)
+    await ensure_thread_visible(thread_id, user, await handle_event(ctx, value), session=session)
     logger.info(f"[delete_run] fetch run run_id={run_id} thread_id={thread_id} user={user.identity}")
     run_orm = await session.scalar(
         select(RunORM).where(

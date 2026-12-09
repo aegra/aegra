@@ -62,6 +62,7 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
 - `test_handler_column_filters_e2e.py` — Handler filters on `graph_id` (assistants) and `status` (threads) match the real columns
+- `test_run_config_isolation_e2e.py` — A run's config or checkpoint cannot move it to another user's thread
 
 ## Notes
 

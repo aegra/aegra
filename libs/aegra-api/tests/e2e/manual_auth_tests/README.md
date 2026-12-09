@@ -52,7 +52,7 @@ This starts Docker (dev executor + [`aegra.auth.json`](../../../../../aegra.auth
 
 Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 
-- Graph: `examples/react_agent`
+- Graphs: `examples/react_agent` (`agent`) and `examples/stress_test` (`stress_test`, no LLM calls)
 - Auth: `examples/jwt_mock_auth_example.py:auth`
 - Custom HTTP app: `examples/custom_routes_example.py:app`
 
@@ -61,9 +61,11 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_auth_e2e.py` — Core auth flow (JWT, custom routes, error handling)
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
+- `test_handler_column_filters_e2e.py` — Handler filters on `graph_id` (assistants) and `status` (threads) match the real columns
 
 ## Notes
 
 - Tests skip automatically if the server is up but auth is not enabled (`check_server_has_auth`)
 - Token format for the mock handler: `mock-jwt-<user_id>-<role>-<team_id>`
+- Role `scoped` makes the mock handlers return column filters: `graph_id` `agent` on assistants search, `status` `idle` on threads search
 - Marker: `@pytest.mark.auth_only` (same pattern as `prod_only`)

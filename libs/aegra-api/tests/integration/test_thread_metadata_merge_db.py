@@ -12,6 +12,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -102,6 +103,20 @@ async def _create_thread(sessions: SessionFactory, metadata: dict[str, Any]) -> 
 async def _read_metadata(sessions: SessionFactory, thread_id: str) -> Any:
     async with sessions() as session:
         return await session.scalar(select(ThreadORM.metadata_json).where(ThreadORM.thread_id == thread_id))
+
+
+@pytest.mark.asyncio
+async def test_run_preparation_refuses_another_users_thread(sessions: SessionFactory) -> None:
+    """A thread created by another user after the route's ownership check must not take the run."""
+    thread_id = await _create_thread(sessions, {"graph_id": "victim-graph"})
+
+    async with sessions() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await update_thread_metadata(session, thread_id, assistant_id="a", graph_id="g", user_id="attacker")
+        await session.commit()
+
+    assert exc_info.value.status_code == 404
+    assert (await _read_metadata(sessions, thread_id)) == {"graph_id": "victim-graph"}
 
 
 @pytest.mark.asyncio
@@ -224,6 +239,7 @@ async def test_run_preparation_names_only_an_unnamed_thread(sessions: SessionFac
             thread_id,
             assistant_id="asst-1",
             graph_id="agent",
+            user_id=_USER_ID,
             input_data={"messages": [{"role": "human", "content": "First question"}]},
         )
         await session.commit()
@@ -236,6 +252,7 @@ async def test_run_preparation_names_only_an_unnamed_thread(sessions: SessionFac
             thread_id,
             assistant_id="asst-2",
             graph_id="other",
+            user_id=_USER_ID,
             input_data={"messages": [{"role": "human", "content": "Second question"}]},
         )
         await session.commit()

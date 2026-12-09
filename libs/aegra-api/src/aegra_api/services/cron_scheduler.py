@@ -14,7 +14,9 @@ Follows the same ``start()/stop()`` lifecycle pattern used by
 
 import asyncio
 import contextlib
+from collections.abc import Mapping
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 import structlog
@@ -50,9 +52,13 @@ def _build_run_create(cron: CronORM) -> RunCreate:
     Shared between :func:`_fire_cron` and the API's first-run trigger so the
     two code paths can never drift.
     """
-    payload = cron.payload or {}
+    return run_create_from_payload(cron.assistant_id, cron.payload or {})
+
+
+def run_create_from_payload(assistant_id: str, payload: Mapping[str, Any]) -> RunCreate:
+    """The run a cron with this payload fires. Cron create and update authorize exactly this run."""
     return RunCreate(
-        assistant_id=cron.assistant_id,
+        assistant_id=assistant_id,
         input=payload.get("input"),
         config=payload.get("config"),
         context=payload.get("context"),
@@ -223,16 +229,11 @@ class CronScheduler:
             if should_delete_thread:
                 await CronScheduler._cleanup_failed_stateless_thread(thread_id, cron)
 
-        if run_created:
-            # Delegate advance/disable to CronService so the rule lives in one place.
-            await CronService(session).advance_next_run(cron)
-        else:
-            # Run setup failed: release the claim so the next tick retries,
-            # but leave next_run_date unchanged.
-            await session.execute(
-                update(CronORM).where(CronORM.cron_id == cron.cron_id).values(claimed_until=None, updated_at=now)
-            )
-            await session.commit()
+        if not run_created:
+            await session.rollback()
+        # Advance on failure too: a cron left due sorts first in every batch and starves all other crons.
+        # When the database itself is down this write fails as well, so the claim expires and a later tick retries.
+        await CronService(session).advance_next_run(cron)
 
     @staticmethod
     async def _cleanup_failed_stateless_thread(thread_id: str, cron: CronORM) -> None:

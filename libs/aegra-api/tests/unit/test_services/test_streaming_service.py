@@ -1,5 +1,6 @@
 """Unit tests for streaming_service module"""
 
+import asyncio
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from typing import Any
@@ -244,6 +245,41 @@ class TestStreamingService:
 
             # Should replay from last_id
             mock_broker.replay.assert_awaited_with(last_id)
+
+    @pytest.mark.parametrize("status", ["success", "error", "timeout", "interrupted"])
+    async def test_reconnect_to_terminal_run_ends_after_replay(self, status: str) -> None:
+        """Replay can leave a blank, unfinished broker behind; a terminal run must not wait on it."""
+        service = StreamingService()
+        run = Run(
+            run_id="run-123",
+            status=status,
+            user_id="user-1",
+            thread_id="thread-1",
+            assistant_id="agent",
+            input={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        never_set = asyncio.Event()
+
+        async def blocking_aiter() -> AsyncGenerator[tuple[str, Any], None]:
+            await never_set.wait()
+            yield "run-123_event_9", ("end", {"status": status})
+
+        mock_broker = MagicMock()
+        mock_broker.is_finished.return_value = False
+        mock_broker.replay = AsyncMock(return_value=[("run-123_event_5", ("values", {"a": 5}))])
+        mock_broker.aiter = blocking_aiter
+
+        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
+            mock_manager.get_or_create_broker.return_value = mock_broker
+            mock_manager.get_broker.return_value = mock_broker
+            service._convert_raw_to_sse = AsyncMock(return_value="sse5")  # type: ignore[assignment]
+
+            async with asyncio.timeout(2):
+                events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_4")]
+
+        assert events == ["sse5"]
 
     async def test_stream_skips_already_replayed_events(self) -> None:
         """Test that live events with sequence <= last replayed are skipped"""

@@ -18,6 +18,7 @@ from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import apply_handler_edits, build_auth_context, handle_event
+from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.database import db_manager
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -47,7 +48,7 @@ from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
 from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
-from aegra_api.utils.run_utils import strip_pinned_config_keys
+from aegra_api.utils.run_utils import checkpoint_coordinates
 
 router = APIRouter(tags=["Threads"], dependencies=auth_dependency)
 logger = structlog.getLogger(__name__)
@@ -495,6 +496,9 @@ async def update_thread_state(
     """
     # GET-shim only fires when body has no mutation or checkpoint targeting.
     if request.values is None and request.as_node is None and request.checkpoint_id is None and not request.checkpoint:
+        # The route authorizes as threads.update, whose returned dict is not a filter, so authorize the read here.
+        filters = await handle_event(build_auth_context(user, "threads", "read"), {"thread_id": thread_id})
+        await ensure_thread_visible(thread_id, user, filters)
         return await get_thread_state(
             thread_id=thread_id,
             subgraphs=request.subgraphs or False,
@@ -521,7 +525,7 @@ async def update_thread_state(
         if request.checkpoint_id:
             config["configurable"]["checkpoint_id"] = request.checkpoint_id
         if request.checkpoint:
-            config["configurable"].update(strip_pinned_config_keys(request.checkpoint))
+            config["configurable"].update(checkpoint_coordinates(request.checkpoint))
         if request.checkpoint_ns:
             config["configurable"]["checkpoint_ns"] = request.checkpoint_ns
 
@@ -748,7 +752,7 @@ async def get_thread_history_post(
 
         config: dict[str, Any] = create_thread_config(thread_id, user)
         if checkpoint:
-            cfg_cp = strip_pinned_config_keys(checkpoint)
+            cfg_cp = checkpoint_coordinates(checkpoint)
             if checkpoint_ns is not None:
                 cfg_cp.setdefault("checkpoint_ns", checkpoint_ns)
             config["configurable"].update(cfg_cp)

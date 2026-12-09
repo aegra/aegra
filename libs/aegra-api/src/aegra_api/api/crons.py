@@ -77,21 +77,22 @@ async def _authorize_cron_create(
         cron_value["thread_id"] = thread_id
     filters = await handle_event(build_auth_context(user, "crons", "create"), cron_value)
     apply_handler_edits(request, filters, cron_value, _HANDLER_EDITABLE_FIELDS)
-
-    await _authorize_assistant_read(user, request.assistant_id, session=session)
-
-    if thread_id is not None:
-        filters = await handle_event(
-            build_auth_context(user, "threads", "read"),
-            {"thread_id": thread_id},
-        )
-        await ensure_thread_visible(thread_id, user, filters, session=session)
-    else:
-        await handle_event(build_auth_context(user, "threads", "search"), {})
-
+    await _authorize_cron_targets(user, request.assistant_id, thread_id, session=session)
     await _authorize_scheduled_run(
         user, request, assistant_id=request.assistant_id, payload=_build_payload(request), thread_id=thread_id
     )
+
+
+async def _authorize_cron_targets(
+    user: User, assistant_id: str, thread_id: str | None, *, session: AsyncSession | None = None
+) -> None:
+    """assistants.read, then threads.read on a thread cron or threads.search on a stateless one."""
+    await _authorize_assistant_read(user, assistant_id, session=session)
+    if thread_id is None:
+        await handle_event(build_auth_context(user, "threads", "search"), {})
+        return
+    filters = await handle_event(build_auth_context(user, "threads", "read"), {"thread_id": thread_id})
+    await ensure_thread_visible(thread_id, user, filters, session=session)
 
 
 async def _authorize_scheduled_run(
@@ -200,7 +201,9 @@ async def update_cron(
     patch_payload = _build_payload(request)
     enabled_after = request.enabled if request.enabled is not None else cron.enabled
     # Check a changed run even when disabling: a concurrent enable would otherwise fire a run no one authorized.
+    # Disabling alone skips this, so a cron on an assistant or thread the caller lost can still be stopped.
     if enabled_after or patch_payload:
+        await _authorize_cron_targets(user, cron.assistant_id, cron.thread_id)
         await _authorize_scheduled_run(
             user,
             request,

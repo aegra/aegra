@@ -182,6 +182,10 @@ terminal state (`TimeoutError` or `IncompleteRun`), and by `client.runs.join()`,
 rather than raising. An interrupted run is not a failure — it returns its partial output with
 `__interrupt__`.
 
+The terminal statuses are `success`, `error`, `interrupted` and `timeout`. A run stored as
+`timeout` is finished like the others: `join` returns a `TimeoutError` envelope at once, and
+`stream` sends a single `end` event with `"status": "timeout"`.
+
 ## Subgraph streaming
 
 If your graph uses subgraphs, you can stream events from them too:
@@ -259,6 +263,7 @@ await client.runs.cancel(
 
 Cancellation is asynchronous while a live worker owns the run.
 The cancel response may therefore still show `pending` or `running`; poll, join, or stream the run until it reaches a terminal status.
+Cancelling a run that already reached a terminal status changes nothing and returns the run as it is.
 Use the REST endpoint with `wait=1` when the caller needs the request to wait briefly for the worker to settle.
 
 ### Cancelling several runs

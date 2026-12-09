@@ -73,18 +73,12 @@ def build_metadata_filter(
     return and_(*clauses) if len(clauses) > 1 else clauses[0]
 
 
-def _split_metadata_envelope(filters: dict[str, Any], columns: _Columns) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return ``(envelope fields, other keys)`` for the ``metadata`` envelope of one filter object.
-
-    A sibling key replaces the same key in the envelope, unless the sibling
-    filters a column: then the two constrain different things and both apply.
-    """
+def _split_metadata_envelope(filters: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return ``(envelope fields, other keys)``; both sides apply, so a sibling never drops an envelope key."""
     envelope = filters.get("metadata")
     if not isinstance(envelope, dict):
         return {}, filters
-    other_keys = {k: v for k, v in filters.items() if k != "metadata"}
-    metadata_fields = {k: v for k, v in envelope.items() if k not in other_keys or k in columns}
-    return metadata_fields, other_keys
+    return envelope, {k: v for k, v in filters.items() if k != "metadata"}
 
 
 def _compile(
@@ -95,7 +89,7 @@ def _compile(
     columns: _Columns,
 ) -> list[ColumnElement[bool]]:
     """Compile one filter object: its envelope as metadata keys, the rest with column routing."""
-    envelope, other_keys = _split_metadata_envelope(filters, columns)
+    envelope, other_keys = _split_metadata_envelope(filters)
     return [
         *_compile_keys(column, envelope, depth=depth, columns=_NO_COLUMNS),
         *_compile_keys(column, other_keys, depth=depth, columns=columns),

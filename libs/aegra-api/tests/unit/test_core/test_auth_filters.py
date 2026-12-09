@@ -170,11 +170,40 @@ class TestColumnRouting:
         assert "in-column" in params.values()
         assert {"graph_id": "in-metadata"} in params.values()
 
-    def test_sibling_still_wins_over_the_envelope_for_a_metadata_key(self) -> None:
-        _, params = _sql({"metadata": {"team": "from-envelope"}, "team": "from-sibling"})
+    def test_sibling_key_is_anded_with_the_same_envelope_key(self) -> None:
+        """Dropping either side would widen the match, so both constraints apply."""
+        sql, params = _sql({"metadata": {"team": "from-envelope"}, "team": "from-sibling"})
 
+        assert " AND " in sql
         assert {"team": "from-sibling"} in params.values()
-        assert {"team": "from-envelope"} not in params.values()
+        assert {"team": "from-envelope"} in params.values()
+
+    def test_sibling_or_is_anded_with_an_envelope_or(self) -> None:
+        sql, params = _sql(
+            {
+                "metadata": {"$or": [{"team": "t1"}, {"team": "t2"}]},
+                "$or": [{"graph_id": "a"}, {"graph_id": "b"}],
+            }
+        )
+
+        assert sql.count(" OR ") == 2
+        assert " AND " in sql
+        assert {"team": "t1"} in params.values()
+        assert {"team": "t2"} in params.values()
+        assert "assistant.graph_id = " in sql
+        assert "a" in params.values()
+        assert "b" in params.values()
+
+    def test_sibling_and_is_anded_with_an_envelope_and(self) -> None:
+        _, params = _sql(
+            {
+                "metadata": {"$and": [{"team": "t1"}, {"tier": "pro"}]},
+                "$and": [{"owner": "u1"}, {"region": "eu"}],
+            }
+        )
+
+        for expected in ({"team": "t1"}, {"tier": "pro"}, {"owner": "u1"}, {"region": "eu"}):
+            assert expected in params.values()
 
     @pytest.mark.parametrize(
         "bad",

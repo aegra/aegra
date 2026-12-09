@@ -208,7 +208,7 @@ A filter dict narrows the queries the handler covers. It is combined with the re
 | `{"$or": [f1, f2]}`, `{"$and": [f1, f2]}` | Any, or all, of two or more filters, nested at most two levels |
 | `{"graph_id": "support-agent"}` | Rows whose `graph_id` **column** has that value (see column keys below) |
 
-Several keys in one dict must all match.
+Several keys in one dict must all match, including a key inside `metadata` and the same key next to it.
 
 **Column keys.** Most keys are looked up in the resource's metadata. A few name a real column and filter that column instead:
 

@@ -37,8 +37,8 @@ _MAX_FILTER_DEPTH = 2
 
 _Columns = Mapping[str, InstrumentedAttribute[Any]]
 
-# Filter keys that match a real column, by mapped class. Without this a handler
-# returning {"graph_id": ...} matched the metadata JSONB and found nothing (#360).
+# Filter keys that name a real column, by mapped class: these values live in the
+# column, not in metadata, so a metadata predicate on them would match nothing.
 _FILTER_COLUMNS: dict[object, _Columns] = {
     AssistantORM: {"graph_id": AssistantORM.graph_id, "name": AssistantORM.name},
     ThreadORM: {"status": ThreadORM.status},

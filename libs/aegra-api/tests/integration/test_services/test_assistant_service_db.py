@@ -524,8 +524,7 @@ class TestAssistantServiceDatabase:
     async def test_list_assistants_with_column_filter(
         self, assistant_service: AssistantService, monkeypatch: pytest.MonkeyPatch, handler_filter: dict
     ) -> None:
-        """A handler filter on graph_id narrows by the graph_id column; as a metadata
-        predicate it matched nothing, because assistants do not mirror graph_id there (#360)."""
+        """A handler filter on graph_id narrows by the graph_id column: assistant metadata has no graph_id."""
         mock_result = Mock()
         mock_result.all.return_value = []
         assistant_service.session.scalars.return_value = mock_result
@@ -577,8 +576,8 @@ class TestAssistantServiceDatabase:
         handler_filter: dict,
         predicate: str,
     ) -> None:
-        """The filter authorizes the update against the stored row. Re-applying it to the saved row
-        lost an assistant that was renamed away from the filtered value, and the commit ended in a 500."""
+        """The filter authorizes the stored row only: a write may move the saved row out of it,
+        and a committed update must still return that row."""
         original = await assistant_service.create_assistant(
             AssistantCreate(name="Original Assistant", graph_id="test-graph", metadata={"team": "a"})
         )

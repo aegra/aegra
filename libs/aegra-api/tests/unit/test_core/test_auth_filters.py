@@ -232,14 +232,21 @@ class TestColumnRouting:
         assert "current" in params.values()
         assert {"name": "legacy"} in params.values()
 
-    @pytest.mark.parametrize("op", ["$or", "$and"])
-    def test_branch_with_only_an_empty_envelope_does_not_collapse_to_true(self, op: str) -> None:
-        """An empty envelope compiles to nothing; as an $or branch that would match every row."""
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"metadata": {}},
+            {"metadata": {}, "owner": "u1"},
+            {"$or": [{"metadata": {}}, {"owner": "u1"}]},
+            {"$and": [{"metadata": {}}, {"owner": "u1"}]},
+            {"$or": [{"metadata": {}, "owner": "u1"}, {"owner": "u2"}]},
+            {"metadata": {"$or": [{"metadata": {}}, {"owner": "u1"}]}},
+        ],
+    )
+    def test_empty_envelope_fails_closed_in_every_position(self, bad: dict) -> None:
+        """An empty envelope compiles to nothing, which alone or as an $or branch matches every row."""
         with pytest.raises(HTTPException) as exc:
-            build_metadata_filter(COL, {op: [{"metadata": {}}, {"owner": "u1"}]})
+            build_metadata_filter(COL, bad)
 
         assert exc.value.status_code == 500
-        assert "empty" in exc.value.detail.lower()
-
-    def test_empty_top_level_envelope_is_no_filter(self) -> None:
-        assert build_metadata_filter(COL, {"metadata": {}}) is None
+        assert "empty 'metadata' envelope" in exc.value.detail

@@ -223,7 +223,7 @@ async def only_support_agent(ctx, value):
     return {"graph_id": "support-agent"}
 ```
 
-A filter that cannot be compiled (an unknown operator, `$contains` on a column key, an `$or` with a single branch) returns `500` instead of matching the wrong rows. It means the handler returned an invalid filter.
+A filter that cannot be compiled (an unknown operator, `$contains` on a column key, an `$or` with a single branch, an empty `{"metadata": {}}` envelope) returns `500` instead of matching the wrong rows. It means the handler returned an invalid filter.
 
 ### Handler context
 

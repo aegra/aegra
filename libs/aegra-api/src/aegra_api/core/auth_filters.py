@@ -15,9 +15,9 @@ Supported shapes:
     {"$and": [f1, f2, ...]}              -> AND of branches (>= 2)
     multiple top-level keys               -> AND (logical conjunction)
 
-Invalid operators or over-nested filters raise HTTPException(500): a malformed
-handler filter is a programmer error, surfaced loudly rather than silently
-matching the wrong rows.
+Invalid operators, over-nested filters or an empty envelope raise HTTPException(500):
+a malformed handler filter is a programmer error, surfaced loudly rather than
+silently matching the wrong rows.
 """
 
 from __future__ import annotations
@@ -50,26 +50,14 @@ def build_metadata_filter(
     column: InstrumentedAttribute[Any],
     filters: dict[str, Any] | None,
 ) -> ColumnElement[bool] | None:
-    """Compile a handler filter dict into a predicate for the resource that owns `column`.
+    """Compile a handler filter into a predicate, or None for no filter.
 
-    Returns None when there is nothing to filter (so callers can skip adding a
-    WHERE clause). `column` is the JSONB metadata column (e.g.
-    `AssistantORM.metadata_dict`); its model selects the column keys.
-
-    Aegra compatibility: handlers historically return a nested
-    ``{"metadata": {...}}`` envelope to mean "filter on these metadata fields"
-    (see examples/jwt_mock_auth_example.py). Its fields are compiled together
-    with any sibling flat constraints, so ``{"metadata": {"team_id": "t"}}`` and
-    ``{"team_id": "t"}`` filter the same way. Inside the envelope every key is
-    a metadata key, including one that shares its name with a column. The
-    envelope is read at the top level and in each ``$or`` / ``$and`` branch.
+    The model of `column` picks the column keys, so every call site for a resource routes alike.
     """
     if not filters:
         return None
     columns = _FILTER_COLUMNS.get(column.class_, _NO_COLUMNS)
     clauses = _compile(column, filters, depth=0, columns=columns)
-    if not clauses:
-        return None
     return and_(*clauses) if len(clauses) > 1 else clauses[0]
 
 
@@ -78,6 +66,12 @@ def _split_metadata_envelope(filters: dict[str, Any]) -> tuple[dict[str, Any], d
     envelope = filters.get("metadata")
     if not isinstance(envelope, dict):
         return {}, filters
+    # Empty compiles to nothing, so alone or as an $or branch it would match every row.
+    if not envelope:
+        raise HTTPException(
+            500,
+            "Auth handler filter has an empty 'metadata' envelope. Check the filter returned by your auth handler.",
+        )
     return envelope, {k: v for k, v in filters.items() if k != "metadata"}
 
 
@@ -145,15 +139,7 @@ def _compile_bool_op(
             )
     compiled: list[ColumnElement[bool]] = []
     for branch in branches:
-        clauses = _compile(column, branch, depth=depth + 1, columns=columns)
-        # A branch holding only an empty metadata envelope compiles to nothing: TRUE again.
-        if not clauses:
-            raise HTTPException(
-                500,
-                f"Auth handler filter '{op}' contains an empty or non-dict branch. "
-                "Check the filter returned by your auth handler.",
-            )
-        compiled.append(and_(*clauses))
+        compiled.append(and_(*_compile(column, branch, depth=depth + 1, columns=columns)))
     return or_(*compiled) if op == "$or" else and_(*compiled)
 
 

@@ -1404,3 +1404,31 @@ class TestHandlerColumnFilter:
 
         assert resp.status_code == 500
         assert "'status' column" in resp.text
+
+    def test_envelope_and_sibling_with_the_same_key_both_filter(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        status_code, sql = self._list_threads_sql(
+            monkeypatch,
+            {"metadata": {"$or": [{"team": "t1"}, {"team": "t2"}]}, "$or": [{"status": "idle"}, {"status": "busy"}]},
+        )
+
+        assert status_code == 200
+        assert sql.count(" OR ") == 2
+        assert "thread.metadata_json @> " in sql
+        assert "thread.status = " in sql
+
+    @pytest.mark.parametrize(
+        "handler_filter",
+        [{"metadata": {}}, {"$or": [{"metadata": {}}, {"status": "idle"}]}],
+        ids=["top_level", "in_or_branch"],
+    )
+    def test_empty_metadata_envelope_is_500(
+        self, monkeypatch: pytest.MonkeyPatch, handler_filter: dict[str, Any]
+    ) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        app.dependency_overrides[core_get_session] = override_get_session_dep(DummySessionBase)
+        monkeypatch.setattr(threads_module, "handle_event", AsyncMock(return_value=handler_filter))
+
+        resp = make_client(app).get("/threads")
+
+        assert resp.status_code == 500
+        assert "empty 'metadata' envelope" in resp.text

@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from langchain_core.runnables.config import var_child_runnable_config
 
 from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
@@ -220,33 +221,42 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
 
     Pass *result* to keep the values streamed so far when the run fails midway.
     """
-    run_config = _build_run_config(job)
-    execution_input = _resolve_input(job)
-    stream_modes = _resolve_stream_modes(job.execution.stream_mode)
+    # LocalExecutor copies the caller's asyncio context via copy_context(); when a
+    # run is submitted in-process from inside another LangGraph run (for example via
+    # an ASGI loopback client), clear any inherited parent RunnableConfig so
+    # LangChain's ensure_config() cannot leak parent metadata (such as run_id or
+    # thread_id), callbacks, or checkpoint coordinates into the new top-level run.
+    parent_config_token = var_child_runnable_config.set(None)
+    try:
+        run_config = _build_run_config(job)
+        execution_input = _resolve_input(job)
+        stream_modes = _resolve_stream_modes(job.execution.stream_mode)
 
-    langgraph_service = get_langgraph_service()
-    result = result if result is not None else _GraphResult()
+        langgraph_service = get_langgraph_service()
+        result = result if result is not None else _GraphResult()
 
-    async with (
-        langgraph_service.get_graph(
-            job.identity.graph_id,
-            config=run_config,
-            access_context="threads.create_run",
-            user=job.user,
-            context=job.execution.context,
-        ) as graph,
-        with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
-    ):
-        if job.execution.event_streaming_v2:
-            await _stream_native_v2(job, graph, execution_input, run_config, result)
-        else:
-            await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
-        if job.behavior.webhook:
-            final_state = await _read_final_state(graph, job)
-            if final_state is not None:
-                result.state = final_state
+        async with (
+            langgraph_service.get_graph(
+                job.identity.graph_id,
+                config=run_config,
+                access_context="threads.create_run",
+                user=job.user,
+                context=job.execution.context,
+            ) as graph,
+            with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
+        ):
+            if job.execution.event_streaming_v2:
+                await _stream_native_v2(job, graph, execution_input, run_config, result)
+            else:
+                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+            if job.behavior.webhook:
+                final_state = await _read_final_state(graph, job)
+                if final_state is not None:
+                    result.state = final_state
 
-    return result
+        return result
+    finally:
+        var_child_runnable_config.reset(parent_config_token)
 
 
 async def _stream_legacy(

@@ -350,6 +350,27 @@ class TestJoinRunEndpoint:
         assert json.loads(body) == {"answer": "42"}
 
     @pytest.mark.asyncio
+    async def test_timed_out_run_reports_the_timeout_without_waiting(self) -> None:
+        run_orm = _make_run_orm(status="timeout", error_message="Run exceeded its time budget")
+        session = AsyncMock()
+        session.scalar.return_value = run_orm
+        maker = _make_session_maker(session)
+        user = User(identity="test-user", scopes=[])
+
+        with (
+            patch("aegra_api.api.runs._get_session_maker", return_value=maker),
+            patch("aegra_api.api.runs.heartbeat_wait_body") as mock_wait,
+        ):
+            response = await join_run("thread-1", "run-1", user)
+            body = b""
+            async for chunk in response.body_iterator:
+                body += chunk if isinstance(chunk, bytes) else chunk.encode()
+
+        mock_wait.assert_not_called()
+        error = json.loads(body)["__error__"]
+        assert error == {"error": "TimeoutError", "message": "Run exceeded its time budget"}
+
+    @pytest.mark.asyncio
     async def test_not_found_raises_404(self) -> None:
         """Non-existent run returns 404."""
         session = AsyncMock()

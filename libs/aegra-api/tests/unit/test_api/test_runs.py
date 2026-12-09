@@ -441,6 +441,32 @@ class TestRunsEndpoints:
         mock_signal.assert_awaited_once_with(run_orm.run_id)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("action", ["cancel", "interrupt"])
+    async def test_timed_out_run_is_left_alone(self, mock_session: AsyncMock, action: str) -> None:
+        """A run that already timed out is finished, so cancelling it neither writes nor signals."""
+        run_orm = RunORM(
+            run_id="run-123",
+            thread_id="test-thread",
+            assistant_id="agent",
+            user_id="test-user",
+            status="timeout",
+            input={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+
+        with (
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as mock_reconcile,
+            patch("aegra_api.api.runs.streaming_service.cancel_run", new_callable=AsyncMock) as mock_cancel,
+            patch("aegra_api.api.runs.streaming_service.interrupt_run", new_callable=AsyncMock) as mock_interrupt,
+        ):
+            await _request_run_interruption(mock_session, run_orm, action)
+
+        mock_reconcile.assert_not_awaited()
+        mock_cancel.assert_not_awaited()
+        mock_interrupt.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_reconciled_interrupt_uses_cooperative_stop(
         self,
         mock_session: AsyncMock,

@@ -365,7 +365,8 @@ async def test_retry_exhaustion_marks_run_and_thread_error() -> None:
 async def test_join_returns_a_timed_out_run_without_waiting() -> None:
     async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
         async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
-            response = await client.get(f"/threads/{thread_id}/runs/{run_id}/join")
+            async with asyncio.timeout(10):
+                response = await client.get(f"/threads/{thread_id}/runs/{run_id}/join")
 
         response.raise_for_status()
         elog("Join on timed-out run", response.json())
@@ -376,12 +377,27 @@ async def test_join_returns_a_timed_out_run_without_waiting() -> None:
 async def test_stream_ends_a_timed_out_run_without_waiting() -> None:
     async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
         async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
-            response = await client.get(f"/threads/{thread_id}/runs/{run_id}/stream")
+            async with asyncio.timeout(10):
+                response = await client.get(f"/threads/{thread_id}/runs/{run_id}/stream")
 
         response.raise_for_status()
         elog("Stream on timed-out run", {"body": response.text})
         assert response.text.startswith("event: end")
         assert '"timeout"' in response.text
+
+
+@pytest.mark.e2e
+async def test_stream_reconnect_to_a_timed_out_run_without_stored_events_closes() -> None:
+    async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            async with asyncio.timeout(10):
+                response = await client.get(
+                    f"/threads/{thread_id}/runs/{run_id}/stream",
+                    headers={"Last-Event-ID": f"{run_id}_event_1"},
+                )
+
+        response.raise_for_status()
+        elog("Reconnect to timed-out run", {"body": response.text})
 
 
 @pytest.mark.e2e

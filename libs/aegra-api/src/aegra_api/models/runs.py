@@ -179,7 +179,7 @@ class RunCreate(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
-    def warn_on_unknown_keys(cls, data: Any) -> Any:
+    def _warn_on_unknown_keys(cls, data: Any) -> Any:
         warn_unknown_keys(cls, data)
         return data
 

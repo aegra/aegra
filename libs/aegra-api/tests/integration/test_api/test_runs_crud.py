@@ -4,6 +4,7 @@ from typing import Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from aegra_api.core.orm import Run as RunORM
@@ -1202,6 +1203,29 @@ class TestRunFieldContract:
         resp, mock_executor, _added = self._post({"if_not_exists": "reject"})
 
         assert resp.status_code == 200
+        mock_executor.submit.assert_awaited_once()
+
+    @pytest.mark.parametrize("path", _RUN_CREATE_PATHS)
+    def test_threads_read_filter_hides_an_existing_thread(self, path: str) -> None:
+        hidden = AsyncMock(side_effect=HTTPException(404, "Thread 'test-thread-123' not found"))
+
+        with patch("aegra_api.services.run_preparation.ensure_thread_visible", hidden):
+            resp, mock_executor, added = self._post({}, path=path, run_may_start=False)
+
+        assert resp.status_code == 404
+        hidden.assert_awaited_once()
+        mock_executor.submit.assert_not_awaited()
+        assert added == []
+
+    @pytest.mark.parametrize("body", [{}, {"if_not_exists": "create"}])
+    def test_threads_read_filter_is_skipped_for_a_new_thread(self, body: dict[str, Any]) -> None:
+        hidden = AsyncMock(side_effect=HTTPException(404, "Thread 'test-thread-123' not found"))
+
+        with patch("aegra_api.services.run_preparation.ensure_thread_visible", hidden):
+            resp, mock_executor, _added = self._post(body, thread_exists=False)
+
+        assert resp.status_code == 200
+        hidden.assert_not_awaited()
         mock_executor.submit.assert_awaited_once()
 
     def test_unknown_if_not_exists_is_422(self) -> None:

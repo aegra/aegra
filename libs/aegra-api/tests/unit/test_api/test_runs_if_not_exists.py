@@ -35,7 +35,14 @@ def _request(if_not_exists: str | None) -> RunCreate:
     return RunCreate(assistant_id="agent", input={"x": 1}, if_not_exists=if_not_exists, on_completion="keep")
 
 
-async def _call(endpoint: str, request: RunCreate, *, thread: ThreadORM | None, stateless: bool = False) -> None:
+async def _call(
+    endpoint: str,
+    request: RunCreate,
+    *,
+    thread: ThreadORM | None,
+    stateless: bool = False,
+    auth: AsyncMock | None = None,
+) -> None:
     """Run one handler with the thread lookup answering ``thread``, stopping at ``_prepare_run``."""
     session = AsyncMock()
     session.scalar.return_value = thread
@@ -45,7 +52,7 @@ async def _call(endpoint: str, request: RunCreate, *, thread: ThreadORM | None, 
 
     with (
         patch("aegra_api.api.runs._get_session_maker", return_value=MagicMock(return_value=session_scope)),
-        patch("aegra_api.api.runs._apply_create_run_auth", new_callable=AsyncMock),
+        patch("aegra_api.api.runs._apply_create_run_auth", auth or AsyncMock()),
         patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock, side_effect=_ReachedPrepare),
     ):
         if stateless and endpoint == "create":
@@ -89,3 +96,51 @@ async def test_stateless_run_ignores_reject(endpoint: str) -> None:
     """A stateless run gets a fresh thread, so there is no missing thread to reject."""
     with pytest.raises(_ReachedPrepare):
         await _call(endpoint, _request("reject"), thread=None, stateless=True)
+
+
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("if_not_exists", [None, "create", "reject"])
+async def test_auth_is_told_the_thread_exists_when_it_does(endpoint: str, if_not_exists: str | None) -> None:
+    """thread_exists=True is what makes the threads.read filter apply to the run."""
+    auth = AsyncMock()
+
+    with pytest.raises(_ReachedPrepare):
+        await _call(endpoint, _request(if_not_exists), thread=_own_thread(), auth=auth)
+
+    auth.assert_awaited_once()
+    assert auth.await_args.kwargs["thread_exists"] is True
+
+
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+@pytest.mark.parametrize("if_not_exists", [None, "create"])
+async def test_auth_is_told_a_missing_thread_does_not_exist(endpoint: str, if_not_exists: str | None) -> None:
+    auth = AsyncMock()
+
+    with pytest.raises(_ReachedPrepare):
+        await _call(endpoint, _request(if_not_exists), thread=None, auth=auth)
+
+    auth.assert_awaited_once()
+    assert auth.await_args.kwargs["thread_exists"] is False
+
+
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+async def test_auth_is_not_reached_for_another_users_thread(endpoint: str) -> None:
+    auth = AsyncMock()
+    thread = _own_thread()
+    thread.user_id = "someone-else"
+
+    with pytest.raises(HTTPException) as exc:
+        await _call(endpoint, _request(None), thread=thread, auth=auth)
+
+    assert exc.value.status_code == 404
+    auth.assert_not_awaited()
+
+
+@pytest.mark.parametrize("endpoint", _ENDPOINTS)
+async def test_stateless_auth_is_told_the_thread_is_new(endpoint: str) -> None:
+    auth = AsyncMock()
+
+    with pytest.raises(_ReachedPrepare):
+        await _call(endpoint, _request("reject"), thread=None, stateless=True, auth=auth)
+
+    assert auth.await_args.kwargs["thread_exists"] is False

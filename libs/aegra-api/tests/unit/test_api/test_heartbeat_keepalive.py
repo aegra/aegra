@@ -8,6 +8,7 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -15,7 +16,7 @@ import pytest
 from aegra_api.api.runs import join_run
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.models import User
-from aegra_api.services.run_waiters import heartbeat_wait_body, read_run_result
+from aegra_api.services.run_waiters import encode_output, heartbeat_wait_body, read_run_result
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -95,6 +96,36 @@ class TestReadRunResult:
     async def test_returns_empty_dict_when_output_is_none(self) -> None:
         session = AsyncMock()
         session.scalar.return_value = _make_run_orm(output=None)
+        maker = _make_session_maker(session)
+
+        with patch("aegra_api.services.run_waiters._get_session_maker", return_value=maker):
+            result = await read_run_result("run-1", "thread-1", "test-user")
+
+        assert result == {}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output", [0, False, "", []])
+    async def test_returns_a_falsy_output_as_is(self, output: Any) -> None:
+        """runs.wait must match GET on the same run, not turn a falsy output into {}."""
+        run = _make_run_orm()
+        run.output = output
+        session = AsyncMock()
+        session.scalar.return_value = run
+        maker = _make_session_maker(session)
+
+        with patch("aegra_api.services.run_waiters._get_session_maker", return_value=maker):
+            result = await read_run_result("run-1", "thread-1", "test-user")
+
+        assert result == output
+        assert type(result) is type(output)
+        assert json.loads(encode_output(result)) == output
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_dict_when_the_stored_output_is_null(self) -> None:
+        run = _make_run_orm()
+        run.output = None
+        session = AsyncMock()
+        session.scalar.return_value = run
         maker = _make_session_maker(session)
 
         with patch("aegra_api.services.run_waiters._get_session_maker", return_value=maker):

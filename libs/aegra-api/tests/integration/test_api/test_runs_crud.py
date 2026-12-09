@@ -550,6 +550,26 @@ class TestJoinRun:
         # Response may vary depending on run state
         assert isinstance(resp.json(), (dict, list))
 
+    @pytest.mark.parametrize("output", [0, False, "", []])
+    def test_join_returns_a_falsy_output_as_is(self, output: Any) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status="success")
+        run.output = output
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+
+        with patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(Session())):
+            resp = client.get("/threads/test-thread-123/runs/test-run-123/join")
+
+        assert resp.status_code == 200
+        assert resp.json() == output
+        assert type(resp.json()) is type(output)
+
 
 class TestStreamRun:
     """Test GET /threads/{thread_id}/runs/{run_id}/stream"""

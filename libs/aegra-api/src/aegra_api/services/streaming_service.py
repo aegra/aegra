@@ -15,6 +15,8 @@ from aegra_api.utils import extract_event_sequence
 
 logger = structlog.getLogger(__name__)
 
+_FINISHED_RUN_EVENT_GRACE_SECS = 5.0
+
 
 class StreamingService:
     """Service to handle SSE streaming orchestration.
@@ -143,16 +145,31 @@ class StreamingService:
         """Stream live events from broker."""
         run_id = run.run_id
         broker = broker_manager.get_broker(run_id)
+        terminal = run.status in TERMINAL_RUN_STATUSES
 
-        # A terminal run publishes nothing more and replay already sent what the broker kept;
-        # replay may have created a blank broker, and waiting on it would never end.
-        if run.status in TERMINAL_RUN_STATUSES:
+        if terminal and (broker is None or broker.is_finished()):
             return
 
         if broker is None:
             broker = broker_manager.get_or_create_broker(run_id)
 
-        async for event_id, raw_event in broker.aiter():
+        events = aiter(broker.aiter())
+        while True:
+            try:
+                # A finished run's last events can still be in flight right after its commit, but the
+                # broker replay created for it may never end, so only wait briefly between events.
+                if terminal:
+                    event_id, raw_event = await asyncio.wait_for(anext(events), _FINISHED_RUN_EVENT_GRACE_SECS)
+                else:
+                    event_id, raw_event = await anext(events)
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                if not terminal:
+                    raise
+                logger.debug("No more events for finished run", run_id=run_id)
+                return
+
             # Skip duplicates that were already replayed
             current_sequence = extract_event_sequence(event_id)
             if current_sequence <= last_sent_sequence:

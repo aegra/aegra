@@ -240,6 +240,54 @@ class TestStreamNativeV2InterruptDetection:
         assert await self._run(("values", event)) is False
 
 
+class TestStreamNativeV2Output:
+    """The last native ``values`` payload is the run output, whatever its JSON type."""
+
+    @staticmethod
+    async def _result(*events: tuple[str, dict[str, Any]]) -> _GraphResult:
+        result = _GraphResult()
+        with (
+            patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
+            patch.object(run_executor_module, "broker_manager") as bm,
+            patch.object(run_executor_module, "streaming_service") as ss,
+        ):
+            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
+            ss.put_to_broker = AsyncMock()
+            await _stream_native_v2(_make_job(), MagicMock(), 6, {}, result)
+        return result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("final", [7, 0, False, "", "done", [], [1, 2]])
+    async def test_scalar_root_output_is_kept_as_is(self, final: Any) -> None:
+        result = await self._result(("values", {"params": {"data": 6}}), ("values", {"params": {"data": final}}))
+
+        assert result.data == final
+        assert type(result.data) is type(final)
+        assert result.state is None
+
+    @pytest.mark.asyncio
+    async def test_object_output_is_both_output_and_state(self) -> None:
+        result = await self._result(("values", {"params": {"data": {"count": 2}}}))
+
+        assert result.data == {"count": 2}
+        assert result.state == {"count": 2}
+
+    @pytest.mark.asyncio
+    async def test_values_event_without_data_keeps_the_previous_output(self) -> None:
+        result = await self._result(
+            ("values", {"params": {"data": 7}}), ("values", {"params": {"interrupts": [{"id": "i1"}]}})
+        )
+
+        assert result.data == 7
+        assert result.has_interrupt is True
+
+    @pytest.mark.asyncio
+    async def test_non_values_events_do_not_set_output(self) -> None:
+        result = await self._result(("updates", {"params": {"data": {"add": 7}}}))
+
+        assert result.data == {}
+
+
 class TestDurabilityForwarding:
     """The job's resolved durability reaches both stream producers."""
 

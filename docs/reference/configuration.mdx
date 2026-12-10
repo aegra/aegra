@@ -62,6 +62,24 @@ aegra dev
 }
 ```
 
+## `extensions`
+
+The optional top-level `extensions` object is reserved for application settings. Your application defines and validates its contents. Aegra reserves no keys inside it and passes its contents through unchanged.
+
+```json
+{
+  "extensions": { "my_app": { "default_graph_id": "agent" } }
+}
+```
+
+Custom routes, auth handlers, and graph factories can read these settings from the resolved config file:
+
+```python
+from aegra_api.config import load_config
+
+extensions = (load_config() or {}).get("extensions", {})
+```
+
 ## `dependencies`
 
 Add shared utility module paths to `sys.path` before graphs are loaded.

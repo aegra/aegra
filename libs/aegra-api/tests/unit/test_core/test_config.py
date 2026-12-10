@@ -5,7 +5,17 @@ from pathlib import Path
 
 import pytest
 
-from aegra_api.config import load_checkpointer_config, load_http_config, load_store_config
+from aegra_api.config import load_checkpointer_config, load_config, load_http_config, load_store_config
+
+
+def test_load_config_preserves_application_extensions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    extensions = {"my_app": {"graphs": ["agent", None], "enabled": False}}
+    (tmp_path / "aegra.json").write_text(json.dumps({"extensions": extensions}))
+
+    config = load_config()
+    assert config is not None
+    assert config["extensions"] == extensions
 
 
 def test_load_http_config_from_aegra_json(tmp_path, monkeypatch):

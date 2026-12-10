@@ -1,6 +1,6 @@
 """Pre-emption must retain thread occupancy until cancelled execution stops.
 
-Uses the stress_test graph from the repository's aegra.json. No LLMs.
+Uses the cancellation_probe graph from the repository's aegra.json. No LLMs.
 The reaper case requires prod mode with REAPER_INTERVAL_SECONDS <= 15.
 """
 
@@ -46,7 +46,7 @@ async def cancellation_probe_thread() -> AsyncIterator[tuple[httpx.AsyncClient, 
     server_url = settings.app.SERVER_URL
     assert server_url is not None
     async with httpx.AsyncClient(base_url=server_url, timeout=30) as client:
-        response = await client.post("/assistants", json={"graph_id": "stress_test", "if_exists": "do_nothing"})
+        response = await client.post("/assistants", json={"graph_id": "cancellation_probe", "if_exists": "do_nothing"})
         response.raise_for_status()
         assistant_id = response.json()["assistant_id"]
         response = await client.post("/threads", json={})
@@ -98,12 +98,9 @@ async def _create_run(
                         "content": json.dumps(
                             {
                                 "delay": 60 if label == "A" else 0,
-                                "steps": 1,
-                                "_cancellation_probe": {
-                                    "namespace": scoped_namespace,
-                                    "label": label,
-                                    "hold_cancellation": label == "A",
-                                },
+                                "namespace": scoped_namespace,
+                                "label": label,
+                                "hold_cancellation": label == "A",
                             }
                         ),
                     }

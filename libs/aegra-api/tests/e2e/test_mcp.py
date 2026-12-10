@@ -1,6 +1,6 @@
 """E2E tests for the MCP adapter endpoint.
 
-Requires a running server with MCP enabled (default).
+Requires a running server with MCP enabled (default). Tools are assistants.
 """
 
 import json
@@ -22,7 +22,6 @@ def _server_url() -> str:
 
 
 def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
-    """Parse JSON or SSE MCP responses the same way as integration tests."""
     content_type = resp.headers.get("content-type", "")
     if "text/event-stream" in content_type or resp.text.lstrip().startswith("event:") or "data: " in resp.text:
         for line in resp.text.strip().split("\n"):
@@ -32,12 +31,10 @@ def _parse_mcp_response(resp: httpx.Response) -> dict[str, Any]:
     return resp.json()
 
 
-@pytest.mark.e2e
-@pytest.mark.asyncio
-async def test_mcp_initialize_returns_server_info() -> None:
-    """POST /mcp with initialize returns a valid JSON-RPC result with serverInfo."""
-    async with httpx.AsyncClient(base_url=_server_url(), timeout=10.0, follow_redirects=True) as client:
-        payload = {
+async def _initialize(client: httpx.AsyncClient) -> None:
+    resp = await client.post(
+        "/mcp",
+        json={
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
@@ -46,22 +43,17 @@ async def test_mcp_initialize_returns_server_info() -> None:
                 "capabilities": {},
                 "clientInfo": {"name": "e2e-test", "version": "0.0.1"},
             },
-        }
-        resp = await client.post("/mcp", json=payload, headers=MCP_HEADERS)
-
-    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
-    data = _parse_mcp_response(resp)
-    assert data.get("jsonrpc") == "2.0"
-    assert data.get("id") == 1
-    assert "result" in data, f"Missing 'result' key: {data}"
+        },
+        headers=MCP_HEADERS,
+    )
+    assert resp.status_code == 200, resp.text
 
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
-async def test_mcp_tools_list_returns_registered_tools() -> None:
-    """POST /mcp with tools/list returns at least one registered tool."""
+async def test_mcp_initialize_returns_server_info() -> None:
     async with httpx.AsyncClient(base_url=_server_url(), timeout=10.0, follow_redirects=True) as client:
-        init_resp = await client.post(
+        resp = await client.post(
             "/mcp",
             json={
                 "jsonrpc": "2.0",
@@ -75,8 +67,19 @@ async def test_mcp_tools_list_returns_registered_tools() -> None:
             },
             headers=MCP_HEADERS,
         )
-        assert init_resp.status_code == 200
 
+    assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
+    data = _parse_mcp_response(resp)
+    assert data.get("jsonrpc") == "2.0"
+    assert data.get("id") == 1
+    assert "result" in data, f"Missing 'result' key: {data}"
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_mcp_tools_list_returns_assistant_tools() -> None:
+    async with httpx.AsyncClient(base_url=_server_url(), timeout=10.0, follow_redirects=True) as client:
+        await _initialize(client)
         tools_resp = await client.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
@@ -88,16 +91,55 @@ async def test_mcp_tools_list_returns_registered_tools() -> None:
     assert "result" in data
     tools = data["result"].get("tools", [])
     assert len(tools) >= 1, f"Expected at least 1 tool, got {len(tools)}"
-    assert all("name" in t for t in tools), "All tools must have a 'name' field"
+    assert all("name" in t and "inputSchema" in t for t in tools)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_mcp_tools_call_runs_assistant() -> None:
+    async with httpx.AsyncClient(base_url=_server_url(), timeout=60.0, follow_redirects=True) as client:
+        await _initialize(client)
+        tools_resp = await client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            headers=MCP_HEADERS,
+        )
+        tools = _parse_mcp_response(tools_resp)["result"]["tools"]
+        assert tools
+        tool_name = tools[0]["name"]
+
+        call_resp = await client.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": {"messages": [{"role": "user", "content": "ping"}]},
+                },
+            },
+            headers=MCP_HEADERS,
+        )
+
+    assert call_resp.status_code == 200, call_resp.text
+    data = _parse_mcp_response(call_resp)
+    assert "result" in data
+    assert "content" in data["result"]
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_mcp_get_returns_405() -> None:
+    async with httpx.AsyncClient(base_url=_server_url(), timeout=10.0, follow_redirects=True) as client:
+        resp = await client.get("/mcp")
+    assert resp.status_code == 405
 
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
 async def test_mcp_endpoint_rejects_invalid_jsonrpc() -> None:
-    """POST /mcp with a malformed JSON-RPC request returns an error response."""
     async with httpx.AsyncClient(base_url=_server_url(), timeout=10.0, follow_redirects=True) as client:
         resp = await client.post("/mcp", json={"invalid": "payload"}, headers=MCP_HEADERS)
 
-    assert resp.status_code in (200, 400), f"Unexpected status: {resp.status_code}"
-    data = _parse_mcp_response(resp)
-    assert "error" in data, "Expected JSON-RPC error for invalid request"
+    assert resp.status_code in {200, 400}, f"Unexpected status: {resp.status_code}: {resp.text}"

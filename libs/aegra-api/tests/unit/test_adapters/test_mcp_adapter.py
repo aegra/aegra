@@ -1,760 +1,248 @@
-"""Unit tests for the MCP adapter."""
+"""Unit tests for the MCP adapter helpers and handlers."""
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
 import pytest
-from fastmcp.exceptions import ToolError
-from fastmcp.server.auth.auth import AccessToken
-from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from starlette.authentication import AuthenticationError
-from starlette.responses import JSONResponse
+from fastapi import FastAPI, HTTPException
+from mcp.shared.exceptions import McpError
+from mcp.types import INVALID_PARAMS
 
 from aegra_api.adapters import mcp_adapter
 from aegra_api.adapters.mcp_adapter import (
-    _AuthMiddleware,
-    _current_user,
-    _extract_final_response,
-    _GraphTool,
-    _load_mcp_auth_provider,
-    mcp_server,
-    register_mcp_tools,
+    _map_run_result,
+    _origin_allowed,
+    clean_tool_name,
+    inline_json_schema,
+    mount_mcp,
+    parse_tools_cursor,
 )
+from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
-
-@pytest.fixture(autouse=True)
-def _reset_module_state() -> None:
-    """Reset module-level state between tests."""
-    mcp_adapter._final_response_only = None
-    mcp_adapter._mcp_oauth_enabled = False
-    mcp_adapter.mcp_server.auth = None
-    mcp_adapter.mcp_server._local_provider._components.clear()
-
-
-def _mock_langgraph_service(registry: dict[str, Any] | None = None) -> MagicMock:
-    """Build a mocked LangGraphService with a fake graph registry."""
-    svc = MagicMock()
-    svc._graph_registry = registry or {}
-    mock_graph = MagicMock()
-    mock_graph.get_input_jsonschema.return_value = {
-        "type": "object",
-        "properties": {"messages": {"type": "array"}},
-    }
-    svc._graph_factories = {}
-    svc._base_graph_cache = dict.fromkeys(registry or {}, mock_graph)
-    svc._get_base_graph = AsyncMock(return_value=mock_graph)
-    return svc
-
-
-def _make_graph_tool(*, graph_id: str = "agent", service: MagicMock | None = None) -> _GraphTool:
-    """Create a _GraphTool with a mocked LangGraphService."""
-    if service is None:
-        service = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    return _GraphTool(
-        name=graph_id,
-        description=f"Run the {graph_id} agent",
-        parameters={"type": "object", "properties": {"messages": {"type": "array"}}},
+def _assistant(*, assistant_id: str = "a1", name: str = "Support Bot", graph_id: str = "agent") -> Assistant:
+    now = datetime.now(UTC)
+    return Assistant(
+        assistant_id=assistant_id,
+        name=name,
+        description="Helpful bot",
         graph_id=graph_id,
-        langgraph_service=service,
+        user_id="system",
+        version=1,
+        created_at=now,
+        updated_at=now,
     )
 
 
-def _mock_session_maker(mock_maker: MagicMock) -> AsyncMock:
-    """Wire ``_get_session_maker()`` so ``async with maker() as session`` works."""
-    mock_session = AsyncMock()
-    session_cm = MagicMock()
-    session_cm.__aenter__ = AsyncMock(return_value=mock_session)
-    session_cm.__aexit__ = AsyncMock(return_value=False)
-    mock_maker.return_value = MagicMock(return_value=session_cm)
-    return mock_session
+def test_clean_tool_name_keeps_safe_characters() -> None:
+    assert clean_tool_name("Support_Bot-v1.0") == "Support_Bot-v1.0"
 
 
-def _make_access_token(*, client_id: str = "test-client", token: str = "upstream-jwt") -> AccessToken:
-    """Create a minimal AccessToken for testing."""
-    return AccessToken(
-        token=token,
-        client_id=client_id,
-        scopes=["openid"],
-        claims={"sub": "user-123", "email": "alice@example.com"},
-    )
+def test_clean_tool_name_replaces_invalid_and_truncates() -> None:
+    assert clean_tool_name("Hello World!") == "Hello_World"
+    long_name = "a" * 200
+    assert len(clean_tool_name(long_name)) == 128
 
 
-def _make_authenticated_scope(access_token: AccessToken) -> dict[str, Any]:
-    """Build an ASGI scope with an AuthenticatedUser (simulating FastMCP auth)."""
-    return {
-        "type": "http",
-        "method": "POST",
-        "path": "/mcp",
-        "query_string": b"",
-        "root_path": "",
-        "headers": [(b"authorization", b"Bearer fastmcp-internal-jwt")],
-        "user": AuthenticatedUser(access_token),
-    }
+def test_clean_tool_name_falls_back_when_empty() -> None:
+    assert clean_tool_name("!!!") == "assistant"
 
 
-# ---------------------------------------------------------------------------
-# register_mcp_tools
-# ---------------------------------------------------------------------------
+def test_parse_tools_cursor_defaults_and_parses() -> None:
+    assert parse_tools_cursor(None) == 0
+    assert parse_tools_cursor("") == 0
+    assert parse_tools_cursor("20") == 20
 
 
-@pytest.mark.asyncio
-async def test_register_mcp_tools_registers_one_tool_per_graph() -> None:
-    """One _GraphTool per graph in the registry."""
-    registry: dict[str, Any] = {
-        "agent": {"file_path": "agent.py", "export_name": "graph"},
-        "researcher": {"file_path": "researcher.py", "export_name": "graph"},
-    }
-    svc = _mock_langgraph_service(registry)
-
-    await register_mcp_tools(svc)
-
-    tools = await mcp_server._local_provider.list_tools()
-    assert len(tools) == 2
-    names = {t.name for t in tools}
-    assert names == {"agent", "researcher"}
+def test_parse_tools_cursor_rejects_non_integer() -> None:
+    with pytest.raises(McpError) as exc:
+        parse_tools_cursor("abc")
+    assert exc.value.error.code == INVALID_PARAMS
 
 
-@pytest.mark.asyncio
-async def test_register_mcp_tools_uses_generic_schema_for_factory_graphs() -> None:
-    """Per-request factories register without calling the factory for schema."""
-    registry: dict[str, Any] = {"agent": {"file_path": "agent.py", "export_name": "graph"}}
-    svc = _mock_langgraph_service(registry)
-    svc._graph_factories = {"agent": MagicMock()}
-    svc._base_graph_cache = {}
-
-    await register_mcp_tools(svc)
-
-    tool = await mcp_server._local_provider.get_tool("agent")
-    assert tool.parameters == {"type": "object", "additionalProperties": True}
-    svc._get_base_graph.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_register_mcp_tools_includes_input_schema() -> None:
-    """Registered tools include the graph's input JSON schema."""
-    registry: dict[str, Any] = {"agent": {"file_path": "agent.py", "export_name": "graph"}}
-    svc = _mock_langgraph_service(registry)
-
-    await register_mcp_tools(svc)
-
-    tool = await mcp_server._local_provider.get_tool("agent")
-    assert tool.parameters == {
+def test_inline_json_schema_resolves_defs_and_ensures_object() -> None:
+    schema = {
         "type": "object",
-        "properties": {"messages": {"type": "array"}},
+        "properties": {"msg": {"$ref": "#/$defs/Msg"}},
+        "$defs": {"Msg": {"type": "string"}},
     }
+    inlined = inline_json_schema(schema)
+    assert inlined["type"] == "object"
+    assert inlined["properties"]["msg"] == {"type": "string"}
+    assert "$defs" not in inlined
+
+
+def test_inline_json_schema_returns_generic_for_invalid() -> None:
+    assert inline_json_schema(None)["type"] == "object"
+    assert inline_json_schema({"type": "string"})["type"] == "object"
+
+
+def test_origin_allowed_for_missing_cors_star_and_loopback() -> None:
+    assert _origin_allowed(None, ["https://app.example"]) is True
+    assert _origin_allowed("https://app.example", ["https://app.example"]) is True
+    assert _origin_allowed("https://other.example", ["*"]) is True
+    assert _origin_allowed("http://localhost:3000", []) is True
+    assert _origin_allowed("https://evil.example", ["https://app.example"]) is False
+
+
+def test_map_run_result_success_failed_and_interrupted() -> None:
+    ok = _map_run_result("success", {"messages": []}, None)
+    assert ok.isError is False
+    assert json.loads(ok.content[0].text) == {"messages": []}
+
+    failed = _map_run_result("error", {}, "boom")
+    assert failed.isError is True
+    assert "boom" in failed.content[0].text
+
+    interrupted = _map_run_result("interrupted", {"__interrupt__": [{"id": "1"}]}, None)
+    assert interrupted.isError is True
+    payload = json.loads(interrupted.content[0].text)
+    assert payload["message"] == "Tool paused for human input"
+    assert payload["interrupts"] == [{"id": "1"}]
 
 
 @pytest.mark.asyncio
-async def test_register_mcp_tools_uses_description_from_config() -> None:
-    """Uses description from graph config when available."""
-    registry: dict[str, Any] = {
-        "agent": {"file_path": "agent.py", "export_name": "graph", "description": "My custom agent"},
-    }
-    svc = _mock_langgraph_service(registry)
-
-    await register_mcp_tools(svc)
-
-    tool = await mcp_server._local_provider.get_tool("agent")
-    assert tool.description == "My custom agent"
-
-
-@pytest.mark.asyncio
-async def test_register_mcp_tools_uses_default_description() -> None:
-    """Falls back to a default description."""
-    registry: dict[str, Any] = {"agent": {"file_path": "agent.py", "export_name": "graph"}}
-    svc = _mock_langgraph_service(registry)
-
-    await register_mcp_tools(svc)
-
-    tool = await mcp_server._local_provider.get_tool("agent")
-    assert tool.description == "Run the agent agent"
-
-
-# ---------------------------------------------------------------------------
-# _GraphTool.run
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_graph_tool_run_raises_when_no_user() -> None:
-    """Raises RuntimeError when no user is in the ContextVar."""
-    tool = _make_graph_tool()
-    with pytest.raises(RuntimeError, match="No authenticated user"):
-        await tool.run({"messages": []})
-
-
-@pytest.mark.asyncio
-async def test_graph_tool_run_executes_graph_and_returns_output() -> None:
-    """Prepares a run, waits, reads output, and returns ToolResult."""
-    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    tool = _make_graph_tool(service=svc)
-
+async def test_list_tools_for_user_uses_assistant_search() -> None:
     user = User(identity="alice", is_authenticated=True, permissions=[])
-    token = _current_user.set(user)
+    assistant = _assistant()
+    service = MagicMock()
+    service.user = user
+    service.search_assistants = AsyncMock(return_value=[assistant])
+    service.langgraph_service.get_graph_for_validation = AsyncMock(
+        return_value=MagicMock(get_input_jsonschema=MagicMock(return_value={"type": "object", "properties": {}}))
+    )
 
-    try:
-        fake_output: dict[str, Any] = {"messages": [{"role": "assistant", "content": "Hello!"}]}
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
+    session_cm.__aexit__ = AsyncMock(return_value=False)
 
-        with (
-            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock) as mock_auth,
-            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
-            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
-            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-            patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
-            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        ):
-            mock_session = _mock_session_maker(mock_maker)
-            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
-            mock_executor.wait_for_completion = AsyncMock()
-            mock_read.return_value = ("success", fake_output, None)
+    with (
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=session_cm)),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
+        patch(
+            "aegra_api.adapters.mcp_adapter._extract_graph_schemas",
+            return_value={"input_schema": {"type": "object", "properties": {"x": {"type": "string"}}}},
+        ),
+    ):
+        result = await mcp_adapter._list_tools_for_user(user, cursor=None)
 
-            result = await tool.run({"messages": [{"role": "user", "content": "hi"}]})
-
-        mock_auth.assert_awaited_once()
-        assert mock_auth.await_args is not None
-        assert mock_auth.await_args.kwargs["session"] is mock_session
-        assert mock_auth.await_args.kwargs["thread_exists"] is False
-        assert len(result.content) == 1
-        assert result.content[0].type == "text"
-        assert '"Hello!"' in result.content[0].text
-    finally:
-        _current_user.reset(token)
+    assert len(result.tools) == 1
+    assert result.tools[0].name == "Support_Bot"
+    assert result.tools[0].title == "Support Bot"
+    service.search_assistants.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_graph_tool_run_returns_filtered_output_when_final_response_only() -> None:
-    """Returns only the last AI message when final_response_only is enabled."""
-    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    tool = _make_graph_tool(service=svc)
-
+async def test_call_tool_for_user_runs_wait_path() -> None:
     user = User(identity="alice", is_authenticated=True, permissions=[])
-    token = _current_user.set(user)
+    assistant = _assistant(name="agent")
+    service = MagicMock()
+    service.search_assistants = AsyncMock(return_value=[assistant])
 
-    try:
-        fake_output: dict[str, Any] = {
-            "messages": [
-                {"type": "human", "content": "Hi"},
-                {"type": "ai", "content": "Thinking..."},
-                {"type": "tool", "content": "Tool result"},
-                {"type": "ai", "content": "Final answer"},
-            ]
-        }
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    run_session = MagicMock()
+    run_session.__aenter__ = AsyncMock(return_value=MagicMock())
+    run_session.__aexit__ = AsyncMock(return_value=False)
 
-        mcp_adapter._final_response_only = True
+    with (
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=run_session)),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
+        patch("aegra_api.adapters.mcp_adapter._assistant_service_for_user", new_callable=AsyncMock) as mock_svc,
+        patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock) as mock_auth,
+        patch("aegra_api.adapters.mcp_adapter._prepare_run", new_callable=AsyncMock) as mock_prepare,
+        patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
+        patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
+        patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
+    ):
+        mock_svc.return_value = (session_cm, service)
+        mock_prepare.return_value = ("run-1", MagicMock(), MagicMock())
+        mock_executor.wait_for_completion = AsyncMock()
+        mock_read.return_value = ("success", {"ok": True}, None)
 
-        with (
-            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
-            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
-            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
-            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-            patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
-            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        ):
-            _mock_session_maker(mock_maker)
-            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
-            mock_executor.wait_for_completion = AsyncMock()
-            mock_read.return_value = ("success", fake_output, None)
+        result = await mcp_adapter._call_tool_for_user(user, "agent", {"messages": []})
 
-            result = await tool.run({"messages": [{"role": "user", "content": "hi"}]})
-
-        assert len(result.content) == 1
-        parsed = json.loads(result.content[0].text)
-        assert parsed["type"] == "ai"
-        assert parsed["content"] == "Final answer"
-    finally:
-        _current_user.reset(token)
+    assert result.isError is False
+    assert json.loads(result.content[0].text) == {"ok": True}
+    mock_auth.assert_awaited_once()
+    assert mock_auth.await_args is not None
+    assert mock_auth.await_args.kwargs["thread_exists"] is False
 
 
 @pytest.mark.asyncio
-async def test_graph_tool_run_returns_full_output_when_final_response_only_disabled() -> None:
-    """Returns full output when final_response_only is disabled (default)."""
-    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    tool = _make_graph_tool(service=svc)
-
+async def test_call_tool_for_user_maps_http_4xx_to_invalid_params() -> None:
     user = User(identity="alice", is_authenticated=True, permissions=[])
-    token = _current_user.set(user)
+    assistant = _assistant(name="agent")
+    service = MagicMock()
+    service.search_assistants = AsyncMock(return_value=[assistant])
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    run_session = MagicMock()
+    run_session.__aenter__ = AsyncMock(return_value=MagicMock())
+    run_session.__aexit__ = AsyncMock(return_value=False)
 
-    try:
-        fake_output: dict[str, Any] = {
-            "messages": [
-                {"type": "human", "content": "Hi"},
-                {"type": "ai", "content": "Final answer"},
-            ]
-        }
-
-        mcp_adapter._final_response_only = False
-
-        with (
-            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
-            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
-            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
-            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-            patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
-            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        ):
-            _mock_session_maker(mock_maker)
-            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
-            mock_executor.wait_for_completion = AsyncMock()
-            mock_read.return_value = ("success", fake_output, None)
-
-            result = await tool.run({"messages": [{"role": "user", "content": "hi"}]})
-
-        assert len(result.content) == 1
-        parsed = json.loads(result.content[0].text)
-        assert parsed == fake_output
-    finally:
-        _current_user.reset(token)
+    with (
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=run_session)),
+        patch("aegra_api.adapters.mcp_adapter._assistant_service_for_user", new_callable=AsyncMock) as mock_svc,
+        patch(
+            "aegra_api.adapters.mcp_adapter._apply_create_run_auth",
+            new_callable=AsyncMock,
+            side_effect=HTTPException(status_code=403, detail="denied"),
+        ),
+        patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
+    ):
+        mock_svc.return_value = (session_cm, service)
+        with pytest.raises(McpError) as exc:
+            await mcp_adapter._call_tool_for_user(user, "agent", {})
+    assert exc.value.error.code == INVALID_PARAMS
+    assert exc.value.error.message == "denied"
 
 
 @pytest.mark.asyncio
-async def test_graph_tool_run_returns_error_when_run_fails() -> None:
-    """Raises ToolError when the graph run fails."""
-    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    tool = _make_graph_tool(service=svc)
+async def test_mcp_asgi_rejects_non_post_and_bad_origin() -> None:
+    session_manager = MagicMock()
+    session_manager.handle_request = AsyncMock()
+    asgi = mcp_adapter._McpASGIApp(session_manager)
 
-    user = User(identity="alice", is_authenticated=True, permissions=[])
-    token = _current_user.set(user)
-
-    try:
-        with (
-            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
-            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
-            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
-            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-            patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
-            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        ):
-            _mock_session_maker(mock_maker)
-            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
-            mock_executor.wait_for_completion = AsyncMock()
-            mock_read.return_value = ("error", {}, "ValueError: bad input")
-
-            with pytest.raises(ToolError, match="ValueError: bad input"):
-                await tool.run({"messages": [{"role": "user", "content": "hi"}]})
-    finally:
-        _current_user.reset(token)
-
-
-@pytest.mark.asyncio
-async def test_graph_tool_run_raises_on_interrupted_status() -> None:
-    """Non-success statuses such as interrupted become ToolError."""
-    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    tool = _make_graph_tool(service=svc)
-
-    user = User(identity="alice", is_authenticated=True, permissions=[])
-    token = _current_user.set(user)
-
-    try:
-        with (
-            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
-            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
-            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
-            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-            patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
-            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        ):
-            _mock_session_maker(mock_maker)
-            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
-            mock_executor.wait_for_completion = AsyncMock()
-            mock_read.return_value = ("interrupted", {"messages": []}, None)
-
-            with pytest.raises(ToolError, match="interrupted"):
-                await tool.run({"messages": [{"role": "user", "content": "hi"}]})
-    finally:
-        _current_user.reset(token)
-
-
-@pytest.mark.asyncio
-async def test_graph_tool_run_raises_tool_error_on_timeout() -> None:
-    """Converts TimeoutError into ToolError."""
-    svc = _mock_langgraph_service({"agent": {"file_path": "agent.py", "export_name": "graph"}})
-    tool = _make_graph_tool(service=svc)
-
-    user = User(identity="alice", is_authenticated=True, permissions=[])
-    token = _current_user.set(user)
-
-    try:
-        with (
-            patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock),
-            patch("aegra_api.adapters.mcp_adapter._get_session_maker") as mock_maker,
-            patch("aegra_api.adapters.mcp_adapter._prepare_run") as mock_prepare,
-            patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-            patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock) as mock_delete,
-        ):
-            _mock_session_maker(mock_maker)
-            mock_prepare.return_value = ("run-123", MagicMock(), MagicMock())
-            mock_executor.wait_for_completion = AsyncMock(side_effect=TimeoutError("deadline exceeded"))
-
-            with pytest.raises(ToolError, match="timed out"):
-                await tool.run({"messages": [{"role": "user", "content": "hi"}]})
-
-            mock_delete.assert_awaited_once()
-    finally:
-        _current_user.reset(token)
-
-
-# ---------------------------------------------------------------------------
-# _AuthMiddleware
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_rejects_when_backend_returns_none() -> None:
-    """When auth backend returns None, middleware rejects with 401 like REST."""
-
-    async def _capture_app(scope: Any, receive: Any, send: Any) -> None:
-        pytest.fail("Inner app should not run when authenticate returns None")
-
-    middleware = _AuthMiddleware(_capture_app)
-
-    mock_backend = MagicMock()
-    mock_backend.authenticate = AsyncMock(return_value=None)
-
-    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=middleware),
-            base_url="http://test",
-        ) as client:
-            resp = await client.get("/anything")
-
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_rejects_non_http_non_lifespan_scopes() -> None:
-    """Non-http, non-lifespan scopes get 400."""
-
-    async def _noop_app(scope: Any, receive: Any, send: Any) -> None:
-        pass
-
-    middleware = _AuthMiddleware(_noop_app)
-
-    scope: dict[str, Any] = {"type": "websocket", "asgi": {"version": "3.0"}}
-    responses: list[dict[str, Any]] = []
-
-    async def receive() -> dict[str, Any]:
-        return {}
-
-    async def send(msg: dict[str, Any]) -> None:
-        responses.append(msg)
-
-    await middleware(scope, receive, send)
-    assert any(r.get("status") == 400 for r in responses)
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_passes_through_when_oauth_enabled_without_user() -> None:
-    """When MCP OAuth is enabled and no AuthenticatedUser exists, pass through."""
-    mcp_adapter._mcp_oauth_enabled = True
-
-    inner_called = False
-
-    async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
-        nonlocal inner_called
-        inner_called = True
-        response = JSONResponse({"ok": True})
-        await response(scope, receive, send)
-
-    middleware = _AuthMiddleware(_inner_app)
-
-    mock_backend = MagicMock()
-    mock_backend.authenticate = AsyncMock(side_effect=AuthenticationError("Missing token"))
-
-    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=middleware),
-            base_url="http://test",
-        ) as client:
-            resp = await client.post("/mcp")
-
-    assert inner_called, "Inner app should be called so FastMCP can return proper 401"
-    assert resp.status_code == 200
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_rejects_oauth_user_denied_by_aegra() -> None:
-    """Rejected AuthenticatedUser must not pass through to FastMCP."""
-    mcp_adapter._mcp_oauth_enabled = True
-
-    async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
-        pytest.fail("Inner app should NOT run for rejected AuthenticatedUser")
-
-    middleware = _AuthMiddleware(_inner_app)
-    access_token = _make_access_token()
-    scope = _make_authenticated_scope(access_token)
-
-    mock_backend = MagicMock()
-    mock_backend.authenticate = AsyncMock(side_effect=AuthenticationError("denied"))
-
-    responses: list[dict[str, Any]] = []
+    sent: list[Any] = []
 
     async def receive() -> dict[str, Any]:
         return {"type": "http.request", "body": b"", "more_body": False}
 
-    async def send(msg: dict[str, Any]) -> None:
-        responses.append(msg)
+    async def send(message: dict[str, Any]) -> None:
+        sent.append(message)
 
-    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
-        await middleware(scope, receive, send)
+    get_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [],
+    }
+    await asgi(get_scope, receive, send)
+    assert any(m.get("type") == "http.response.start" and m.get("status") == 405 for m in sent)
 
-    assert any(r.get("status") == 401 for r in responses)
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_rejects_when_oauth_disabled() -> None:
-    """Without MCP OAuth, auth failures return 401 directly."""
-    mcp_adapter._mcp_oauth_enabled = False
-
-    async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
-        pytest.fail("Inner app should NOT be called when OAuth is disabled")
-
-    middleware = _AuthMiddleware(_inner_app)
-
-    mock_backend = MagicMock()
-    mock_backend.authenticate = AsyncMock(side_effect=AuthenticationError("Missing token"))
-
-    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=middleware),
-            base_url="http://test",
-        ) as client:
-            resp = await client.post("/mcp")
-
-    assert resp.status_code == 401
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_swaps_upstream_token() -> None:
-    """When scope has AuthenticatedUser, swaps the upstream token into headers."""
-    access_token = _make_access_token()
-    captured_headers: list[dict[str, str]] = []
-
-    mock_backend = MagicMock()
-
-    async def _capture_authenticate(conn: Any) -> tuple[Any, Any]:
-        captured_headers.append(dict(conn.headers))
-        user_data = MagicMock()
-        user_data.identity = "alice"
-        user_data.is_authenticated = True
-        user_data.display_name = "Alice"
-        user_data.permissions = []
-        user_data._user_data = {"identity": "alice", "is_authenticated": True}
-        user_data.to_dict.return_value = {"identity": "alice", "is_authenticated": True}
-        return MagicMock(), user_data
-
-    mock_backend.authenticate = AsyncMock(side_effect=_capture_authenticate)
-
-    responses: list[dict[str, Any]] = []
-
-    async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
-        response = JSONResponse({"ok": True})
-        await response(scope, receive, send)
-
-    middleware = _AuthMiddleware(_inner_app)
-
-    async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b""}
-
-    async def send(msg: dict[str, Any]) -> None:
-        responses.append(msg)
-
-    scope = _make_authenticated_scope(access_token)
-    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
-        await middleware(scope, receive, send)
-
-    assert len(captured_headers) == 1
-    assert captured_headers[0]["authorization"] == "Bearer upstream-jwt"
-
-
-@pytest.mark.asyncio
-async def test_auth_middleware_no_swap_without_authenticated_user() -> None:
-    """Without AuthenticatedUser in scope, passes headers as-is."""
-    captured_headers: list[dict[str, str]] = []
-
-    mock_backend = MagicMock()
-
-    async def _capture_authenticate(conn: Any) -> None:
-        captured_headers.append(dict(conn.headers))
-        return None
-
-    mock_backend.authenticate = AsyncMock(side_effect=_capture_authenticate)
-
-    async def _inner_app(scope: Any, receive: Any, send: Any) -> None:
-        response = JSONResponse({"ok": True})
-        await response(scope, receive, send)
-
-    middleware = _AuthMiddleware(_inner_app)
-    scope: dict[str, Any] = {
+    sent.clear()
+    post_scope: dict[str, Any] = {
         "type": "http",
         "method": "POST",
-        "path": "/mcp",
-        "query_string": b"",
-        "root_path": "",
-        "headers": [(b"authorization", b"Bearer direct-token")],
+        "path": "/",
+        "headers": [(b"origin", b"https://evil.example")],
     }
-
-    async def receive() -> dict[str, Any]:
-        return {"type": "http.request", "body": b""}
-
-    async def send(msg: dict[str, Any]) -> None:
-        pass
-
-    with patch("aegra_api.adapters.mcp_adapter.get_auth_backend", return_value=mock_backend):
-        await middleware(scope, receive, send)
-
-    assert len(captured_headers) == 1
-    assert captured_headers[0]["authorization"] == "Bearer direct-token"
+    with patch("aegra_api.adapters.mcp_adapter._cors_allowed_origins", return_value=["https://app.example"]):
+        await asgi(post_scope, receive, send)
+    assert any(m.get("type") == "http.response.start" and m.get("status") == 403 for m in sent)
+    session_manager.handle_request.assert_not_called()
 
 
-# ---------------------------------------------------------------------------
-# _extract_final_response
-# ---------------------------------------------------------------------------
-
-
-def test_extract_final_response_returns_last_ai_message() -> None:
-    """Extracts the last AI message from a multi-type messages list."""
-    output: dict[str, Any] = {
-        "messages": [
-            {"type": "human", "content": "Hello"},
-            {"type": "ai", "content": "Let me search for that.", "tool_calls": [{"name": "search"}]},
-            {"type": "tool", "content": "Search result: ..."},
-            {"type": "ai", "content": "Here is your answer."},
-        ]
-    }
-    result = _extract_final_response(output)
-    parsed = json.loads(result)
-    assert parsed["type"] == "ai"
-    assert parsed["content"] == "Here is your answer."
-
-
-def test_extract_final_response_returns_full_ai_message_dict() -> None:
-    """Returns the entire AI message dict, not just content."""
-    ai_msg: dict[str, Any] = {
-        "type": "ai",
-        "content": "Done!",
-        "id": "msg-123",
-        "response_metadata": {"model": "gpt-4o"},
-    }
-    output: dict[str, Any] = {"messages": [{"type": "human", "content": "Hi"}, ai_msg]}
-    result = _extract_final_response(output)
-    parsed = json.loads(result)
-    assert parsed == ai_msg
-
-
-def test_extract_final_response_with_list_content() -> None:
-    """AI messages with list content blocks are returned as-is."""
-    output: dict[str, Any] = {
-        "messages": [
-            {"type": "human", "content": "Hi"},
-            {"type": "ai", "content": [{"type": "text", "text": "Hello!"}, {"type": "image_url", "url": "..."}]},
-        ]
-    }
-    result = _extract_final_response(output)
-    parsed = json.loads(result)
-    assert parsed["type"] == "ai"
-    assert isinstance(parsed["content"], list)
-    assert len(parsed["content"]) == 2
-
-
-def test_extract_final_response_no_messages_key() -> None:
-    """Falls back to full output when there is no messages key."""
-    output: dict[str, Any] = {"result": "42"}
-    result = _extract_final_response(output)
-    assert json.loads(result) == output
-
-
-def test_extract_final_response_empty_messages() -> None:
-    """Falls back to full output when messages list is empty."""
-    output: dict[str, Any] = {"messages": []}
-    result = _extract_final_response(output)
-    assert json.loads(result) == output
-
-
-def test_extract_final_response_no_ai_message() -> None:
-    """Falls back to full output when no AI message exists."""
-    output: dict[str, Any] = {
-        "messages": [
-            {"type": "human", "content": "Hello"},
-            {"type": "tool", "content": "Result"},
-        ]
-    }
-    result = _extract_final_response(output)
-    assert json.loads(result) == output
-
-
-# ---------------------------------------------------------------------------
-# _load_mcp_auth_provider
-# ---------------------------------------------------------------------------
-
-
-def test_load_mcp_auth_provider_raises_on_missing_colon() -> None:
-    """Raises ValueError when path has no ':' separator."""
-    with pytest.raises(ValueError, match="missing ':'"):
-        _load_mcp_auth_provider("./mcp_auth.py")
-
-
-def test_load_mcp_auth_provider_raises_on_missing_file() -> None:
-    """Raises FileNotFoundError for non-existent file."""
-    with pytest.raises(FileNotFoundError, match="not found"):
-        _load_mcp_auth_provider("./nonexistent_mcp_auth.py:provider")
-
-
-def test_load_mcp_auth_provider_loads_from_file(tmp_path: Any) -> None:
-    """Loads a variable from a Python file."""
-    auth_file = tmp_path / "mcp_auth.py"
-    auth_file.write_text("my_provider = {'type': 'test_provider'}\n")
-
-    with patch("aegra_api.adapters.mcp_adapter.get_config_dir", return_value=tmp_path):
-        provider = _load_mcp_auth_provider("./mcp_auth.py:my_provider")
-
-    assert provider == {"type": "test_provider"}
-
-
-def test_load_mcp_auth_provider_loads_from_module() -> None:
-    """Loads a variable from an installed module."""
-    provider = _load_mcp_auth_provider("json:dumps")
-    assert provider is json.dumps
-
-
-def test_load_mcp_auth_provider_raises_on_missing_variable(tmp_path: Any) -> None:
-    """Raises AttributeError when variable doesn't exist."""
-    auth_file = tmp_path / "mcp_auth.py"
-    auth_file.write_text("other_var = 42\n")
-
-    with (
-        patch("aegra_api.adapters.mcp_adapter.get_config_dir", return_value=tmp_path),
-        pytest.raises(AttributeError, match="not found"),
-    ):
-        _load_mcp_auth_provider("./mcp_auth.py:missing_var")
-
-
-def test_load_mcp_auth_provider_resolves_relative_to_config_dir(tmp_path: Any) -> None:
-    """Resolves relative paths from config directory."""
-    sub_dir = tmp_path / "src" / "auth"
-    sub_dir.mkdir(parents=True)
-    auth_file = sub_dir / "mcp.py"
-    auth_file.write_text("provider = 'loaded_from_subdir'\n")
-
-    with patch("aegra_api.adapters.mcp_adapter.get_config_dir", return_value=tmp_path):
-        provider = _load_mcp_auth_provider("./src/auth/mcp.py:provider")
-
-    assert provider == "loaded_from_subdir"
-
-
-def test_load_mcp_auth_provider_raises_on_directory(tmp_path: Any) -> None:
-    """Raises ValueError when path points to a directory."""
-    dir_path = tmp_path / "mcp_auth.py"
-    dir_path.mkdir()
-
-    with (
-        patch("aegra_api.adapters.mcp_adapter.get_config_dir", return_value=tmp_path),
-        pytest.raises(ValueError, match="not a file"),
-    ):
-        _load_mcp_auth_provider("./mcp_auth.py:provider")
+def test_mount_mcp_registers_route() -> None:
+    app = FastAPI()
+    mount_mcp(app)
+    paths = [getattr(route, "path", "") for route in app.routes]
+    assert any(path.rstrip("/") == "/mcp" or path.startswith("/mcp") for path in paths)

@@ -1,1 +1,1 @@
-"""Protocol adapters (MCP) that expose Aegra graphs via additional protocols."""
+"""Protocol adapters (MCP) that expose Aegra assistants via additional protocols."""

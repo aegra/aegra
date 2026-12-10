@@ -1,4 +1,4 @@
-"""Configuration management for Aegra settings (HTTP, auth, store, MCP)"""
+"""Configuration management for Aegra settings (HTTP, auth, store)"""
 
 import json
 from pathlib import Path
@@ -131,31 +131,6 @@ class AuthConfig(TypedDict, total=False):
     """
     disable_studio_auth: bool
     """Disable authentication for LangGraph Studio connections"""
-
-
-class McpAuthConfig(TypedDict, total=False):
-    """MCP auth provider configuration.
-
-    Points to a Python file exporting a FastMCP auth provider.
-    """
-
-    path: str
-    """Import path for MCP auth provider in format './file.py:variable' or 'module:variable'.
-    Examples:
-    - './mcp_auth.py:mcp_auth' - Load from mcp_auth.py
-    - './src/auth/mcp.py:provider' - Load from nested path
-    - 'mypackage.mcp_auth:provider' - Load from installed package
-    """
-
-
-class McpConfig(TypedDict, total=False):
-    """MCP (Model Context Protocol) behavior configuration."""
-
-    final_response_only: bool
-    """Return only the last AI message instead of the full graph state. Default: False."""
-    auth: McpAuthConfig | None
-    """Auth provider config for spec-compliant MCP OAuth. Points to a Python file
-    exporting a FastMCP auth provider."""
 
 
 # LangGraph accepts these in `auth`; Aegra does not implement them, and neither affects who gets in.
@@ -341,27 +316,6 @@ def load_auth_config() -> AuthConfig | None:
 
     logger.info(f"Loaded auth config from {_resolve_config_path()}")
     return auth_config
-
-
-def load_mcp_config() -> McpConfig | None:
-    """Load MCP config from aegra.json or langgraph.json.
-
-    Uses standard config resolution order.
-
-    Returns:
-        MCP configuration dict or None if not found
-    """
-    config = load_config()
-    if config is None:
-        return None
-
-    mcp_config = config.get("mcp")
-    if mcp_config:
-        config_path = _resolve_config_path()
-        logger.info(f"Loaded MCP config from {config_path}")
-        return mcp_config
-
-    return None
 
 
 def get_config_dir() -> Path | None:

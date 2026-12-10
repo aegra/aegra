@@ -520,6 +520,7 @@ class TestCommandAuthorization:
         assert (create_ctx.resource, create_ctx.action) == ("threads", "create_run")
         assert create_value["assistant_id"] == "agent"
         assert create_value["thread_id"] == "t1"
+        assert create_value["protocol"] == "v2"
         read_ctx, read_value = handle_event.await_args_list[1].args
         assert (read_ctx.resource, read_ctx.action) == ("assistants", "read")
         assert read_value == {"assistant_id": "agent"}

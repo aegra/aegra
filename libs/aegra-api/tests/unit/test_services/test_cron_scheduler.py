@@ -64,6 +64,14 @@ class TestBuildRunCreate:
         assert run_create.durability is None
         assert run_create.checkpoint_during is None
 
+    def test_forwards_webhook(self) -> None:
+        cron = _make_cron_orm(payload={"input": {"msg": "tick"}, "webhook": "https://hooks.example.com/cron?t=1"})
+
+        assert _build_run_create(cron).webhook == "https://hooks.example.com/cron?t=1"
+
+    def test_cron_without_webhook_fires_runs_without_one(self) -> None:
+        assert _build_run_create(_make_cron_orm(payload={"input": {"msg": "tick"}})).webhook is None
+
 
 # ---------------------------------------------------------------------------
 # Lifecycle: start / stop
@@ -289,6 +297,19 @@ class TestFireCron:
             mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_fires_without_revalidating_the_webhook(self) -> None:
+        # Validated at cron create/update; a later policy change skips the call at delivery instead.
+        cron = _make_cron_orm(payload={"input": {"msg": "hi"}, "webhook": "https://hooks.example.com/cron"})
+        cron.end_time = None
+
+        with patch("aegra_api.services.cron_scheduler._prepare_run", new_callable=AsyncMock) as mock_prepare:
+            mock_prepare.return_value = ("run-1", Mock(), None)
+            await CronScheduler._fire_cron(AsyncMock(), cron)
+
+        assert mock_prepare.await_args.kwargs["validate_webhook"] is False
+        assert mock_prepare.await_args.args[2].webhook == "https://hooks.example.com/cron"
+
+    @pytest.mark.asyncio
     async def test_schedules_cleanup_for_stateless_cron_by_default(self) -> None:
         scheduler = CronScheduler()
         cron = _make_cron_orm(thread_id=None, end_time=None)
@@ -426,58 +447,54 @@ class TestFireCron:
             mock_session.commit.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_handles_http_exception_in_run_creation(self) -> None:
-        """HTTPException from _prepare_run should be caught and logged, not raised."""
+    @pytest.mark.parametrize(
+        "error",
+        [HTTPException(422, "configurable must be a mapping"), RuntimeError("graph failed to load")],
+    )
+    async def test_failed_run_setup_still_advances_next_run_date(self, error: Exception) -> None:
+        """A cron left due would sort first in every batch and keep other users' crons from firing."""
         scheduler = CronScheduler()
         cron = _make_cron_orm(end_time=None)
-        cron.end_time = None
         mock_session = AsyncMock()
 
         with (
-            patch(
-                "aegra_api.services.cron_scheduler._prepare_run",
-                new_callable=AsyncMock,
-            ) as mock_prepare,
+            patch("aegra_api.services.cron_scheduler._prepare_run", new_callable=AsyncMock, side_effect=error),
             patch(
                 "aegra_api.services.cron_scheduler.CronScheduler._cleanup_failed_stateless_thread",
                 new_callable=AsyncMock,
             ),
         ):
-            mock_prepare.side_effect = HTTPException(404, "assistant not found")
-            # Should not raise
             await scheduler._fire_cron(mock_session, cron)
-            # Releases the claim (claimed_until=None) so next tick can retry.
-            mock_session.execute.assert_awaited_once()
-            mock_session.commit.assert_awaited_once()
+
+        mock_session.execute.assert_awaited_once()
+        compiled = str(mock_session.execute.call_args[0][0].compile())
+        assert "next_run_date" in compiled
+        assert "claimed_until" in compiled
+        mock_session.commit.assert_awaited_once()
+        mock_session.rollback.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_does_not_advance_next_run_date_on_non_http_error(self) -> None:
-        """Non-HTTPException from _prepare_run must not advance the schedule."""
+    async def test_failed_advance_propagates_so_the_claim_expires_and_a_later_tick_retries(self) -> None:
         scheduler = CronScheduler()
         cron = _make_cron_orm(end_time=None)
-        cron.end_time = None
         mock_session = AsyncMock()
+        mock_session.execute.side_effect = ConnectionError("database connection lost")
 
         with (
             patch(
                 "aegra_api.services.cron_scheduler._prepare_run",
                 new_callable=AsyncMock,
-            ) as mock_prepare,
+                side_effect=ConnectionError("database connection lost"),
+            ),
             patch(
                 "aegra_api.services.cron_scheduler.CronScheduler._cleanup_failed_stateless_thread",
                 new_callable=AsyncMock,
             ),
+            pytest.raises(ConnectionError),
         ):
-            mock_prepare.side_effect = RuntimeError("database connection lost")
-            # Should not raise
             await scheduler._fire_cron(mock_session, cron)
-            # Releases the claim only; next_run_date is NOT advanced.
-            mock_session.execute.assert_awaited_once()
-            stmt = mock_session.execute.call_args[0][0]
-            compiled = str(stmt.compile(compile_kwargs={"literal_binds": False}))
-            assert "claimed_until" in compiled
-            assert "next_run_date" not in compiled
-            mock_session.commit.assert_awaited_once()
+
+        mock_session.commit.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_builds_run_create_from_payload(self) -> None:

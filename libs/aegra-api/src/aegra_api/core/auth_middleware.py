@@ -25,10 +25,18 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 
 from aegra_api.config import get_config_dir, load_auth_config
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.models.errors import AgentProtocolError
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
+
+
+_AUTH_TYPES = ("noop", "custom")
+
+
+class AuthLoadError(RuntimeError):
+    """``auth.path`` is set but cannot be loaded. Serving as anonymous would drop all access control."""
 
 
 class LangGraphUser(BaseUser):
@@ -82,45 +90,19 @@ class LangGraphAuthBackend(AuthenticationBackend):
             )
 
     def _load_auth_instance(self) -> Auth | None:
-        """Load the auth instance from config or fallback to hardcoded candidates.
-
-        Resolution order:
-        1. Load from aegra.json auth.path config
-        2. If no auth file found, returns None (noop handled directly in authenticate())
-
-        Returns:
-            Auth instance or None if not found (noop handled in authenticate() method)
-        """
-        # 1. Try loading from config
-        try:
-            auth_config = load_auth_config()
-            if auth_config and "path" in auth_config:
-                auth_path = auth_config["path"]
-                logger.info(f"Loading auth from config path: {auth_path}")
-                auth_instance = self._load_from_path(auth_path)
-                if auth_instance:
-                    return auth_instance
-                logger.warning(f"Failed to load auth from config path: {auth_path}")
-        except Exception as e:
-            logger.warning(f"Error loading auth config: {e}")
-
-        logger.debug("No auth instance found from config")
-        return None
-
-    def _load_from_path(self, path: str) -> Auth | None:
-        """Load auth instance from path in format './file.py:var' or 'module:var'.
-
-        Relative paths are resolved from the config file directory.
-
-        Args:
-            path: Import path in format './file.py:variable' or 'module.path:variable'
-
-        Returns:
-            Auth instance or None if loading fails
-        """
-        if ":" not in path:
-            logger.error(f"Invalid auth path format (missing ':'): {path}")
+        """The Auth instance from ``auth.path``, or None when no path is configured."""
+        auth_config = load_auth_config()
+        if not auth_config or "path" not in auth_config:
+            logger.debug("No auth path configured")
             return None
+        auth_path = auth_config["path"]
+        logger.info(f"Loading auth from config path: {auth_path}")
+        return self._load_from_path(auth_path)
+
+    def _load_from_path(self, path: str) -> Auth:
+        """Load auth from './file.py:var' or 'module:var'. Relative paths resolve from the config directory."""
+        if ":" not in path:
+            raise AuthLoadError(f"Invalid auth path format (missing ':'): {path}")
 
         module_path, var_name = path.rsplit(":", 1)
 
@@ -143,76 +125,49 @@ class LangGraphAuthBackend(AuthenticationBackend):
         # Handle module format: module.path
         return self._load_from_module(module_path, var_name)
 
-    def _load_from_file(self, file_path: Path, var_name: str) -> Auth | None:
-        """Load auth instance from a file path.
+    def _load_from_file(self, file_path: Path, var_name: str) -> Auth:
+        if not file_path.exists():
+            raise AuthLoadError(f"Auth file not found: {file_path}")
 
-        Args:
-            file_path: Path to the Python file
-            var_name: Name of the variable to load
+        if not file_path.is_file():
+            raise AuthLoadError(f"Auth path is not a file: {file_path}")
 
-        Returns:
-            Auth instance or None if loading fails
-        """
+        # Create a unique module name based on the file path
+        module_name = f"auth_module_{file_path.stem}"
+
+        spec = importlib.util.spec_from_file_location(module_name, str(file_path))
+        if spec is None or spec.loader is None:
+            raise AuthLoadError(f"Could not load auth module from {file_path}")
+
+        auth_module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = auth_module
+        # User code can raise anything at import time.
         try:
-            if not file_path.exists():
-                logger.warning(f"Auth file not found: {file_path}")
-                return None
-
-            if not file_path.is_file():
-                logger.warning(f"Auth path is not a file: {file_path} (is directory: {file_path.is_dir()})")
-                return None
-
-            # Create a unique module name based on the file path
-            module_name = f"auth_module_{file_path.stem}"
-
-            spec = importlib.util.spec_from_file_location(module_name, str(file_path))
-            if spec is None or spec.loader is None:
-                logger.error(f"Could not load auth module from {file_path}")
-                return None
-
-            auth_module = importlib.util.module_from_spec(spec)
-            sys.modules[module_name] = auth_module
             spec.loader.exec_module(auth_module)
-
-            auth_instance = getattr(auth_module, var_name, None)
-            if not isinstance(auth_instance, Auth):
-                logger.error(f"Variable '{var_name}' in {file_path} is not an Auth instance")
-                return None
-
-            logger.info(f"Successfully loaded auth instance from {file_path}:{var_name}")
-            return auth_instance
-
         except Exception as e:
-            logger.error(f"Error loading auth from {file_path}: {e}", exc_info=True)
-            return None
+            sys.modules.pop(module_name, None)
+            raise AuthLoadError(f"Error loading auth from {file_path}: {e}") from e
 
-    def _load_from_module(self, module_path: str, var_name: str) -> Auth | None:
-        """Load auth instance from an installed module.
+        auth_instance = getattr(auth_module, var_name, None)
+        if not isinstance(auth_instance, Auth):
+            raise AuthLoadError(f"Variable '{var_name}' in {file_path} is not an Auth instance")
 
-        Args:
-            module_path: Dotted module path (e.g., 'mypackage.auth')
-            var_name: Name of the variable to load
+        logger.info(f"Successfully loaded auth instance from {file_path}:{var_name}")
+        return auth_instance
 
-        Returns:
-            Auth instance or None if loading fails
-        """
+    def _load_from_module(self, module_path: str, var_name: str) -> Auth:
+        # User code can raise anything at import time, not only ImportError.
         try:
             module = importlib.import_module(module_path)
-            auth_instance = getattr(module, var_name, None)
-
-            if not isinstance(auth_instance, Auth):
-                logger.error(f"Variable '{var_name}' in module {module_path} is not an Auth instance")
-                return None
-
-            logger.info(f"Successfully loaded auth instance from {module_path}:{var_name}")
-            return auth_instance
-
-        except ImportError as e:
-            logger.error(f"Could not import module {module_path}: {e}")
-            return None
         except Exception as e:
-            logger.error(f"Error loading auth from {module_path}: {e}", exc_info=True)
-            return None
+            raise AuthLoadError(f"Error loading auth from module {module_path}: {e}") from e
+
+        auth_instance = getattr(module, var_name, None)
+        if not isinstance(auth_instance, Auth):
+            raise AuthLoadError(f"Variable '{var_name}' in module {module_path} is not an Auth instance")
+
+        logger.info(f"Successfully loaded auth instance from {module_path}:{var_name}")
+        return auth_instance
 
     async def authenticate(self, conn: HTTPConnection) -> tuple[AuthCredentials, BaseUser] | None:
         """
@@ -227,9 +182,8 @@ class LangGraphAuthBackend(AuthenticationBackend):
         Raises:
             AuthenticationError: If authentication fails
         """
-        # Handle noop auth when no auth instance is configured
-        # Default to noop (anonymous) authentication when no auth file is found,
-        # regardless of AUTH_TYPE setting. This ensures the server works out-of-the-box.
+        # No auth module and AUTH_TYPE=noop: anonymous, so the server works out of the box.
+        # AUTH_TYPE=custom without a module never gets here; get_auth_backend refuses it.
         if self.auth_instance is None:
             # The no-auth warning is emitted once at startup in __init__;
             # logging here would repeat it on every request.
@@ -274,9 +228,6 @@ class LangGraphAuthBackend(AuthenticationBackend):
             credentials = AuthCredentials(permissions)
             user = LangGraphUser(user_data)
 
-            logger.debug(f"Successfully authenticated user: {user.identity}")
-            return credentials, user
-
         except Auth.exceptions.HTTPException as e:
             logger.warning(f"Authentication failed: {e.detail}")
             raise AuthenticationError(e.detail) from e
@@ -284,6 +235,13 @@ class LangGraphAuthBackend(AuthenticationBackend):
         except Exception as e:
             logger.error(f"Unexpected error during authentication: {e}", exc_info=True)
             raise AuthenticationError("Authentication system error") from e
+
+        if user.identity == SYSTEM_USER_ID:
+            logger.error("Auth handler returned the reserved identity; rejecting the request", identity=SYSTEM_USER_ID)
+            raise AuthenticationError(f"Identity '{SYSTEM_USER_ID}' is reserved")
+
+        logger.debug(f"Successfully authenticated user: {user.identity}")
+        return credentials, user
 
 
 @functools.lru_cache(maxsize=1)
@@ -295,15 +253,27 @@ def get_auth_backend() -> AuthenticationBackend:
 
     Returns:
         AuthenticationBackend instance
-    """
-    auth_type = settings.app.AUTH_TYPE
 
-    if auth_type in ["noop", "custom"]:
-        logger.debug(f"Using auth backend with type: {auth_type}")
-        return LangGraphAuthBackend()
-    else:
-        logger.warning(f"Unknown AUTH_TYPE: {auth_type}, using noop")
-        return LangGraphAuthBackend()
+    Raises:
+        AuthLoadError: AUTH_TYPE is unknown, or is ``custom`` with no auth module to load.
+    """
+    auth_type = settings.app.AUTH_TYPE or "noop"
+    if auth_type not in _AUTH_TYPES:
+        raise AuthLoadError(f"Unknown AUTH_TYPE={auth_type!r}. Use one of: {', '.join(_AUTH_TYPES)}")
+
+    backend = LangGraphAuthBackend()
+    if auth_type == "custom" and backend.auth_instance is None:
+        raise AuthLoadError(
+            "AUTH_TYPE=custom but 'auth.path' is not set, so every request would be served as anonymous"
+        )
+    logger.debug(f"Using auth backend with type: {auth_type}")
+    return backend
+
+
+def auth_module_configured() -> bool:
+    """False when no auth module is loaded and every caller is served as 'anonymous'."""
+    backend = get_auth_backend()
+    return isinstance(backend, LangGraphAuthBackend) and backend.auth_instance is not None
 
 
 def on_auth_error(conn: HTTPConnection, exc: AuthenticationError) -> JSONResponse:

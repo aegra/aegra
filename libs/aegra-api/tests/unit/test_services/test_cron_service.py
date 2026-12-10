@@ -17,6 +17,7 @@ from aegra_api.models.crons import (
     CronSearchRequest,
     CronUpdate,
 )
+from aegra_api.services import webhook_policy
 from aegra_api.services.cron_service import (
     CronService,
     _build_payload,
@@ -945,6 +946,50 @@ class TestUpdateCronExtended:
         assert resp.payload["webhook"] == "https://new.com"
 
     @pytest.mark.asyncio
+    async def test_explicit_null_webhook_removes_it(
+        self,
+        cron_service: CronService,
+        mock_session: AsyncMock,
+    ) -> None:
+        existing = _make_cron_orm(payload={"input": {"q": 1}, "webhook": "https://old.com/hook"})
+        mock_session.scalar.side_effect = [existing, _make_cron_orm(payload={"input": {"q": 1}})]
+
+        await cron_service.update_cron("cron-001", CronUpdate.model_validate({"webhook": None}), "test-user")
+
+        execute_params = mock_session.execute.await_args_list[0].args[0].compile().params
+        assert execute_params["payload"] == {"input": {"q": 1}}
+
+    @pytest.mark.asyncio
+    async def test_null_webhook_is_removed_alongside_other_payload_changes(
+        self,
+        cron_service: CronService,
+        mock_session: AsyncMock,
+    ) -> None:
+        existing = _make_cron_orm(payload={"input": {"q": 1}, "webhook": "https://old.com/hook"})
+        mock_session.scalar.side_effect = [existing, _make_cron_orm(payload={"input": {"q": 2}})]
+
+        await cron_service.update_cron(
+            "cron-001", CronUpdate.model_validate({"webhook": None, "input": {"q": 2}}), "test-user"
+        )
+
+        execute_params = mock_session.execute.await_args_list[0].args[0].compile().params
+        assert execute_params["payload"] == {"input": {"q": 2}}
+
+    @pytest.mark.asyncio
+    async def test_omitted_webhook_leaves_it_in_place(
+        self,
+        cron_service: CronService,
+        mock_session: AsyncMock,
+    ) -> None:
+        existing = _make_cron_orm(payload={"input": {"q": 1}, "webhook": "https://old.com/hook"})
+        mock_session.scalar.side_effect = [existing, existing]
+
+        await cron_service.update_cron("cron-001", CronUpdate(enabled=False), "test-user")
+
+        execute_params = mock_session.execute.await_args_list[0].args[0].compile().params
+        assert "payload" not in execute_params
+
+    @pytest.mark.asyncio
     async def test_empty_update_still_sets_updated_at(
         self,
         cron_service: CronService,
@@ -1237,7 +1282,8 @@ class TestTimezoneAwareNextRun:
         with_utc = _compute_next_run("0 12 * * *", now=now, timezone="UTC")
         assert without_tz == with_utc
 
-    def test_invalid_timezone_falls_back_to_utc(self) -> None:
+    @pytest.mark.parametrize("timezone", ["Not/ATimezone", ""])
+    def test_invalid_timezone_falls_back_to_utc(self, timezone: str) -> None:
         """Invalid stored timezones must not crash the scheduler.
 
         Create/update validate the TZ at the API boundary (returning 422),
@@ -1247,7 +1293,7 @@ class TestTimezoneAwareNextRun:
         """
         now = datetime(2025, 3, 15, 0, 0, 0, tzinfo=UTC)
         utc_result = _compute_next_run("0 9 * * *", now=now)
-        bad_tz_result = _compute_next_run("0 9 * * *", now=now, timezone="Not/ATimezone")
+        bad_tz_result = _compute_next_run("0 9 * * *", now=now, timezone=timezone)
         assert bad_tz_result == utc_result
 
 
@@ -1279,17 +1325,19 @@ class TestCreateCronTimezone:
         assert added_obj.payload["timezone"] == "America/New_York"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timezone", ["Not/Valid", ""])
     async def test_rejected_invalid_timezone(
         self,
         cron_service: CronService,
         mock_session: AsyncMock,
+        timezone: str,
     ) -> None:
         mock_session.scalar.return_value = _make_assistant_orm()
         req = CronCreate(
             input={"q": 1},
             assistant_id="asst-001",
             schedule="0 9 * * *",
-            timezone="Not/Valid",
+            timezone=timezone,
         )
 
         with pytest.raises(HTTPException) as exc:
@@ -1364,16 +1412,18 @@ class TestUpdateCronTimezone:
         assert execute_params["next_run_date"].tzinfo is not None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timezone", ["Not/Valid", ""])
     async def test_update_timezone_rejects_invalid_timezone_without_schedule_change(
         self,
         cron_service: CronService,
         mock_session: AsyncMock,
+        timezone: str,
     ) -> None:
         existing = _make_cron_orm(schedule="0 9 * * *", payload={"timezone": "UTC"})
         mock_session.scalar.return_value = existing
 
         with pytest.raises(HTTPException) as exc:
-            await cron_service.update_cron("cron-001", CronUpdate(timezone="Not/Valid"), "test-user")
+            await cron_service.update_cron("cron-001", CronUpdate(timezone=timezone), "test-user")
 
         assert exc.value.status_code == 422
         mock_session.execute.assert_not_awaited()
@@ -1395,3 +1445,50 @@ class TestUpdateCronTimezone:
         await cron_service.update_cron("cron-001", CronUpdate(schedule="0 10 * * *"), "test-user")
         # verify execute was called (next_run_date was set)
         mock_session.execute.assert_awaited_once()
+
+
+class TestCronWebhookPolicy:
+    """Cron create/update apply the server's webhook policy before touching the database."""
+
+    @pytest.mark.asyncio
+    async def test_create_rejects_a_blocked_webhook(self, cron_service: CronService, mock_session: AsyncMock) -> None:
+        req = CronCreate(
+            input={"q": 1},
+            assistant_id="asst-001",
+            schedule="*/5 * * * *",
+            webhook="http://169.254.169.254/latest/meta-data",
+        )
+
+        with pytest.raises(HTTPException) as exc_info:
+            await cron_service.create_cron(req, "test-user")
+
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.detail == "Webhook host blocked: cloud metadata endpoint"
+        mock_session.add.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_create_rejects_webhooks_when_disabled(
+        self, cron_service: CronService, mock_session: AsyncMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(webhook_policy, "load_http_config", lambda: {"disable_webhooks": True})
+        webhook_policy.webhooks_enabled.cache_clear()
+        req = CronCreate(
+            input={"q": 1}, assistant_id="asst-001", schedule="*/5 * * * *", webhook="https://hooks.example.com/x"
+        )
+
+        with pytest.raises(HTTPException, match="http.disable_webhooks"):
+            await cron_service.create_cron(req, "test-user")
+
+        mock_session.add.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_rejects_a_blocked_webhook_before_locking_the_cron(
+        self, cron_service: CronService, mock_session: AsyncMock
+    ) -> None:
+        with pytest.raises(HTTPException) as exc_info:
+            await cron_service.update_cron("cron-001", CronUpdate(webhook="http://localhost:8080/hook"), "test-user")
+
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.detail == "Webhook host blocked: localhost address"
+        mock_session.scalar.assert_not_called()
+        mock_session.execute.assert_not_called()

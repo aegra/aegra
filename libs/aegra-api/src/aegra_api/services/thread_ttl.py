@@ -33,7 +33,7 @@ from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.threads import MAX_TTL_MINUTES
 from aegra_api.observability.metrics import THREAD_TTL_SWEPT
-from aegra_api.services.run_status import ACTIVE_RUN_STATES, QUEUED_RUN_STATE
+from aegra_api.services.run_status import OPEN_RUN_STATES
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -136,7 +136,7 @@ def _expired_claim_stmt(
         select(RunORM.run_id)
         .where(
             RunORM.thread_id == ThreadTTLORM.thread_id,
-            RunORM.status.in_((*ACTIVE_RUN_STATES, QUEUED_RUN_STATE)),
+            RunORM.status.in_(OPEN_RUN_STATES),
         )
         .exists()
     )
@@ -245,7 +245,7 @@ async def prune_threads_by_id(
     """
     active_runs_exist = (
         select(RunORM.run_id)
-        .where(RunORM.thread_id == ThreadORM.thread_id, RunORM.status.in_((*ACTIVE_RUN_STATES, QUEUED_RUN_STATE)))
+        .where(RunORM.thread_id == ThreadORM.thread_id, RunORM.status.in_(OPEN_RUN_STATES))
         .exists()
     )
     stmt = select(ThreadORM.thread_id).where(

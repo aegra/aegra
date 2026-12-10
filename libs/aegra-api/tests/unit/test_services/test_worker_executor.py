@@ -20,7 +20,6 @@ from aegra_api.services.worker_executor import (
     WorkerExecutor,
     _acquire_and_load,
     _heartbeat_loop,
-    _is_run_terminal,
     _is_valid_run_id,
     _load_webhook_job,
     _LoadedRun,
@@ -345,89 +344,6 @@ class TestHeartbeatLoop:
 
         job_task.cancel.assert_called_once()
         assert "run-ended" not in _lease_loss_cancellations
-
-
-# ------------------------------------------------------------------
-# _is_run_terminal
-# ------------------------------------------------------------------
-
-
-class TestIsRunTerminal:
-    @pytest.mark.asyncio
-    async def test_returns_true_for_success(self) -> None:
-        run_orm = MagicMock()
-        run_orm.status = "success"
-        session = AsyncMock()
-        session.scalar = AsyncMock(return_value=run_orm)
-        maker = _make_session_maker(session)
-
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _is_run_terminal("run-1")
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_returns_true_for_error(self) -> None:
-        run_orm = MagicMock()
-        run_orm.status = "error"
-        session = AsyncMock()
-        session.scalar = AsyncMock(return_value=run_orm)
-        maker = _make_session_maker(session)
-
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _is_run_terminal("run-1")
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_returns_true_for_interrupted(self) -> None:
-        run_orm = MagicMock()
-        run_orm.status = "interrupted"
-        session = AsyncMock()
-        session.scalar = AsyncMock(return_value=run_orm)
-        maker = _make_session_maker(session)
-
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _is_run_terminal("run-1")
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_returns_true_when_run_not_found(self) -> None:
-        session = AsyncMock()
-        session.scalar = AsyncMock(return_value=None)
-        maker = _make_session_maker(session)
-
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _is_run_terminal("run-1")
-
-        assert result is True
-
-    @pytest.mark.asyncio
-    async def test_returns_false_for_pending(self) -> None:
-        run_orm = MagicMock()
-        run_orm.status = "pending"
-        session = AsyncMock()
-        session.scalar = AsyncMock(return_value=run_orm)
-        maker = _make_session_maker(session)
-
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _is_run_terminal("run-1")
-
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_returns_false_for_running(self) -> None:
-        run_orm = MagicMock()
-        run_orm.status = "running"
-        session = AsyncMock()
-        session.scalar = AsyncMock(return_value=run_orm)
-        maker = _make_session_maker(session)
-
-        with patch(f"{MODULE}._get_session_maker", return_value=maker):
-            result = await _is_run_terminal("run-1")
-
-        assert result is False
 
 
 # ------------------------------------------------------------------

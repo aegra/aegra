@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -173,9 +173,7 @@ class TestRunsStreamingEndpoints:
             patch("aegra_api.api.runs.active_runs", {}),
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_fake_stream()),
             patch("aegra_api.api.runs.broker_manager.request_cancel", new_callable=AsyncMock) as mock_cancel,
-            patch(
-                "aegra_api.api.runs.cancel_queued_run_by_id", new_callable=AsyncMock, return_value=False
-            ) as mock_drop,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]) as mock_drop,
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
         ):
             mock_lg_service.return_value.list_graphs.return_value = ["test-graph"]
@@ -196,7 +194,7 @@ class TestRunsStreamingEndpoints:
                 mock_cancel.assert_awaited_once_with(run_id, "cancel")
                 # The database drop is attempted first (the run may still be parked);
                 # only a run that is no longer queued reaches the broker cancel.
-                mock_drop.assert_awaited_once_with(run_id, thread_id, user_id=mock_user.identity)
+                mock_drop.assert_awaited_once_with(ANY, thread_id, user_id=mock_user.identity, run_id=run_id)
             else:
                 mock_cancel.assert_not_awaited()
 
@@ -238,7 +236,7 @@ class TestRunsStreamingEndpoints:
                 new_callable=AsyncMock,
                 side_effect=RedisError("broker down"),
             ),
-            patch("aegra_api.api.runs.cancel_queued_run_by_id", new_callable=AsyncMock, return_value=False),
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
         ):
             mock_lg_service.return_value.list_graphs.return_value = ["test-graph"]
@@ -269,8 +267,7 @@ class TestRunsStreamingEndpoints:
             patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
             patch("aegra_api.api.runs.broker_manager.request_cancel", new_callable=AsyncMock) as mock_cancel,
-            patch("aegra_api.api.runs.cancel_queued_run_by_id", new_callable=AsyncMock, return_value=True) as mock_drop,
-            patch("aegra_api.api.runs.streaming_service.signal_run_cancelled", new_callable=AsyncMock) as mock_signal,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[run_id]) as mock_drop,
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
         ):
             mock_session.scalar.return_value = None
@@ -282,9 +279,8 @@ class TestRunsStreamingEndpoints:
 
             await handler({"type": "http.disconnect"})
 
-        mock_drop.assert_awaited_once_with(run_id, thread_id, user_id=mock_user.identity)
-        mock_cancel.assert_not_awaited()  # nothing executes a queued run
-        mock_signal.assert_awaited_once_with(run_id)  # ... so this is what ends any other client's stream
+        mock_drop.assert_awaited_once_with(ANY, thread_id, user_id=mock_user.identity, run_id=run_id)
+        mock_cancel.assert_not_awaited()  # nothing executes a queued run (the drop closes its streams)
 
     @pytest.mark.asyncio
     async def test_disconnect_cancels_a_promoted_run_through_the_broker(
@@ -303,9 +299,7 @@ class TestRunsStreamingEndpoints:
             patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
             patch("aegra_api.api.runs.broker_manager.request_cancel", new_callable=AsyncMock) as mock_cancel,
-            patch(
-                "aegra_api.api.runs.cancel_queued_run_by_id", new_callable=AsyncMock, return_value=False
-            ) as mock_drop,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]) as mock_drop,
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
         ):
             mock_session.scalar.return_value = None
@@ -338,7 +332,7 @@ class TestRunsStreamingEndpoints:
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
             patch("aegra_api.api.runs.broker_manager.request_cancel", new_callable=AsyncMock) as mock_cancel,
             patch(
-                "aegra_api.api.runs.cancel_queued_run_by_id",
+                "aegra_api.api.runs.drop_queued_runs",
                 new_callable=AsyncMock,
                 side_effect=SQLAlchemyError("db down"),
             ),

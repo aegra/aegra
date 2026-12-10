@@ -32,10 +32,10 @@ from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.services.run_status import (
     ACTIVE_RUN_STATES,
+    OPEN_RUN_STATES,
     QUEUED_RUN_STATE,
-    cancel_queued_run,
-    cancel_queued_run_by_id,
     dispatch_next_queued_run,
+    drop_queued_runs,
     interrupt_unowned_run,
 )
 from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
@@ -60,27 +60,11 @@ _SETTLE_INTERVAL_SECONDS = 0.5
 
 
 async def _reread_run(session: AsyncSession, run_id: str, thread_id: str, user_id: str) -> RunORM | None:
-    """Re-query rather than ``refresh()``: a row deleted meanwhile must read as None, not 500."""
-    session.expire_all()  # sync method, clears cache
-    return await session.scalar(
-        select(RunORM).where(
-            RunORM.run_id == str(run_id),
-            RunORM.thread_id == thread_id,
-            RunORM.user_id == user_id,
-        )
-    )
-
-
-async def _reload_run(session: AsyncSession, run_orm: RunORM) -> RunORM | None:
-    """Re-read one row in place, None when it was deleted meanwhile. No ``expire_all``: a bulk
-    cancel is still iterating this row's siblings, and ``refresh()`` would 500 on a vanished row."""
+    """Re-query one run in place: None when it was deleted meanwhile, where ``refresh()`` would 500.
+    Siblings a bulk cancel is still iterating are not expired."""
     return await session.scalar(
         select(RunORM)
-        .where(
-            RunORM.run_id == run_orm.run_id,
-            RunORM.thread_id == run_orm.thread_id,
-            RunORM.user_id == run_orm.user_id,
-        )
+        .where(RunORM.run_id == str(run_id), RunORM.thread_id == thread_id, RunORM.user_id == user_id)
         .execution_options(populate_existing=True)
     )
 
@@ -127,16 +111,10 @@ async def _request_run_interruption(
         return
 
     if run_orm.status == QUEUED_RUN_STATE:
-        if await cancel_queued_run(session, run_orm.run_id, run_orm.thread_id, user_id=run_orm.user_id):
-            # Nothing executes a queued run, but a client may be streaming it: close
-            # that stream. Best-effort — the cancellation itself is already committed.
-            try:
-                await streaming_service.signal_run_cancelled(run_orm.run_id)
-            except (RedisError, OSError):
-                logger.exception("Failed to signal queued run cancellation", run_id=run_orm.run_id)
+        if await drop_queued_runs(session, run_orm.thread_id, user_id=run_orm.user_id, run_id=run_orm.run_id):
             return
         # Promoted meanwhile: fall through and cancel it like any active run.
-        promoted = await _reload_run(session, run_orm)
+        promoted = await _reread_run(session, run_orm.run_id, run_orm.thread_id, run_orm.user_id)
         if promoted is None or promoted.status in TERMINAL_STATES:
             return
         run_orm = promoted
@@ -178,7 +156,7 @@ async def _request_run_interruption(
             await dispatch_next_queued_run(run_orm.thread_id)
         return
 
-    current = await _reload_run(session, run_orm)
+    current = await _reread_run(session, run_orm.run_id, run_orm.thread_id, run_orm.user_id)
     if current is None or current.status in TERMINAL_STATES:
         return
 
@@ -257,18 +235,12 @@ async def create_and_stream_run(
             # sse-starlette's anyio cancel punches through asyncio.shield (#530): shield the
             # checkout so a disconnect mid-query cannot leak the pooled connection.
             with anyio.CancelScope(shield=True):
-                dropped = await cancel_queued_run_by_id(run_id, thread_id, user_id=user.identity)
+                async with _get_session_maker()() as drop_session:
+                    dropped = await drop_queued_runs(drop_session, thread_id, user_id=user.identity, run_id=run_id)
         except SQLAlchemyError:
-            dropped = False
+            dropped = []
             logger.exception("Failed to drop queued run on client disconnect", run_id=run_id)
         if dropped:
-            # Nothing will ever execute the run, so nobody else ends the stream another
-            # client may still hold on it.
-            try:
-                with anyio.CancelScope(shield=True):
-                    await streaming_service.signal_run_cancelled(run_id)
-            except (RedisError, OSError):
-                logger.exception("Failed to close a dropped run's stream on client disconnect", run_id=run_id)
             return
         try:
             await broker_manager.request_cancel(run_id, "cancel")
@@ -679,10 +651,11 @@ async def cancel_runs(
     if request.status is not None:
         # Runs parked behind another (internal queued) are reported as pending, so a
         # client cancelling its pending runs expects them included.
-        active = ["pending", QUEUED_RUN_STATE, "running"] if request.status == "all" else [request.status]
-        if request.status == "pending":
-            active.append(QUEUED_RUN_STATE)
-        stmt = stmt.where(RunORM.status.in_(active))
+        # A parked run is reported as pending, so cancelling pending runs includes it.
+        statuses = {"all": OPEN_RUN_STATES, "pending": ("pending", QUEUED_RUN_STATE)}.get(
+            request.status, (request.status,)
+        )
+        stmt = stmt.where(RunORM.status.in_(statuses))
     else:
         thread_exists = await session.scalar(
             select(ThreadORM.thread_id).where(
@@ -701,7 +674,8 @@ async def cancel_runs(
         selector=request.model_dump(exclude_none=True),
         count=len(runs),
     )
-    for run_orm in runs:
+    # Parked runs first: an active run ending earlier in the loop would promote one, only to cancel it.
+    for run_orm in sorted(runs, key=lambda run: run.status != QUEUED_RUN_STATE):
         await _request_run_interruption(session, run_orm, action)
 
 
@@ -742,7 +716,7 @@ async def delete_run(
         raise HTTPException(404, f"Run '{run_id}' not found")
 
     # If active and not forcing, reject deletion
-    if run_orm.status in (*ACTIVE_RUN_STATES, QUEUED_RUN_STATE) and not force:
+    if run_orm.status in OPEN_RUN_STATES and not force:
         raise HTTPException(
             status_code=409,
             detail="Run is active. Retry with force=1 to cancel and delete.",
@@ -750,9 +724,7 @@ async def delete_run(
 
     # Force: cancel first. A queued run is dropped in place, a live one is asked to stop
     # (see _request_run_interruption).
-    was_active = run_orm.status in (*ACTIVE_RUN_STATES, QUEUED_RUN_STATE)
-    was_claimed = run_orm.claimed_by is not None
-    if force and was_active:
+    if force and run_orm.status in OPEN_RUN_STATES:
         logger.info(f"[delete_run] force-cancelling active run run_id={run_id}")
         # The row is deleted only once the run is terminal, so whoever ended it has already sent
         # its webhook; a worker never finds the row of a run it is still executing gone.
@@ -782,8 +754,8 @@ async def delete_run(
                 detail="Run is still executing; cancellation was requested but has not completed. "
                 "Retry the delete once the run has stopped.",
             )
-        # Terminal now (or never had a task): its own finalize / the reconciliation above has
-        # already reset the thread, so nothing is left to converge here but the row itself.
+        # Terminal now: whoever ended it (its own finalize, or the cancel above) has already freed
+        # the thread and promoted its queue, so only the row itself is left.
 
     # Delete the record
     await session.execute(
@@ -799,11 +771,6 @@ async def delete_run(
     task = active_runs.pop(run_id, None)
     if task and not task.done():
         task.cancel()
-
-    if was_active and not was_claimed:
-        # Whatever was parked behind the deleted run may start now. Behind a run a worker had
-        # claimed, that worker's exit or the reaper promotes it (see _request_run_interruption).
-        await dispatch_next_queued_run(thread_id)
 
     # 204 No Content
     return

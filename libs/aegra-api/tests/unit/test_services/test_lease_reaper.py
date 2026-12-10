@@ -10,6 +10,7 @@ from redis import RedisError
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
+from aegra_api.services import lease_reaper as lease_reaper_module
 from aegra_api.services.lease_reaper import LeaseReaper
 
 
@@ -49,10 +50,10 @@ class TestOverdueSweepWrapper:
             patch(
                 "aegra_api.services.lease_reaper.finalize_overdue_preemptions",
                 new_callable=AsyncMock,
-                return_value=[("run-1", "thread-1")],
+                return_value=["run-1"],
             ) as sweep,
         ):
-            assert await _REAL_OVERDUE_SWEEP() == [("run-1", "thread-1")]
+            assert await _REAL_OVERDUE_SWEEP() == ["run-1"]
 
         sweep.assert_awaited_once_with(session)
 
@@ -148,8 +149,7 @@ class TestRecoverCrashedRuns:
         mock_set_thread.assert_awaited_once_with(
             session, {"thread-2"}, "error", user_id="user-2", only_if_status="busy"
         )
-        assert session.commit.await_count == 2
-        assert maker.call_count == 2  # a fresh transaction for the thread rows
+        assert session.commit.await_count == 2  # the thread rows go in a second transaction
 
     @pytest.mark.asyncio
     async def test_preempted_run_ends_interrupted_without_a_retry(self) -> None:
@@ -337,7 +337,7 @@ class TestReap:
     @pytest.fixture(autouse=True)
     def _no_stranded_queues(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """_reap also scans for stranded queued threads; keep that off the database here."""
-        monkeypatch.setattr(LeaseReaper, "_find_stranded_queued_threads", AsyncMock(return_value=[]))
+        monkeypatch.setattr(lease_reaper_module.executor, "recover_stranded_queues", AsyncMock(return_value=[]))
 
     @pytest.mark.asyncio
     async def test_crashed_runs_are_classified_before_becoming_claimable(self) -> None:
@@ -347,7 +347,6 @@ class TestReap:
             patch.object(
                 LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=(["run-1", "run-2"], [])
             ),
-            patch.object(LeaseReaper, "_find_stranded_queued_threads", new_callable=AsyncMock, return_value=[]),
             patch.object(
                 LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock, return_value=(["run-1"], ["run-2"])
             ) as mock_recover,
@@ -381,9 +380,9 @@ class TestReap:
         reaper = LeaseReaper()
         order: list[str] = []
 
-        async def _sweep() -> list[tuple[str, str]]:
+        async def _sweep() -> list[str]:
             order.append("sweep")
-            return [("run-9", "thread-9")]
+            return ["run-9"]
 
         async def _scan() -> list[str]:
             order.append("scan")
@@ -393,7 +392,7 @@ class TestReap:
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], [])),
             patch.object(LeaseReaper, "_finalize_overdue_preemptions", side_effect=_sweep),
-            patch.object(LeaseReaper, "_find_stranded_queued_threads", side_effect=_scan),
+            patch.object(lease_reaper_module.executor, "recover_stranded_queues", side_effect=_scan),
         ):
             await reaper._reap()
 
@@ -419,7 +418,7 @@ class TestReapMetrics:
     @pytest.fixture(autouse=True)
     def _no_stranded_queues(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """_reap also scans for stranded queued threads; keep that off the database here."""
-        monkeypatch.setattr(LeaseReaper, "_find_stranded_queued_threads", AsyncMock(return_value=[]))
+        monkeypatch.setattr(lease_reaper_module.executor, "recover_stranded_queues", AsyncMock(return_value=[]))
 
     @pytest.mark.asyncio
     async def test_increments_counters_per_outcome_on_crashed_recovery(self) -> None:
@@ -555,7 +554,7 @@ async def _sweep(queue: _FakeQueue, stuck: list[str], *, sweeps: int, replicas: 
     with (
         patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], stuck)),
         # _reap also scans for stranded queued threads; this path is about the stuck-pending queue.
-        patch.object(LeaseReaper, "_find_stranded_queued_threads", new_callable=AsyncMock, return_value=[]),
+        patch.object(lease_reaper_module.executor, "recover_stranded_queues", new_callable=AsyncMock, return_value=[]),
         patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
     ):
         mock_rm.get_client.return_value = queue
@@ -625,60 +624,17 @@ class TestStartStop:
 
 class TestStrandedQueued:
     @pytest.mark.asyncio
-    async def test_find_returns_only_threads_without_active_run(self) -> None:
-        session = AsyncMock()
-        queued_res = MagicMock()
-        queued_res.all.return_value = [("t1",), ("t2",)]
-        active_res = MagicMock()
-        active_res.all.return_value = [("t2",)]  # t2 still has a running/pending run
-        session.execute = AsyncMock(side_effect=[queued_res, active_res])
-
-        with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=_make_session_maker(session)):
-            result = await LeaseReaper._find_stranded_queued_threads()
-
-        assert set(result) == {"t1"}
-
-    @pytest.mark.asyncio
-    async def test_find_short_circuits_when_no_queued(self) -> None:
-        session = AsyncMock()
-        queued_res = MagicMock()
-        queued_res.all.return_value = []
-        session.execute = AsyncMock(side_effect=[queued_res])
-
-        with patch("aegra_api.services.lease_reaper._get_session_maker", return_value=_make_session_maker(session)):
-            result = await LeaseReaper._find_stranded_queued_threads()
-
-        assert result == []
-        assert session.execute.await_count == 1  # no active-run query when nothing queued
-
-    @pytest.mark.asyncio
-    async def test_dispatch_calls_executor_per_thread(self) -> None:
-        with patch("aegra_api.services.lease_reaper.executor") as ex:
-            ex.dispatch_next_for_thread = AsyncMock()
-            await LeaseReaper._dispatch_stranded_queued(["t1", "t2"])
-
-        assert ex.dispatch_next_for_thread.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_one_thread_failure_does_not_abort_batch(self) -> None:
-        with patch("aegra_api.services.lease_reaper.executor") as ex:
-            # Infra errors and a corrupt-row KeyError alike: the remaining threads still get their turn.
-            ex.dispatch_next_for_thread = AsyncMock(side_effect=[RedisError("boom"), KeyError("graph_id"), None])
-            await LeaseReaper._dispatch_stranded_queued(["t1", "t2", "t3"])
-
-        assert ex.dispatch_next_for_thread.await_count == 3  # later threads still attempted
-
-    @pytest.mark.asyncio
-    async def test_reap_dispatches_stranded_queued(self) -> None:
+    async def test_reap_recovers_stranded_queues(self) -> None:
         reaper = LeaseReaper()
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], [])),
-            patch.object(LeaseReaper, "_find_stranded_queued_threads", new_callable=AsyncMock, return_value=["t1"]),
-            patch.object(LeaseReaper, "_dispatch_stranded_queued", new_callable=AsyncMock) as mock_dispatch,
+            patch.object(
+                lease_reaper_module.executor, "recover_stranded_queues", new_callable=AsyncMock, return_value=["t1"]
+            ) as mock_recover,
         ):
             await reaper._reap()
 
-        mock_dispatch.assert_awaited_once_with(["t1"])
+        mock_recover.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_stranded_scan_runs_after_crashed_handling(self) -> None:
@@ -690,14 +646,14 @@ class TestStrandedQueued:
             order.append("recover_crashed")
             return [], ["r1"]  # r1 exhausted its retries: its thread is free now
 
-        async def _find_stranded() -> list[str]:
+        async def _stranded() -> list[str]:
             order.append("stranded_scan")
             return []
 
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=(["r1"], [])),
             patch.object(LeaseReaper, "_recover_crashed_runs", AsyncMock(side_effect=_recover)),
-            patch.object(LeaseReaper, "_find_stranded_queued_threads", AsyncMock(side_effect=_find_stranded)),
+            patch.object(lease_reaper_module.executor, "recover_stranded_queues", AsyncMock(side_effect=_stranded)),
             patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=[]),
         ):
             await reaper._reap()

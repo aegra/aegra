@@ -59,11 +59,19 @@ async def execute_run(job: RunJob) -> None:
 
     try:
         if not await start_run(run_id, user_id=user_id):
-            # Terminal before start (user cancel or multitask pre-emption): whoever did it owns
-            # the status and thread. Release the stream and let a parked replacement start.
-            logger.info("Run became terminal before execution started", run_id=run_id)
+            # Ended or pre-empted before it started. A pre-empted run is still active and only this task
+            # ends it; for an ended one the finalize is a no-op. Either way it promotes a parked replacement.
+            logger.info("Run ended or pre-empted before execution started", run_id=run_id)
+            await _finalize(
+                run_id,
+                thread_id,
+                user_id=user_id,
+                status="interrupted",
+                thread_status="idle",
+                output={},
+                webhook_job=job,
+            )
             await _best_effort_signal(streaming_service.signal_run_cancelled, run_id)
-            await dispatch_next_queued_run(thread_id)
             return
         started_at = datetime.now(UTC)
 

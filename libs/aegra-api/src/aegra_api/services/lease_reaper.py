@@ -20,14 +20,10 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.executor import executor
 from aegra_api.services.run_status import (
-    ACTIVE_RUN_STATES,
     EndedRun,
     finalize_overdue_preemptions,
     interrupt_requested,
-    queued_threads_stmt,
-    report_ended,
-    settle_threads_of,
-    with_thread_status,
+    settle_ended_runs,
 )
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook
 from aegra_api.settings import settings
@@ -97,12 +93,8 @@ class LeaseReaper:
         if overdue:
             REAPER_RECOVERED_RUNS.labels(outcome="preempt_timeout").inc(len(overdue))
 
-        # Stranded queued (dispatch wakeup lost): scanned AFTER the crashed/stuck handling so a
-        # head run failed just above gets its successor promoted this cycle, not the next.
-        stranded_queued = await self._find_stranded_queued_threads()
-        if stranded_queued:
-            logger.warning("Dispatching stranded queued runs", thread_count=len(stranded_queued))
-            await self._dispatch_stranded_queued(stranded_queued)
+        # Last, so a thread freed just above has its queue promoted this cycle, not the next.
+        stranded_queued = await executor.recover_stranded_queues()
 
         if not crashed and not stuck_pending and not stranded_queued and not overdue:
             return
@@ -116,38 +108,10 @@ class LeaseReaper:
         )
 
     @staticmethod
-    async def _finalize_overdue_preemptions() -> list[tuple[str, str]]:
-        """Pre-empted runs whose task ignored the cancel past the timeout; the stranded scan then
-        promotes their threads."""
+    async def _finalize_overdue_preemptions() -> list[str]:
         maker = _get_session_maker()
         async with maker() as session:
             return await finalize_overdue_preemptions(session)
-
-    @staticmethod
-    async def _find_stranded_queued_threads() -> list[str]:
-        """Threads with a queued run but no running/pending run holding them."""
-        maker = _get_session_maker()
-        async with maker() as session:
-            queued = {row[0] for row in (await session.execute(queued_threads_stmt())).all()}
-            if not queued:
-                return []
-            active = {
-                row[0]
-                for row in (
-                    await session.execute(
-                        select(RunORM.thread_id).where(RunORM.status.in_(ACTIVE_RUN_STATES)).distinct()
-                    )
-                ).all()
-            }
-            return list(queued - active)
-
-    @staticmethod
-    async def _dispatch_stranded_queued(thread_ids: list[str]) -> None:
-        for thread_id in thread_ids:
-            try:
-                await executor.dispatch_next_for_thread(thread_id)
-            except Exception:  # per-thread isolation: one bad row must not stall the rest of the cycle
-                logger.exception("Failed to dispatch stranded queued run", thread_id=thread_id)
 
     @staticmethod
     async def _find_recoverable() -> tuple[list[str], list[str]]:
@@ -274,24 +238,17 @@ class LeaseReaper:
                     )
 
             await session.commit()
-        # That commit made the exhausted and pre-empted runs terminal, so their reports come from here.
-        report_ended(
-            exhausted_rows, RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR})
-        )
-        report_ended(preempted, RunOutcome(status="interrupted"))
+            # That commit ended the exhausted and pre-empted runs.
+            await settle_ended_runs(
+                session,
+                exhausted_rows,
+                RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR}),
+                thread_status="error",
+            )
+            await settle_ended_runs(session, preempted, RunOutcome(status="interrupted"), thread_status="idle")
 
         if preempted:
             REAPER_RECOVERED_RUNS.labels(outcome="crashed_preempted").inc(len(preempted))
-        if not exhausted_rows and not preempted:
-            return retryable, exhausted
-        # Thread rows only after the run-row locks above are released: the gate and finalize
-        # lock thread-then-run, so holding both here in the reverse order could deadlock.
-        async with maker() as session:
-            await settle_threads_of(
-                session, [*with_thread_status(exhausted_rows, "error"), *with_thread_status(preempted, "idle")]
-            )
-            await session.commit()
-
         return retryable, exhausted
 
     @staticmethod

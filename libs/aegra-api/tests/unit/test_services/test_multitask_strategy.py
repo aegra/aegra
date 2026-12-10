@@ -25,7 +25,7 @@ from aegra_api.services.run_preparation import (
     _validate_resume_command,
     update_thread_metadata,
 )
-from aegra_api.services.run_status import cancel_queued_run, finalize_run, interrupt_unowned_run, start_run
+from aegra_api.services.run_status import drop_queued_runs, finalize_run, interrupt_unowned_run, start_run
 from aegra_api.settings import settings
 
 _USER = User(identity="test-user")
@@ -449,6 +449,7 @@ class TestDispatchNextForThread:
         monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
         ex = _RecordingExecutor()
         queued = _fake_run(run_id="queued-1", status="queued")
+        queued.multitask_strategy = "enqueue"
         session = AsyncMock()
         session.execute = AsyncMock()
         session.commit = AsyncMock()
@@ -463,6 +464,34 @@ class TestDispatchNextForThread:
             await ex.dispatch_next_for_thread("thread-1")
 
         assert ex.submitted == []
+        assert queued.status == "queued"
+
+    @pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
+    @pytest.mark.asyncio
+    async def test_preemption_replacement_is_promoted_onto_a_pause_under_reject(
+        self, strategy: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The run it pre-empted paused before its cancel landed: the replacement was admitted before
+        # that pause, so it is not held back by it (else it would stay parked until a resume or cancel).
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
+        ex = _RecordingExecutor()
+        replacement = _fake_run(run_id="replacement", status="queued")
+        replacement.multitask_strategy = strategy
+        session = AsyncMock()
+        session.execute = AsyncMock()
+        session.commit = AsyncMock()
+        session.scalar = AsyncMock(side_effect=[MagicMock(status="interrupted"), None, replacement])
+
+        fake_job = MagicMock()
+        fake_job.identity.run_id = "replacement"
+        with (
+            patch("aegra_api.services.base_executor._get_session_maker", return_value=_make_session_maker(session)),
+            patch("aegra_api.services.base_executor.RunJob.from_run_orm", return_value=fake_job),
+        ):
+            await ex.dispatch_next_for_thread("thread-1")
+
+        assert ex.submitted == [fake_job]
+        assert replacement.status == "pending"
 
     @pytest.mark.asyncio
     async def test_noop_when_thread_deleted(self) -> None:
@@ -960,7 +989,9 @@ def _capturing_session(*, rowcount: int = 1, returning: object = "row") -> tuple
         result = MagicMock()
         result.rowcount = rowcount
         result.scalar_one_or_none.return_value = returning
-        result.first.return_value = None if returning is None else (returning, "thread-1", "u", {}, "asst", None)
+        row = (returning, "thread-1", "u", {}, "asst", None)
+        result.first.return_value = None if returning is None else row
+        result.all.return_value = [] if returning is None else [row]
         return result
 
     session.execute = _exec
@@ -989,11 +1020,11 @@ class TestStartRunGuard:
         session.rollback.assert_awaited_once()
 
 
-class TestCancelQueuedRun:
+class TestDropQueuedRunById:
     """Cancelling a parked run is a guarded flip; a run promoted meanwhile is left to the active path."""
 
     @pytest.mark.asyncio
-    async def test_queued_run_is_dropped_and_queue_dispatched(self) -> None:
+    async def test_queued_run_is_dropped_without_touching_the_thread_or_the_queue(self) -> None:
         session, captured = _capturing_session(returning="run-1")
         order: list[str] = []
         session.commit = AsyncMock(side_effect=lambda: order.append("commit"))
@@ -1004,28 +1035,24 @@ class TestCancelQueuedRun:
                 "aegra_api.services.run_status.report_run",
                 side_effect=lambda job, outcome, *, run_id: order.append(f"report {run_id} {outcome.status}"),
             ),
+            patch("aegra_api.services.run_status.streaming_service.signal_run_cancelled", new_callable=AsyncMock),
         ):
-            assert await cancel_queued_run(session, "run-1", "thread-1", user_id="u") is True
-        assert order == ["commit", "report run-1 interrupted"]  # nothing executes it: the cancel reports it
+            assert await drop_queued_runs(session, "thread-1", user_id="u", run_id="run-1") == ["run-1"]
+        assert order == ["commit", "report run-1 interrupted"]  # nothing executes it: the drop reports it
 
         assert "'queued'" in captured[0]  # guarded flip, only a still-queued run matches
         assert "user_id = 'u'" in captured[0]  # tenant-scoped like every run write
         assert not any(s.startswith("UPDATE thread") for s in captured)  # a parked run never held the thread
         session.commit.assert_awaited_once()
-        # If the dropped run headed a stranded queue, the runs behind it must not
-        # wait for the recovery sweep — dispatch follows the drop (idempotent).
-        dispatched.assert_awaited_once_with("thread-1")
+        dispatched.assert_not_awaited()  # it never held the thread, so it frees nothing
 
     @pytest.mark.asyncio
     async def test_run_promoted_meanwhile_is_left_to_the_active_path(self) -> None:
         # The caller read 'queued', but the dispatcher promoted the run in between: nothing
         # matches, and the caller must go on to cancel it as the active run it now is.
         session, _ = _capturing_session(returning=None)
-        with patch("aegra_api.services.run_status.dispatch_next_queued_run", new_callable=AsyncMock) as dispatched:
-            assert await cancel_queued_run(session, "run-1", "thread-1", user_id="u") is False
-
+        assert await drop_queued_runs(session, "thread-1", user_id="u", run_id="run-1") == []
         session.commit.assert_not_awaited()
-        dispatched.assert_not_awaited()
 
 
 class TestInterruptUnownedRunDispatch:

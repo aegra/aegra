@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis import RedisError
 from sqlalchemy.dialects import postgresql
 
 from aegra_api.core.orm import Run as RunORM
@@ -20,19 +21,19 @@ from aegra_api.services.run_status import (
     interrupt_requested_expr,
     interrupt_run_before_delete,
     interrupt_unowned_run,
+    is_run_finished,
     mark_interrupt_requested,
-    queued_threads_stmt,
     set_thread_status,
     set_thread_status_if_no_active_runs,
     start_run,
+    stranded_queues_stmt,
 )
 from aegra_api.settings import settings
 
 
 @pytest.fixture(autouse=True)
 def _no_queue_dispatch(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
-    """finalize_run / interrupt_unowned_run / cancel_queued_run dispatch the thread's queued
-    runs afterwards; keep that off the database here."""
+    """finalize_run dispatches the thread's queued runs afterwards; keep that off the database here."""
     mock = AsyncMock()
     monkeypatch.setattr("aegra_api.services.run_status.dispatch_next_queued_run", mock)
     return mock
@@ -78,6 +79,20 @@ class TestStartRun:
         session.rollback.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_pre_empted_run_does_not_start(self) -> None:
+        # Pre-empted between its claim and its start: it must not execute, its executor ends it instead.
+        session = _make_mock_session()
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        session.execute = AsyncMock(return_value=result)
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            await start_run("run-1", user_id="user-1")
+
+        sql = str(session.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+        assert "(runs.execution_params ->> %(execution_params_1)s) IS NULL" in sql
+
+    @pytest.mark.asyncio
     async def test_does_not_revive_terminal_run(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
@@ -90,6 +105,26 @@ class TestStartRun:
         assert started is False
         session.commit.assert_not_awaited()
         session.rollback.assert_awaited_once()
+
+
+class TestIsRunFinished:
+    @pytest.mark.parametrize(
+        ("status", "finished"),
+        [
+            ("success", True),
+            ("error", True),
+            ("interrupted", True),
+            ("timeout", True),
+            (None, True),  # the row is gone
+            ("pending", False),
+            ("running", False),
+            ("queued", False),  # parked: not started yet, not finished
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_open_states_are_not_finished(self, status: str | None, finished: bool) -> None:
+        with patch("aegra_api.services.run_status.get_run_status", new_callable=AsyncMock, return_value=status):
+            assert await is_run_finished("run-1") is finished
 
 
 class TestFinalizeRun:
@@ -443,26 +478,32 @@ class TestSafeSerialize:
         assert "original_type" in result
 
 
-class TestQueuedThreadsStmt:
-    """The recovery sweeps' thread scan honours the paused-thread policy."""
+class TestStrandedQueuesStmt:
+    """The recovery sweeps' scan: queued runs on a thread nothing occupies, honouring the paused-thread policy."""
 
     @staticmethod
     def _sql() -> str:
-        return str(queued_threads_stmt().compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+        return str(stranded_queues_stmt().compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
 
-    def test_reject_policy_skips_paused_threads(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Promotion onto a paused thread is refused under reject, so retrying it every sweep
-        # would only log a warning for as long as the pause lasts.
+    def test_skips_occupied_threads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "admit")
+        sql = self._sql()
+        assert "runs.status = 'queued'" in sql
+        assert "NOT (EXISTS" in sql and "runs_1.status IN ('pending', 'running')" in sql
+
+    def test_reject_policy_skips_paused_threads_unless_a_replacement_waits(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Promotion onto a paused thread is refused under reject, except for a pre-emption's replacement.
         monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
         sql = self._sql()
         assert "JOIN thread" in sql
         assert "thread.status != 'interrupted'" in sql
+        assert "#>> '{behavior, multitask_strategy}'" in sql and "IN ('interrupt', 'rollback')" in sql
 
-    def test_admit_policy_scans_every_queued_thread(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_admit_policy_does_not_join_threads(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "admit")
-        sql = self._sql()
-        assert "runs.status = 'queued'" in sql
-        assert "JOIN" not in sql
+        assert "JOIN" not in self._sql()
 
 
 def _ended_row(run_id: str, thread_id: str = "thread-1", user_id: str = "user-1") -> tuple[Any, ...]:
@@ -472,26 +513,32 @@ def _ended_row(run_id: str, thread_id: str = "thread-1", user_id: str = "user-1"
 
 class TestDropQueuedRuns:
     @pytest.mark.asyncio
-    async def test_flips_parked_rows_and_returns_their_ids(self) -> None:
+    async def test_ends_parked_rows_reports_them_and_closes_their_streams(self) -> None:
         session = AsyncMock()
         result = MagicMock()
         result.all.return_value = [_ended_row("q1"), _ended_row("q2")]
         session.execute = AsyncMock(return_value=result)
-        reported: list[str] = []
-        session.commit = AsyncMock(side_effect=lambda: reported.append("commit"))
+        events: list[str] = []
+        session.commit = AsyncMock(side_effect=lambda: events.append("commit"))
 
         with (
             patch("aegra_api.services.run_status.job_for_webhook", return_value=MagicMock(name="job")),
             patch(
                 "aegra_api.services.run_status.report_run",
-                side_effect=lambda job, outcome, *, run_id: reported.append(f"{run_id}:{outcome.status}"),
+                side_effect=lambda job, outcome, *, run_id: events.append(f"{run_id}:{outcome.status}"),
+            ),
+            patch(
+                "aegra_api.services.run_status.streaming_service.signal_run_cancelled",
+                new_callable=AsyncMock,
+                side_effect=lambda run_id: events.append(f"{run_id}:stream closed"),
             ),
         ):
             dropped = await drop_queued_runs(session, "thread-1", user_id="user-1")
 
         assert dropped == ["q1", "q2"]
-        # Each dropped run is ended by this commit, so it is reported here, after it.
-        assert reported == ["commit", "q1:interrupted", "q2:interrupted"]
+        # Reported after the commit that ended them; the thread is not touched (a single execute).
+        assert events == ["commit", "q1:interrupted", "q2:interrupted", "q1:stream closed", "q2:stream closed"]
+        assert session.execute.await_count == 1
         sql = str(
             session.execute.await_args.args[0].compile(
                 dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
@@ -500,14 +547,34 @@ class TestDropQueuedRuns:
         assert "runs.status = 'queued'" in sql and "'interrupted'" in sql and "runs.user_id = 'user-1'" in sql
 
     @pytest.mark.asyncio
-    async def test_nothing_parked_commits_nothing(self) -> None:
+    async def test_one_run_by_id(self) -> None:
         session = AsyncMock()
         result = MagicMock()
         result.all.return_value = []
         session.execute = AsyncMock(return_value=result)
 
-        assert await drop_queued_runs(session, "thread-1", user_id="user-1") == []
-        session.commit.assert_not_awaited()
+        assert await drop_queued_runs(session, "thread-1", user_id="user-1", run_id="q1") == []
+        sql = str(
+            session.execute.await_args.args[0].compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        )
+        assert "runs.run_id = 'q1'" in sql
+        session.commit.assert_not_awaited()  # promoted meanwhile: nothing ended, the caller cancels it as active
+
+    @pytest.mark.asyncio
+    async def test_a_stream_that_cannot_be_closed_does_not_fail_the_drop(self) -> None:
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = [_ended_row("q1")]
+        session.execute = AsyncMock(return_value=result)
+
+        with patch(
+            "aegra_api.services.run_status.streaming_service.signal_run_cancelled",
+            new_callable=AsyncMock,
+            side_effect=RedisError("down"),
+        ):
+            assert await drop_queued_runs(session, "thread-1", user_id="user-1") == ["q1"]
 
 
 class TestPreemptionStamp:
@@ -556,10 +623,13 @@ class TestPreemptionStamp:
             ) as mock_thread,
             patch("aegra_api.services.run_status.job_for_webhook", return_value=MagicMock(name="job")),
             patch("aegra_api.services.run_status.report_run") as mock_report,
+            patch("aegra_api.services.run_status.stop_waiting_for_executor") as mock_release,
         ):
             done = await finalize_overdue_preemptions(session)
 
-        assert done == [("run-1", "thread-1"), ("run-2", "thread-1")]
+        assert done == ["run-1", "run-2"]
+        # Their tasks may never exit, so the reports go out now instead of waiting for them.
+        assert [c.args[0] for c in mock_release.call_args_list] == ["run-1", "run-2"]
         sql = str(
             session.execute.await_args_list[0]
             .args[0]

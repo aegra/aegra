@@ -7,26 +7,24 @@ one interface, two backends (local asyncio tasks vs Redis workers).
 import asyncio
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
-from typing import Any
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import select
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.run_job import RunJob
-from aegra_api.services.run_status import ACTIVE_RUN_STATES, QUEUED_RUN_STATE
+from aegra_api.services.run_status import (
+    ACTIVE_RUN_STATES,
+    PREEMPTING_STRATEGIES,
+    QUEUED_RUN_STATE,
+    set_thread_status,
+    stranded_queues_stmt,
+)
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
-
-
-class _Retry:
-    """Sentinel: a promotion attempt failed a corrupt row and the caller should try the next one."""
-
-
-_RETRY = _Retry()
 
 
 class BaseExecutor(ABC):
@@ -86,71 +84,68 @@ class BaseExecutor(ABC):
     async def _dispatch_next_for_thread(self, thread_id: str) -> None:
         maker = _get_session_maker()
         while True:
-            job = await self._promote_oldest_queued(maker, thread_id)
-            if job is None:
-                return
-            if isinstance(job, _Retry):
-                continue  # a corrupt row was failed; the thread is still free, try the next one
+            async with maker() as session:
+                thread = await session.scalar(
+                    select(ThreadORM).where(ThreadORM.thread_id == thread_id).with_for_update()
+                )
+                if thread is None:
+                    return  # deleted underneath us; its runs cascade with it
+                occupied = await session.scalar(
+                    select(RunORM.run_id)
+                    .where(RunORM.thread_id == thread_id, RunORM.status.in_(ACTIVE_RUN_STATES))
+                    .limit(1)
+                )
+                if occupied is not None:
+                    return
+                run_orm = await session.scalar(
+                    select(RunORM)
+                    .where(RunORM.thread_id == thread_id, RunORM.status == QUEUED_RUN_STATE)
+                    .order_by(RunORM.created_at.asc())
+                    .limit(1)
+                    .with_for_update(skip_locked=True)
+                )
+                if run_orm is None:
+                    return
+                if (
+                    thread.status == "interrupted"
+                    and settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject"
+                    and run_orm.multitask_strategy not in PREEMPTING_STRATEGIES
+                ):
+                    # Paused on a human-in-the-loop interrupt(): fresh input would consume it. A pre-emption's
+                    # replacement still goes: it was admitted before the run it pre-empted paused.
+                    return
+                try:
+                    job = RunJob.from_run_orm(run_orm)
+                except (ValueError, KeyError, TypeError) as exc:
+                    # A corrupt/legacy row can never run: fail it so the sweeps stop tripping over it,
+                    # and try the run parked behind it.
+                    run_orm.status = "error"
+                    run_orm.error_message = f"Queued run cannot be dispatched: {exc!r}"
+                    run_orm.updated_at = datetime.now(UTC)
+                    await session.commit()
+                    logger.error(
+                        "Queued run cannot be dispatched, marked error", run_id=run_orm.run_id, error=repr(exc)
+                    )
+                    continue
+                run_orm.status = "pending"
+                # updated_at, so the stuck-pending reaper measures time since promotion, not since queueing.
+                run_orm.updated_at = datetime.now(UTC)
+                await set_thread_status(session, thread_id, "busy")
+                await session.commit()
             logger.info("Dispatched queued run", run_id=job.identity.run_id, thread_id=thread_id)
             await self.submit(job)
             return
 
-    async def _promote_oldest_queued(self, maker: Any, thread_id: str) -> RunJob | _Retry | None:
-        """One promotion attempt: the promoted RunJob, ``_RETRY`` after failing a corrupt row, else None."""
-        async with maker() as session:
-            thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id).with_for_update())
-            if thread is None:
-                # Deleted underneath us (its runs cascade with it): nothing to promote onto.
-                return None
-            if thread.status == "interrupted" and settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject":
-                # Paused on a human-in-the-loop interrupt(): promoting fresh input would consume
-                # the pending interrupt, and the admission guard only covers run creation.
-                return None
-            occupying = await session.scalar(
-                select(RunORM.run_id)
-                .where(RunORM.thread_id == thread_id, RunORM.status.in_(ACTIVE_RUN_STATES))
-                .limit(1)
-            )
-            if occupying is not None:
-                # Heal a stale 'idle' a pre-empted run's finalize may have written.
-                await session.execute(
-                    update(ThreadORM)
-                    .where(ThreadORM.thread_id == thread_id)
-                    .values(status="busy", updated_at=datetime.now(UTC))
-                )
-                await session.commit()
-                return None
-
-            run_orm = await session.scalar(
-                select(RunORM)
-                .where(RunORM.thread_id == thread_id, RunORM.status == QUEUED_RUN_STATE)
-                .order_by(RunORM.created_at.asc())
-                .limit(1)
-                .with_for_update(skip_locked=True)
-            )
-            if run_orm is None:
-                return None
-
+    async def recover_stranded_queues(self) -> list[str]:
+        """Promote the queue of every thread whose dispatch was lost (a queued run, nothing occupying
+        the thread); the recovery sweeps call this once per pass. Returns the threads it tried."""
+        async with _get_session_maker()() as session:
+            thread_ids = list((await session.scalars(stranded_queues_stmt())).all())
+        if thread_ids:
+            logger.warning("Dispatching stranded queued runs", thread_count=len(thread_ids))
+        for thread_id in thread_ids:
             try:
-                job = RunJob.from_run_orm(run_orm)
-            except (ValueError, KeyError, TypeError) as exc:
-                # Corrupt/legacy row (bad execution_params) can never run: fail it so recovery
-                # sweeps stop tripping over it, and retry with the run parked behind it.
-                run_orm.status = "error"
-                run_orm.error_message = f"Queued run cannot be dispatched: {exc!r}"
-                run_orm.updated_at = datetime.now(UTC)
-                await session.commit()
-                logger.error("Queued run cannot be dispatched, marked error", run_id=run_orm.run_id, error=repr(exc))
-                return _RETRY
-
-            run_orm.status = "pending"
-            # Stamp updated_at so the stuck-pending reaper measures time since promotion,
-            # not since the run was first queued (created_at), and skips fresh promotions.
-            run_orm.updated_at = datetime.now(UTC)
-            await session.execute(
-                update(ThreadORM)
-                .where(ThreadORM.thread_id == thread_id)
-                .values(status="busy", updated_at=datetime.now(UTC))
-            )
-            await session.commit()
-        return job
+                await self.dispatch_next_for_thread(thread_id)
+            except Exception:  # one bad row must not stall the other threads
+                logger.exception("Failed to dispatch stranded queued run", thread_id=thread_id)
+        return thread_ids

@@ -99,7 +99,7 @@ class TestLocalExecutor:
     async def test_wait_for_completion_returns_on_missing_run(self) -> None:
         executor = LocalExecutor()
         # Absent from active_runs and terminal/absent in DB → returns, not hang/raise.
-        with patch("aegra_api.services.local_executor._is_run_terminal", new_callable=AsyncMock, return_value=True):
+        with patch("aegra_api.services.local_executor.is_run_finished", new_callable=AsyncMock, return_value=True):
             await executor.wait_for_completion("nonexistent", timeout=1.0)
 
     @pytest.mark.asyncio
@@ -225,173 +225,98 @@ class TestExecutorFactory:
             assert isinstance(result, WorkerExecutor)
 
 
-class TestRecoverOrphanedQueue:
-    """LocalExecutor restart recovery for queued/orphaned runs (dev mode)."""
+def _maker(session: AsyncMock) -> MagicMock:
+    ctx = AsyncMock()
+    ctx.__aenter__ = AsyncMock(return_value=session)
+    ctx.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=ctx)
+
+
+class TestRecoverOrphans:
+    """LocalExecutor restart recovery: the previous process's runs end as their finalizes would have."""
 
     @staticmethod
-    def _maker(session: AsyncMock) -> MagicMock:
-        ctx = AsyncMock()
-        ctx.__aenter__ = AsyncMock(return_value=session)
-        ctx.__aexit__ = AsyncMock(return_value=False)
-        return MagicMock(return_value=ctx)
-
-    @staticmethod
-    def _recording_execute(
-        statements: list[Any], *, preempted: list[tuple[str, str, str]], orphan_rowcount: int
-    ) -> Any:
-        """session.execute stand-in: the scan lists thread t1, the stamped-orphan UPDATE returns
-        ``preempted``, and the orphan-error UPDATE returns ``orphan_rowcount`` ended rows."""
+    def _recording_session(statements: list[Any], *, preempted: list[str], errored: list[str]) -> AsyncMock:
+        """The stamped-orphan UPDATE returns ``preempted``, the error UPDATE returns ``errored``."""
 
         async def _exec(stmt: object, *a: object, **k: object) -> MagicMock:
             statements.append(stmt)
-            result = MagicMock()
             sql = str(stmt.compile(compile_kwargs={"literal_binds": True}))  # type: ignore[attr-defined]
-            ends_preempted = "'interrupted'" in sql
+            ids = []
+            if sql.startswith("UPDATE runs"):
+                ids = preempted if "'interrupted'" in sql else errored
+            result = MagicMock()
             # RETURNING of an ended run: run, thread, owner, execution_params, assistant, created_at.
-            ended = [(run_id, thread_id, user_id, None, "asst-1", None) for run_id, thread_id, user_id in preempted]
-            result.all.return_value = ended if ends_preempted else [("t1",)]
-            errored = [(f"orphan-{i}", "t1", "user-1", None, "asst-1", None) for i in range(orphan_rowcount)]
-            result.__iter__.return_value = iter(errored if sql.startswith("UPDATE runs") and "'error'" in sql else [])
-            result.rowcount = orphan_rowcount
+            result.all.return_value = [(run_id, "t1", "user-1", None, "asst-1", None) for run_id in ids]
             return result
 
-        return _exec
-
-    async def _recover(
-        self, *, preempted: list[tuple[str, str, str]], orphan_rowcount: int
-    ) -> tuple[list[Any], AsyncMock]:
-        executor = LocalExecutor()
         session = AsyncMock()
-        statements: list[Any] = []
-        session.execute = self._recording_execute(statements, preempted=preempted, orphan_rowcount=orphan_rowcount)
+        session.execute = _exec
         session.commit = AsyncMock()
+        return session
 
-        with (
-            patch("aegra_api.services.local_executor._get_session_maker", return_value=self._maker(session)),
-            patch.object(executor, "dispatch_next_for_thread", new_callable=AsyncMock) as mock_dispatch,
-        ):
-            await executor._recover_orphaned_queue()
-        return statements, mock_dispatch
+    async def _recover(self, *, preempted: list[str], errored: list[str]) -> tuple[list[Any], bool]:
+        executor = LocalExecutor()
+        statements: list[Any] = []
+        session = self._recording_session(statements, preempted=preempted, errored=errored)
+        with patch("aegra_api.services.local_executor._get_session_maker", return_value=_maker(session)):
+            recovered = await executor._recover_orphans()
+        return statements, recovered
 
     @staticmethod
-    def _thread_updates(statements: list[Any]) -> list[Any]:
-        return [s for s in statements if str(s).startswith("UPDATE thread ")]
+    def _sql(statement: Any) -> str:
+        return str(statement.compile(compile_kwargs={"literal_binds": True}))
+
+    def _thread_statuses(self, statements: list[Any]) -> list[str]:
+        return [s.compile().params["status"] for s in statements if str(s).startswith("UPDATE thread ")]
 
     @pytest.mark.asyncio
-    async def test_errors_orphans_and_dispatches_per_affected_thread(self) -> None:
-        statements, mock_dispatch = await self._recover(preempted=[], orphan_rowcount=1)
+    async def test_orphans_end_in_error_and_free_their_thread(self) -> None:
+        # Their finalizes never ran: recovery ends them and resets the thread as an error finalize would.
+        statements, recovered = await self._recover(preempted=[], errored=["orphan"])
 
-        mock_dispatch.assert_awaited_once_with("t1")
-        assert len(statements) >= 3  # distinct SELECT + the two orphan UPDATEs
-
-    @pytest.mark.asyncio
-    async def test_orphaned_thread_status_reset_to_error(self) -> None:
-        # The orphans' finalizes never ran — recovery must reset the thread the way an
-        # error finalize would, so it is not left 'busy' forever with no active run.
-        statements, _ = await self._recover(preempted=[], orphan_rowcount=1)
-
-        thread_updates = self._thread_updates(statements)
-        assert len(thread_updates) == 1
-        assert thread_updates[0].compile().params["status"] == "error"
+        assert recovered is True
+        assert self._thread_statuses(statements) == ["error"]
 
     @pytest.mark.asyncio
     async def test_preempted_orphan_ends_interrupted_and_thread_idle(self) -> None:
-        # Worker mode (reaper, drain) ends a pre-empted run interrupted; a dev restart must agree
-        # instead of reporting it as an error with the thread in error.
-        statements, _ = await self._recover(preempted=[("run-1", "t1", "user-1")], orphan_rowcount=0)
+        # Worker mode (reaper, drain) ends a pre-empted run interrupted; a dev restart agrees.
+        statements, _ = await self._recover(preempted=["run-1"], errored=[])
 
-        run_updates = [s for s in statements if str(s).startswith("UPDATE runs ")]
-        assert len(run_updates) == 2
-        assert run_updates[0].compile().params["status"] == "interrupted"
-        assert "_interrupt_requested_at" in str(run_updates[0].compile(compile_kwargs={"literal_binds": True}))
-        thread_updates = self._thread_updates(statements)
-        assert len(thread_updates) == 1
-        assert thread_updates[0].compile().params["status"] == "idle"
+        stamped = self._sql(next(s for s in statements if str(s).startswith("UPDATE runs ")))
+        assert "'interrupted'" in stamped and "_interrupt_requested_at" in stamped
+        assert self._thread_statuses(statements) == ["idle"]
+
+    @pytest.mark.asyncio
+    async def test_threads_only_change_while_still_busy_from_the_orphan(self) -> None:
+        # A thread with only parked runs, or paused on a HITL interrupt, must keep its status.
+        statements, _ = await self._recover(preempted=[], errored=["orphan"])
+
+        thread_update = self._sql(next(s for s in statements if str(s).startswith("UPDATE thread ")))
+        assert "thread.status = 'busy'" in thread_update
+
+    @pytest.mark.asyncio
+    async def test_nothing_orphaned_touches_no_thread(self) -> None:
+        statements, recovered = await self._recover(preempted=[], errored=[])
+
+        assert recovered is True
+        assert self._thread_statuses(statements) == []
 
     @pytest.mark.asyncio
     async def test_recovered_orphans_are_reported(self) -> None:
-        # Their own finalizes never ran, so the recovery that ends them sends their webhooks.
         with (
             patch("aegra_api.services.run_status.job_for_webhook", return_value=MagicMock(name="job")),
             patch("aegra_api.services.run_status.report_run") as mock_report,
         ):
-            await self._recover(preempted=[("run-pre", "t1", "user-1")], orphan_rowcount=1)
+            await self._recover(preempted=["run-pre"], errored=["orphan"])
 
         reported = {(c.kwargs["run_id"], c.args[1].status) for c in mock_report.call_args_list}
-        assert reported == {("orphan-0", "error"), ("run-pre", "interrupted")}
-        error_outcome = next(c.args[1] for c in mock_report.call_args_list if c.kwargs["run_id"] == "orphan-0")
+        assert reported == {("orphan", "error"), ("run-pre", "interrupted")}
+        error_outcome = next(c.args[1] for c in mock_report.call_args_list if c.kwargs["run_id"] == "orphan")
         assert error_outcome.error == {"error": "Error", "message": "Orphaned by server restart"}
 
     @pytest.mark.asyncio
-    async def test_start_records_the_start_time_and_the_recovery_outcome(self) -> None:
-        executor = LocalExecutor()
-        with patch.object(executor, "_recover_orphaned_queue", new_callable=AsyncMock, return_value=False) as recover:
-            await executor.start()
-            try:
-                assert executor._started_at is not None and executor._started_at.tzinfo is UTC
-                assert executor._orphans_recovered is False  # the sweep will retry
-                recover.assert_awaited_once()
-                assert not executor._sweep_task.done()
-            finally:
-                executor._sweep_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await executor._sweep_task
-
-    @pytest.mark.asyncio
-    async def test_thread_failure_reports_unrecovered(self) -> None:
-        # The scan succeeded but a thread's recovery failed: the pass does not count as done.
-        executor = LocalExecutor()
-        session = AsyncMock()
-        calls = {"n": 0}
-
-        async def _exec(stmt: object, *a: object, **k: object) -> MagicMock:
-            calls["n"] += 1
-            if calls["n"] == 1:
-                scan = MagicMock()
-                scan.all.return_value = [("t1",)]
-                return scan
-            raise SQLAlchemyError("lock timeout")
-
-        session.execute = _exec
-        session.commit = AsyncMock()
-
-        with (
-            patch("aegra_api.services.local_executor._get_session_maker", return_value=self._maker(session)),
-            patch.object(executor, "dispatch_next_for_thread", new_callable=AsyncMock) as mock_dispatch,
-        ):
-            assert await executor._recover_orphaned_queue() is False
-
-        mock_dispatch.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_scan_failure_reports_unrecovered(self) -> None:
-        # start() records the result so the periodic sweep knows to retry.
-        executor = LocalExecutor()
-        session = AsyncMock()
-        session.execute = AsyncMock(side_effect=SQLAlchemyError("db down"))
-
-        with patch(
-            "aegra_api.services.local_executor._get_session_maker",
-            return_value=TestRecoverOrphanedQueue._maker(session),
-        ):
-            assert await executor._recover_orphaned_queue() is False
-
-    @pytest.mark.asyncio
-    async def test_successful_pass_reports_recovered(self) -> None:
-        executor = LocalExecutor()
-        session = AsyncMock()
-        empty = MagicMock()
-        empty.all.return_value = []
-        session.execute = AsyncMock(return_value=empty)
-
-        with patch(
-            "aegra_api.services.local_executor._get_session_maker",
-            return_value=TestRecoverOrphanedQueue._maker(session),
-        ):
-            assert await executor._recover_orphaned_queue() is True
-
-    @pytest.mark.asyncio
-    async def test_retry_spares_runs_of_this_process(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_runs_of_this_process_are_spared(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # A retry runs while this process has its own runs: only rows last written before it
         # started, and with no task here, count as orphans.
         executor = LocalExecutor()
@@ -399,142 +324,115 @@ class TestRecoverOrphanedQueue:
         live = MagicMock()
         live.done.return_value = False
         monkeypatch.setitem(active_runs, "run-live", live)
-        session = AsyncMock()
         statements: list[Any] = []
-        session.execute = self._recording_execute(statements, preempted=[], orphan_rowcount=1)
-        session.commit = AsyncMock()
+        session = self._recording_session(statements, preempted=[], errored=[])
 
-        with (
-            patch("aegra_api.services.local_executor._get_session_maker", return_value=self._maker(session)),
-            patch.object(executor, "dispatch_next_for_thread", new_callable=AsyncMock),
-        ):
-            assert await executor._recover_orphaned_queue() is True
+        with patch("aegra_api.services.local_executor._get_session_maker", return_value=_maker(session)):
+            assert await executor._recover_orphans() is True
 
-        errored = [
-            s
-            for s in statements
-            if str(s).startswith("UPDATE runs ") and "'error'" in str(s.compile(compile_kwargs={"literal_binds": True}))
-        ]
-        assert len(errored) == 1
-        sql = str(errored[0].compile(compile_kwargs={"literal_binds": True}))
-        assert "runs.updated_at < '2026-10-27 00:00:00+00:00'" in sql
-        assert "runs.run_id NOT IN ('run-live')" in sql
-        # The same filters guard the scan (plus parked runs) and the stamped-orphan UPDATE.
-        scan = str(statements[0].compile(compile_kwargs={"literal_binds": True}))
-        assert "runs.updated_at < '2026-10-27 00:00:00+00:00'" in scan and "NOT IN ('run-live')" in scan
-        assert "runs.status = 'queued'" in scan
-        stamped = [
-            s
-            for s in statements
-            if str(s).startswith("UPDATE runs ")
-            and "'interrupted'" in str(s.compile(compile_kwargs={"literal_binds": True}))
-        ]
-        assert len(stamped) == 1 and "NOT IN ('run-live')" in str(
-            stamped[0].compile(compile_kwargs={"literal_binds": True})
-        )
-        # The thread row is locked before any run row, the order the admission gate uses.
-        first_lock = next(i for i, s in enumerate(statements) if "FOR UPDATE" in str(s))
-        first_run_update = next(i for i, s in enumerate(statements) if str(s).startswith("UPDATE runs "))
-        assert "FROM thread" in str(statements[first_lock]) and first_lock < first_run_update
+        run_updates = [self._sql(s) for s in statements if str(s).startswith("UPDATE runs ")]
+        assert len(run_updates) == 2  # stamped ones end interrupted, the rest in error
+        for sql in run_updates:
+            assert "runs.updated_at < '2026-10-27 00:00:00+00:00'" in sql
+            assert "runs.run_id NOT IN ('run-live')" in sql
 
     @pytest.mark.asyncio
-    async def test_queued_only_thread_status_untouched(self) -> None:
-        # A thread with only parked (queued) runs has no orphan to error; its status —
-        # possibly a HITL 'interrupted' pause — must not be overwritten by recovery.
-        statements, mock_dispatch = await self._recover(preempted=[], orphan_rowcount=0)
-
-        assert not self._thread_updates(statements)
-        mock_dispatch.assert_awaited_once_with("t1")  # queued run still gets promoted
-
-    @pytest.mark.asyncio
-    async def test_noop_when_no_affected_threads(self) -> None:
+    async def test_failure_reports_unrecovered(self) -> None:
+        # The sweep records the result and retries until a pass succeeds.
         executor = LocalExecutor()
         session = AsyncMock()
-        empty = MagicMock()
-        empty.all.return_value = []
-        session.execute = AsyncMock(return_value=empty)
+        session.execute = AsyncMock(side_effect=SQLAlchemyError("db down"))
 
-        with (
-            patch(
-                "aegra_api.services.local_executor._get_session_maker",
-                return_value=TestRecoverOrphanedQueue._maker(session),
-            ),
-            patch.object(executor, "dispatch_next_for_thread", new_callable=AsyncMock) as mock_dispatch,
-        ):
-            await executor._recover_orphaned_queue()
-
-        mock_dispatch.assert_not_awaited()
+        with patch("aegra_api.services.local_executor._get_session_maker", return_value=_maker(session)):
+            assert await executor._recover_orphans() is False
 
 
-class TestStrandedQueueSweep:
-    """Dev periodic stranded-queue recovery must survive a bad row (mirrors the prod reaper)."""
+class TestSweep:
+    """The dev-mode recovery pass, run at start and then periodically (mirrors the prod reaper)."""
 
     @pytest.fixture(autouse=True)
     def _no_overdue_preemptions(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # The sweep first ends pre-empted runs past their timeout (tested in test_run_status).
+        # Ending pre-empted runs past their timeout is tested in test_run_status.
         monkeypatch.setattr(
             "aegra_api.services.local_executor.finalize_overdue_preemptions", AsyncMock(return_value=[])
         )
+        monkeypatch.setattr("aegra_api.services.local_executor._get_session_maker", lambda: _maker(AsyncMock()))
 
     @pytest.mark.asyncio
-    async def test_failed_startup_recovery_is_retried_until_it_succeeds(self) -> None:
+    async def test_start_records_the_start_time_and_sweeps_once(self) -> None:
+        executor = LocalExecutor()
+        with (
+            patch.object(executor, "_recover_orphans", new_callable=AsyncMock, return_value=False) as recover,
+            patch.object(executor, "recover_stranded_queues", new_callable=AsyncMock) as stranded,
+        ):
+            await executor.start()
+            try:
+                assert executor._started_at is not None and executor._started_at.tzinfo is UTC
+                assert executor._orphans_recovered is False  # the next sweep retries
+                recover.assert_awaited_once()
+                stranded.assert_awaited_once()  # queues orphaned with the previous process start again
+                assert not executor._sweep_task.done()
+            finally:
+                executor._sweep_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await executor._sweep_task
+
+    @pytest.mark.asyncio
+    async def test_failed_orphan_recovery_is_retried_until_it_succeeds(self) -> None:
         executor = LocalExecutor()
         executor._orphans_recovered = False
 
         with (
-            patch.object(
-                executor, "_recover_orphaned_queue", new_callable=AsyncMock, side_effect=[False, True]
-            ) as recover,
-            patch.object(executor, "_sweep_stranded_queues", new_callable=AsyncMock) as sweep,
+            patch.object(executor, "_recover_orphans", new_callable=AsyncMock, side_effect=[False, True]) as recover,
+            patch.object(executor, "recover_stranded_queues", new_callable=AsyncMock) as stranded,
         ):
-            await executor._sweep_once()
+            await executor._sweep()
             assert executor._orphans_recovered is False
-            await executor._sweep_once()
+            await executor._sweep()
             assert executor._orphans_recovered is True
-            await executor._sweep_once()  # recovered: not attempted again
+            await executor._sweep()  # recovered: not attempted again
 
         assert recover.await_count == 2
-        assert sweep.await_count == 3
+        assert stranded.await_count == 3
 
     @pytest.mark.asyncio
     async def test_overdue_local_task_is_cancelled(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The sweep ended the run's row; the in-process task that ignored its cancel is told again.
         executor = LocalExecutor()
-        session = AsyncMock()
-        threads = MagicMock()
-        threads.all.return_value = []
-        session.execute = AsyncMock(return_value=threads)
         task = MagicMock()
         task.done.return_value = False
         monkeypatch.setitem(active_runs, "run-overdue", task)
         monkeypatch.setattr(
-            "aegra_api.services.local_executor.finalize_overdue_preemptions",
-            AsyncMock(return_value=[("run-overdue", "t1")]),
+            "aegra_api.services.local_executor.finalize_overdue_preemptions", AsyncMock(return_value=["run-overdue"])
         )
 
-        with patch(
-            "aegra_api.services.local_executor._get_session_maker",
-            return_value=TestRecoverOrphanedQueue._maker(session),
-        ):
-            await executor._sweep_stranded_queues()
+        with patch.object(executor, "recover_stranded_queues", new_callable=AsyncMock):
+            await executor._sweep()
 
         task.cancel.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_sweep_survives_non_sqlalchemy_error(self) -> None:
-        # A corrupt-params queued row makes dispatch raise ValueError (not SQLAlchemyError);
-        # per-thread isolation must keep the sweep alive and still attempt the other threads.
+    async def test_a_failing_pass_does_not_raise(self) -> None:
+        # Neither startup nor the periodic loop may die on it.
+        executor = LocalExecutor()
+        with patch.object(
+            executor, "recover_stranded_queues", new_callable=AsyncMock, side_effect=ValueError("corrupt row")
+        ):
+            await executor._sweep()
+
+
+class TestRecoverStrandedQueues:
+    """The stranded-queue scan both executors' recovery sweeps share."""
+
+    @pytest.mark.asyncio
+    async def test_one_bad_thread_does_not_stop_the_others(self) -> None:
+        # A corrupt-params queued row makes dispatch raise ValueError (not SQLAlchemyError).
         executor = LocalExecutor()
         session = AsyncMock()
-        threads = MagicMock()
-        threads.all.return_value = [("t1",), ("t2",)]
-        session.execute = AsyncMock(return_value=threads)
+        session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=["t1", "t2"])))
 
         with (
-            patch(
-                "aegra_api.services.local_executor._get_session_maker",
-                return_value=TestRecoverOrphanedQueue._maker(session),
-            ),
+            patch("aegra_api.services.base_executor._get_session_maker", return_value=_maker(session)),
             patch.object(
                 executor,
                 "dispatch_next_for_thread",
@@ -542,6 +440,6 @@ class TestStrandedQueueSweep:
                 side_effect=ValueError("corrupt execution_params"),
             ) as mock_dispatch,
         ):
-            await executor._sweep_stranded_queues()  # must NOT raise
+            assert await executor.recover_stranded_queues() == ["t1", "t2"]  # must NOT raise
 
-        assert mock_dispatch.await_count == 2  # both threads attempted despite the first raising
+        assert mock_dispatch.await_count == 2

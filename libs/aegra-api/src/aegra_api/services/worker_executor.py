@@ -41,17 +41,14 @@ from aegra_api.services.run_status import (
     end_preempted_runs,
     finalize_run,
     interrupt_requested_expr,
-    report_ended,
-    settle_threads_of,
-    with_thread_status,
+    is_run_finished,
+    settle_ended_runs,
 )
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_run
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
 
-# Terminal run states (kept local to avoid circular import with run_waiters -> executor)
-_TERMINAL_STATUSES = frozenset({"success", "error", "interrupted"})
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -143,7 +140,7 @@ class WorkerExecutor(BaseExecutor):
                 pass
 
             poll_count += 1
-            if poll_count % 2 == 0 and await _is_run_terminal(run_id):
+            if poll_count % 2 == 0 and await is_run_finished(run_id):
                 return
 
             await asyncio.sleep(2.0)
@@ -546,10 +543,8 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
         reset_ids = [row[0] for row in result.fetchall()]
         await session.commit()
         if preempted_rows:
-            report_ended(preempted_rows, RunOutcome(status="interrupted"))
             logger.info("Drained pre-empted runs end interrupted", run_ids=[row.run_id for row in preempted_rows])
-            await settle_threads_of(session, with_thread_status(preempted_rows, "idle"))
-            await session.commit()
+        await settle_ended_runs(session, preempted_rows, RunOutcome(status="interrupted"), thread_status="idle")
 
     if not reset_ids:
         return
@@ -655,16 +650,6 @@ async def _heartbeat_loop(
             logger.debug("Lease extended", run_id=run_id, worker=worker_name)
         except Exception:
             logger.warning("Heartbeat lease extension failed", run_id=run_id, worker=worker_name)
-
-
-async def _is_run_terminal(run_id: str) -> bool:
-    """Check if a run has reached a terminal state in the DB."""
-    maker = _get_session_maker()
-    async with maker() as session:
-        run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
-        if run_orm is None:
-            return True
-        return run_orm.status in _TERMINAL_STATUSES
 
 
 def _restore_trace_context(run_id: str, job: RunJob, trace: dict[str, str]) -> None:

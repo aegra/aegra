@@ -727,7 +727,9 @@ class TestTerminalStateRaces:
             await execute_run(_make_job())
 
         mock_stream.assert_not_awaited()
-        mock_finalize.assert_not_awaited()
+        # A guarded write that only lands if the run is still active (pre-empted before it started);
+        # for a terminal run it is a no-op.
+        assert mock_finalize.await_args.kwargs["status"] == "interrupted"
 
     @pytest.mark.asyncio
     async def test_lost_finalization_race_does_not_signal_success(self) -> None:
@@ -750,17 +752,16 @@ class TestTerminalStateRaces:
 
 class TestPreemptedBeforeStart:
     @pytest.mark.asyncio
-    async def test_gate_preempted_run_skips_execution_and_finalize(self) -> None:
-        """A run whose start CAS fails must not execute or finalize (the gate owns its status),
-        but it releases attached streams and lets a parked replacement start."""
-        mock_finalize = AsyncMock()
-        mock_dispatch = AsyncMock()
+    async def test_run_that_cannot_start_is_ended_by_its_own_finalize(self) -> None:
+        """A run whose start CAS fails never executes. Pre-empted between its claim and its start, it is
+        still active and nobody else ends it: its finalize does (a no-op if the run is already terminal),
+        which frees the thread and promotes the parked replacement."""
+        mock_finalize = AsyncMock(return_value=True)
 
         with (
             patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=False)),
             patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock) as mock_stream,
             patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
-            patch("aegra_api.services.run_executor.dispatch_next_queued_run", mock_dispatch),
             patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
             patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_done,
         ):
@@ -770,10 +771,11 @@ class TestPreemptedBeforeStart:
             await execute_run(_make_job())
 
         mock_stream.assert_not_awaited()  # graph never runs
-        mock_finalize.assert_not_awaited()  # gate owns the terminal status
+        mock_finalize.assert_awaited_once()
+        assert mock_finalize.await_args.kwargs["status"] == "interrupted"
+        assert mock_finalize.await_args.kwargs["thread_status"] == "idle"
         mock_streaming.signal_run_cancelled.assert_awaited_once()  # SSE clients released
         mock_done.assert_awaited_once()  # join/wait waiters released
-        mock_dispatch.assert_awaited_once()  # the run parked behind it may start now
 
 
 class TestFinalizeSurvivesCancellation:
@@ -972,10 +974,21 @@ class TestExecuteRunWebhook:
         assert self._outcome(mock_notify, job).status == "error"
 
     async def test_run_that_never_started_is_not_reported(self) -> None:
-        mock_notify, finalize, _job = await self._execute(_stream_filling({}), start=AsyncMock(return_value=False))
+        # Already ended by someone else: the finalize loses its CAS, and that actor reports the run.
+        mock_notify, finalize, _job = await self._execute(
+            _stream_filling({}), start=AsyncMock(return_value=False), finalize=AsyncMock(return_value=False)
+        )
 
-        finalize.assert_not_awaited()
+        finalize.assert_awaited_once()
         mock_notify.assert_not_called()
+
+    async def test_run_pre_empted_before_it_started_is_reported_interrupted_once(self) -> None:
+        # Still active when its start CAS refused it: its own finalize ends it and reports it.
+        mock_notify, _finalize, job = await self._execute(_stream_filling({}), start=AsyncMock(return_value=False))
+
+        outcome = self._outcome(mock_notify, job)
+        assert outcome.status == "interrupted"
+        assert outcome.run_started_at is None
 
     async def test_cancel_committed_elsewhere_is_reported_with_the_streamed_values_and_start_time(self) -> None:
         # The other actor's update won, so this finalize loses; the webhook still carries what the run produced.

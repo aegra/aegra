@@ -36,6 +36,7 @@ from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_status import (
     ACTIVE_RUN_STATES,
+    OPEN_RUN_STATES,
     QUEUED_RUN_STATE,
     EndedRun,
     ended_run_of,
@@ -67,8 +68,8 @@ _RESUME_SETTLE_INTERVAL_SECONDS = 0.1
 async def _validate_resume_command(
     session: AsyncSession, thread_id: str, command: dict[str, Any] | None, user: User
 ) -> None:
-    """Validate input against the thread's pause state: ``resume`` needs a paused thread and a
-    non-``None`` payload; plain input on a paused thread would consume the pending interrupt."""
+    """Validate input against the thread's pause state: ``resume`` needs a paused thread; plain input on
+    a paused thread would consume the pending interrupt."""
     if command is not None:
         # Reject a malformed command shape up front (e.g. {'goto': [0]}) so it can't bypass the
         # gate and crash to 'error' mid-run — which on a paused thread would corrupt the HITL pause.
@@ -76,13 +77,8 @@ async def _validate_resume_command(
             map_command_to_langgraph(command)
         except (TypeError, KeyError, ValueError, AttributeError) as exc:
             raise HTTPException(status_code=422, detail=f"Invalid command: {exc}") from exc
-    # Key presence, not a non-None value: {'resume': None} must be gated as a resume
-    # attempt too, or it slips through and errors out mid-run on whatever thread it hits.
-    resume_shaped = command is not None and "resume" in command
-    # Truthiness matches LangGraph's map_command: an empty update/goto produces no writes and
-    # would crash a paused thread to 'error', so it must fall through to the gate below.
-    state_op = bool(command and (command.get("update") or command.get("goto")))
-    if command is not None and not resume_shaped and state_op:
+    resume_shaped = _is_resume(command)
+    if not resume_shaped and _is_state_op(command):
         # A deliberate update/goto manipulates state directly and is allowed on a paused thread;
         # safe only while LangGraph ignores unknown goto targets instead of raising mid-run.
         return
@@ -274,23 +270,23 @@ def _resolve_checkpoint(request: RunCreate) -> dict[str, Any] | None:
     return {"checkpoint_id": str(request.checkpoint_id), **(request.checkpoint or {})}
 
 
-def _command_may_run_on_pause(command: dict[str, Any] | None) -> bool:
-    """A resume, or a deliberate update/goto (same truthiness as ``_validate_resume_command``),
-    may run on a paused thread; plain input may not under the ``reject`` policy."""
-    if command is None:
-        return False
-    return "resume" in command or bool(command.get("update") or command.get("goto"))
+def _is_resume(command: dict[str, Any] | None) -> bool:
+    """Key presence, not a non-None value: {'resume': None} must be gated as a resume attempt too, or it
+    slips through and errors out mid-run on whatever thread it hits."""
+    return command is not None and "resume" in command
+
+
+def _is_state_op(command: dict[str, Any] | None) -> bool:
+    """A deliberate update/goto, with LangGraph's truthiness: an empty one produces no writes and would
+    crash a paused thread to 'error', so it does not count."""
+    return bool(command and (command.get("update") or command.get("goto")))
 
 
 def _is_resume_run(run: RunORM) -> bool:
     """Whether a run row was created to resume a HITL interrupt (command bears a resume key)."""
     params = run.execution_params or {}
     command = (params.get("execution") or {}).get("command")
-    return isinstance(command, dict) and "resume" in command
-
-
-# A run holds (or is queued for) its thread while in one of these states.
-_ACTIVE_RUN_STATUSES = (*ACTIVE_RUN_STATES, QUEUED_RUN_STATE)
+    return isinstance(command, dict) and _is_resume(command)
 
 
 async def _apply_multitask_strategy(
@@ -329,7 +325,7 @@ async def _apply_multitask_strategy(
             .where(
                 RunORM.thread_id == thread_id,
                 RunORM.user_id == user.identity,
-                RunORM.status.in_(_ACTIVE_RUN_STATUSES),
+                RunORM.status.in_(OPEN_RUN_STATES),
             )
             .order_by(RunORM.created_at.asc())
             .with_for_update()
@@ -360,12 +356,8 @@ async def _apply_multitask_strategy(
     for run in active:
         cancel_ids.append(run.run_id)
         if run.status == QUEUED_RUN_STATE:
-            # Parked behind the active run with no task/broker to cancel: drop it from
-            # the queue so it does not execute after the new run (stale double-text).
-            run.status = "interrupted"
-            run.updated_at = now
-            if ended is not None:
-                ended.append(ended_run_of(run))
+            # Parked behind the active run: drop it so it does not execute after the new run.
+            _end_locked_run(run, now, ended)
             continue
         if _is_resume_run(run):
             # Cancelling an in-flight resume and running fresh input would land the new
@@ -388,13 +380,19 @@ async def _apply_multitask_strategy(
             continue
         # Never started (its start CAS fails once this commits) or no task and no worker claim:
         # nothing can still write for it, so it is interrupted here and nobody waits for it.
-        run.status = "interrupted"
-        run.claimed_by = None
-        run.lease_expires_at = None
-        run.updated_at = now
-        if ended is not None:
-            ended.append(ended_run_of(run))
+        _end_locked_run(run, now, ended)
     return not wait_for_running, cancel_ids, rollback_target
+
+
+def _end_locked_run(run: RunORM, now: datetime, ended: list[EndedRun] | None) -> None:
+    """The gate's terminal write, on a row it holds ``FOR UPDATE``: the run ends ``interrupted`` with
+    any claim dropped (as ``end_runs`` writes it), and is reported once the gate commits."""
+    run.status = "interrupted"
+    run.claimed_by = None
+    run.lease_expires_at = None
+    run.updated_at = now
+    if ended is not None:
+        ended.append(ended_run_of(run))
 
 
 _DURABILITY_ADAPTER: TypeAdapter[Durability] = TypeAdapter(Durability)
@@ -553,7 +551,7 @@ async def _prepare_run(
     # Resolve double-texting: run now, queue behind the active run, reject, or
     # interrupt/rollback the active run. None defaults to enqueue.
     strategy = request.multitask_strategy or MULTITASK_DEFAULT
-    is_resume = request.command is not None and "resume" in request.command
+    is_resume = _is_resume(request.command)
     ended_by_gate: list[EndedRun] = []
     should_run, cancel_ids, rollback_target = await _apply_multitask_strategy(
         session,
@@ -561,7 +559,7 @@ async def _prepare_run(
         strategy,
         user,
         is_resume=is_resume,
-        may_run_on_pause=_command_may_run_on_pause(request.command),
+        may_run_on_pause=is_resume or _is_state_op(request.command),
         ended=ended_by_gate,
     )
     run_status = initial_status if should_run else "queued"

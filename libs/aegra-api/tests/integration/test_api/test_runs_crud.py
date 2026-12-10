@@ -412,7 +412,7 @@ class TestCancelConcurrentDelete:
 
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
-            patch("aegra_api.api.runs.cancel_queued_run", new_callable=AsyncMock, return_value=False),
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
             patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as reconcile,
         ):
             mock_streaming.cancel_run = AsyncMock()
@@ -570,6 +570,21 @@ class TestCancelRuns:
             assert resp.status_code == 204
             assert mock_streaming.interrupt_run.await_count == 2
             assert mock_streaming.signal_run_cancelled.await_count == 2
+
+    def test_cancel_runs_drops_parked_runs_before_cancelling_the_active_one(self) -> None:
+        # Otherwise the active run, ending first, would promote a parked one only for it to be cancelled.
+        runs = [_run_row(run_id="run-active", status="running"), _run_row(run_id="run-parked", status="queued")]
+        client = self._app_with_runs(runs)
+        order: list[str] = []
+
+        async def _interrupt(_session: Any, run_orm: Any, _action: str) -> None:
+            order.append(run_orm.run_id)
+
+        with patch("aegra_api.api.runs._request_run_interruption", side_effect=_interrupt):
+            resp = client.post("/runs/cancel", json={"status": "all"})
+
+        assert resp.status_code == 204
+        assert order == ["run-parked", "run-active"]
 
     def test_cancel_runs_by_ids_skips_finished_runs(self) -> None:
         runs = [_run_row(run_id="run-a", status="running"), _run_row(run_id="run-b", status="success")]
@@ -744,25 +759,25 @@ class TestDeleteRun:
 
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
-            patch("aegra_api.api.runs.cancel_queued_run", new_callable=AsyncMock, return_value=True) as mock_drop,
+            patch(
+                "aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=["test-run-123"]
+            ) as mock_drop,
             patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as mock_reconcile,
             patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
         ):
             mock_streaming.cancel_run = AsyncMock()
-            mock_streaming.signal_run_cancelled = AsyncMock()
             override_session_dependency(app, Session)
             client = make_client(app)
             resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
 
         assert resp.status_code == 204
         mock_drop.assert_awaited_once()
-        assert mock_drop.await_args.args[1:] == ("test-run-123", "test-thread-123")
+        assert mock_drop.await_args.args[1] == "test-thread-123"
+        assert mock_drop.await_args.kwargs["run_id"] == "test-run-123"
         mock_streaming.cancel_run.assert_not_awaited()  # queued run has no task to cancel
         mock_reconcile.assert_not_awaited()
-        mock_streaming.signal_run_cancelled.assert_awaited_once_with("test-run-123")  # attached streams close
         assert any("DELETE FROM runs" in stmt for stmt in executed)  # row actually removed
-        # Whatever was parked behind the deleted run may start now.
-        mock_dispatch.assert_awaited_with("test-thread-123")
+        mock_dispatch.assert_not_awaited()  # a parked run never held the thread, so it frees nothing
 
     def test_delete_run_force_queued_run_promoted_meanwhile_is_cancelled_not_deleted(self) -> None:
         """A run read as queued but promoted before the drop is cancelled like an active run and,
@@ -791,7 +806,7 @@ class TestDeleteRun:
 
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
-            patch("aegra_api.api.runs.cancel_queued_run", new_callable=AsyncMock, return_value=False),
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
             patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=False),
             patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
             # the run never settles in this scenario; do not sit out the 10s wait window

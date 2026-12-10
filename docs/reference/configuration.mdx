@@ -374,7 +374,7 @@ Configure the POST Aegra sends when a run with `webhook` set finishes. The keys 
       "allowed_ports": [443],
       "max_url_length": 2048,
       "disable_loopback": true,
-      "disable_private_ips": false
+      "disable_private_ips": true
     },
     "allowed_fields": ["run_id", "thread_id", "status", "values", "error"]
   }
@@ -390,7 +390,7 @@ Configure the POST Aegra sends when a run with `webhook` set finishes. The keys 
 | `url.allowed_ports` | `list[int]` | `[]` (any port) | Allowed ports; a URL without one uses 443 or 80 |
 | `url.max_url_length` | `integer` | `2048` (`4096` without a `url` block) | Longest accepted webhook URL |
 | `url.disable_loopback` | `bool` | `true` | Block `localhost`, `host.docker.internal`, and loopback addresses |
-| `url.disable_private_ips` | `bool` | `false` | Block private (RFC 1918, `100.64.0.0/10`, `fc00::/7`) addresses |
+| `url.disable_private_ips` | `bool` | `true` | Block private (RFC 1918, `100.64.0.0/10`, `fc00::/7`) addresses |
 | `allowed_fields` | `list[str]` | all fields | Top-level payload keys to send |
 
 The policy applies when a run or cron is created (a violation returns `422`) and again before every call. A header that references an unset variable, an unknown key, or an invalid value stops the server at startup. See [webhooks](/guides/webhooks) for the payload, retries, and the addresses that are always blocked.

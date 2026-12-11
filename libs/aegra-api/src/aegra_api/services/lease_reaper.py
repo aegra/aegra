@@ -3,7 +3,7 @@
 Periodically scans the runs table for rows where
 ``status='running' AND lease_expires_at < now()``. It atomically either
 returns them to ``pending`` or marks their retry budget exhausted, then
-re-enqueues only retryable run IDs.
+re-enqueues only retryable run IDs, and re-dispatches stranded queued runs.
 """
 
 import asyncio
@@ -17,10 +17,15 @@ from sqlalchemy import select, update
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
-from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
-from aegra_api.services.run_status import set_thread_status_if_no_active_runs
-from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
+from aegra_api.services.executor import executor
+from aegra_api.services.run_status import (
+    EndedRun,
+    finalize_overdue_preemptions,
+    interrupt_requested,
+    settle_ended_runs,
+)
+from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -64,11 +69,8 @@ class LeaseReaper:
                 logger.exception("Error in lease reaper")
 
     async def _reap(self) -> None:
-        """Find crashed workers and stuck pending runs, recover them."""
+        """Find crashed workers, stuck pending runs and stranded queues, recover them."""
         crashed, stuck_pending = await self._find_recoverable()
-
-        if not crashed and not stuck_pending:
-            return
 
         if crashed:
             logger.warning("Reaping crashed worker runs", count=len(crashed), run_ids=crashed)
@@ -87,11 +89,29 @@ class LeaseReaper:
                 pushed = await self._reenqueue(lost)
                 REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(len(pushed))
 
+        overdue = await self._finalize_overdue_preemptions()
+        if overdue:
+            REAPER_RECOVERED_RUNS.labels(outcome="preempt_timeout").inc(len(overdue))
+
+        # Last, so a thread freed just above has its queue promoted this cycle, not the next.
+        stranded_queued = await executor.recover_stranded_queues()
+
+        if not crashed and not stuck_pending and not stranded_queued and not overdue:
+            return
+
         logger.info(
             "Lease recovery complete",
             crashed_recovered=len(crashed),
             stuck_reenqueued=len(lost),
+            stranded_dispatched=len(stranded_queued),
+            preempted_timed_out=len(overdue),
         )
+
+    @staticmethod
+    async def _finalize_overdue_preemptions() -> list[str]:
+        maker = _get_session_maker()
+        async with maker() as session:
+            return await finalize_overdue_preemptions(session)
 
     @staticmethod
     async def _find_recoverable() -> tuple[list[str], list[str]]:
@@ -116,7 +136,9 @@ class LeaseReaper:
                 select(RunORM.run_id).where(
                     RunORM.status == "pending",
                     RunORM.claimed_by.is_(None),
-                    RunORM.created_at < now - timedelta(seconds=settings.worker.STUCK_PENDING_THRESHOLD_SECONDS),
+                    # updated_at, not created_at: a queued run promoted to pending keeps its
+                    # original created_at, so created_at would flag fresh promotions as stuck.
+                    RunORM.updated_at < now - timedelta(seconds=settings.worker.STUCK_PENDING_THRESHOLD_SECONDS),
                 )
             )
             stuck_pending = [row[0] for row in stuck_result.fetchall()]
@@ -130,8 +152,8 @@ class LeaseReaper:
         max_retries = settings.worker.BG_JOB_MAX_RETRIES
         retryable: list[str] = []
         exhausted: list[str] = []
-        exhausted_threads_by_user: dict[str, set[str]] = {}
-        failed_jobs: list[RunJob] = []
+        preempted: list[EndedRun] = []
+        exhausted_rows: list[EndedRun] = []
 
         maker = _get_session_maker()
         async with maker() as session:
@@ -154,7 +176,8 @@ class LeaseReaper:
 
             for run_id, thread_id, user_id, execution_params, assistant_id, created_at in locked_result.fetchall():
                 params = dict(execution_params or {})
-                retry_count = params.get("_retry_count", 0) + 1
+                is_preempted = interrupt_requested(params)
+                retry_count = params.get("_retry_count", 0) + (0 if is_preempted else 1)
                 params["_retry_count"] = retry_count
 
                 values: dict[str, object] = {
@@ -164,7 +187,11 @@ class LeaseReaper:
                     "updated_at": now,
                 }
                 is_exhausted = retry_count > max_retries
-                if is_exhausted:
+                if is_preempted:
+                    # A double-text already replaced this run; its worker died before stopping it.
+                    # Retrying would run it again ahead of the replacement, so it ends here.
+                    values["status"] = "interrupted"
+                elif is_exhausted:
                     values.update(
                         status="error",
                         error_message=_MAX_RETRIES_ERROR,
@@ -186,14 +213,15 @@ class LeaseReaper:
                 if update_result.scalar_one_or_none() is None:
                     continue
 
-                if is_exhausted:
+                job = job_for_webhook(
+                    params, run_id=run_id, thread_id=thread_id, assistant_id=assistant_id, created_at=created_at
+                )
+                if is_preempted:
+                    preempted.append(EndedRun(run_id, thread_id, user_id, job))
+                    logger.info("Pre-empted run's worker died; run ends interrupted", run_id=run_id)
+                elif is_exhausted:
                     exhausted.append(run_id)
-                    exhausted_threads_by_user.setdefault(user_id, set()).add(thread_id)
-                    failed_job = job_for_webhook(
-                        params, run_id=run_id, thread_id=thread_id, assistant_id=assistant_id, created_at=created_at
-                    )
-                    if failed_job is not None:
-                        failed_jobs.append(failed_job)
+                    exhausted_rows.append(EndedRun(run_id, thread_id, user_id, job))
                     logger.error(
                         "Run exceeded max retries, marking as permanently failed",
                         run_id=run_id,
@@ -209,19 +237,18 @@ class LeaseReaper:
                         max_retries=max_retries,
                     )
 
-            for user_id, thread_ids in exhausted_threads_by_user.items():
-                await set_thread_status_if_no_active_runs(
-                    session,
-                    thread_ids,
-                    "error",
-                    user_id=user_id,
-                )
             await session.commit()
-            # This commit made the exhausted runs terminal, so their reports come from here.
-            for job in failed_jobs:
-                outcome = RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR})
-                report_run(job, outcome, run_id=job.identity.run_id)
+            # That commit ended the exhausted and pre-empted runs.
+            await settle_ended_runs(
+                session,
+                exhausted_rows,
+                RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR}),
+                thread_status="error",
+            )
+            await settle_ended_runs(session, preempted, RunOutcome(status="interrupted"), thread_status="idle")
 
+        if preempted:
+            REAPER_RECOVERED_RUNS.labels(outcome="crashed_preempted").inc(len(preempted))
         return retryable, exhausted
 
     @staticmethod

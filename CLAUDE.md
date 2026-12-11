@@ -79,8 +79,9 @@ aegra/
 ### Run Execution Architecture
 - **Production mode** (`REDIS_BROKER_ENABLED=true`): Runs are dispatched via a Redis job queue (BLPOP). Workers run as concurrent asyncio tasks inside each instance (default: 3 workers x 10 jobs = 30 concurrent runs per instance). Lease-based crash recovery with heartbeat and reaper. Execution params stored in Postgres so workers can reconstruct jobs. OpenTelemetry trace context propagates across the Redis queue boundary.
 - **Dev mode** (`aegra dev`, `REDIS_BROKER_ENABLED=false`): Runs execute as in-process asyncio tasks via `LocalExecutor`. No Redis needed. SSE uses an in-memory broker.
+- **Double-texting (`multitask_strategy`)**: the admission gate `run_preparation._apply_multitask_strategy` (thread row `FOR UPDATE`) applies `enqueue` (default; parks the run as internal `queued`, reported as `pending`), `reject` (409), `interrupt` or `rollback`. A run is ended by its executor (`run_status.finalize_run`) or by anyone else through a guarded write followed by `run_status.settle_ended_runs` (webhook, then thread). Only freeing a thread promotes its queue (`BaseExecutor.dispatch_next_for_thread`): `finalize_run`, the API after ending a run nothing can still execute, and the recovery sweeps' `recover_stranded_queues` (lease reaper in prod, `LocalExecutor` sweep in dev). A pre-empted run keeps its thread until its task exits; `MULTITASK_PREEMPT_TIMEOUT_SECONDS` bounds a task that ignores the cancel.
 - Key files: `services/executor.py` (factory), `services/local_executor.py` (dev), `services/worker_executor.py` (prod), `services/lease_reaper.py` (crash recovery), `models/run_job.py` (serialized execution params).
-- See `docs/guides/worker-architecture.mdx` for the full architecture documentation.
+- See `docs/guides/worker-architecture.mdx` for the full architecture documentation, and `docs/guides/double-texting.mdx` for multitask strategies.
 
 ## Development Rules
 

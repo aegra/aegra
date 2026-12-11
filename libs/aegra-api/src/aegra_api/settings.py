@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import parse_qsl, quote_plus, urlencode
 
 from pydantic import BeforeValidator, Field, computed_field, model_validator
@@ -382,6 +382,9 @@ class WorkerSettings(EnvBase):
     REAPER_INTERVAL_SECONDS: int = 15
     STUCK_PENDING_THRESHOLD_SECONDS: int = 120
     POSTGRES_POLL_INTERVAL_SECONDS: int = 5
+    # Without Redis only: on startup, end the runs a previous process left executing. Safe only while one
+    # instance runs, since a second instance's live runs look the same; `aegra dev` turns it on.
+    RECOVER_ORPHANED_RUNS_ON_STARTUP: bool = False
 
     @model_validator(mode="after")
     def _validate_lease_timing(self) -> "WorkerSettings":
@@ -486,6 +489,17 @@ class EventStreamingSettings(EnvBase):
     FF_V2_EVENT_STREAMING: bool = True
 
 
+class MultitaskSettings(EnvBase):
+    """Double-texting admission policy: MULTITASK_PAUSED_THREAD_POLICY decides whether fresh input on
+    a thread paused at ``interrupt()`` is rejected (409) or admitted; see docs/guides/double-texting.mdx."""
+
+    # Default matches LangGraph Platform: fresh input on a paused thread is admitted.
+    MULTITASK_PAUSED_THREAD_POLICY: Literal["reject", "admit"] = "admit"
+    # A pre-empted run whose task ignores the cancel this long is interrupted by the recovery sweeps
+    # so its thread (and the queue behind it) is not held forever; must exceed the worker heartbeat (Settings).
+    MULTITASK_PREEMPT_TIMEOUT_SECONDS: int = Field(default=60, gt=0)
+
+
 class Settings:
     """Container object that instantiates all application settings groups."""
 
@@ -497,6 +511,13 @@ class Settings:
         self.observability = ObservabilitySettings()
         self.redis = RedisSettings()
         self.worker = WorkerSettings()
+        self.multitask = MultitaskSettings()
+        if self.multitask.MULTITASK_PREEMPT_TIMEOUT_SECONDS <= self.worker.HEARTBEAT_INTERVAL_SECONDS:
+            raise ValueError(
+                f"MULTITASK_PREEMPT_TIMEOUT_SECONDS ({self.multitask.MULTITASK_PREEMPT_TIMEOUT_SECONDS}) must be "
+                f"greater than HEARTBEAT_INTERVAL_SECONDS ({self.worker.HEARTBEAT_INTERVAL_SECONDS}): the owning "
+                "worker needs a heartbeat to deliver the cancel before a pre-empted run is cut loose."
+            )
         self.cron = CronSettings()
         self.thread_ttl = ThreadTTLSettings()
         self.checkpointer = CheckpointerSettings()

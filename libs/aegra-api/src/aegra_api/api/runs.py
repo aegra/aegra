@@ -1,21 +1,22 @@
 """Run endpoints for Agent Protocol"""
 
 import asyncio
-import contextlib
 from collections.abc import AsyncGenerator, MutableMapping
 from typing import Annotated, Any
 
+import anyio
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
 from redis import RedisError
-from sqlalchemy import delete, select
+from sqlalchemy import ColumnElement, delete, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 from sse_starlette import EventSourceResponse
 
-from aegra_api.core.active_runs import active_runs
+from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible
@@ -29,7 +30,14 @@ from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
 from aegra_api.models.runs import RunListItem, RunSelectField
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
-from aegra_api.services.run_status import interrupt_run_before_delete, interrupt_unowned_run
+from aegra_api.services.run_status import (
+    ACTIVE_RUN_STATES,
+    OPEN_RUN_STATES,
+    QUEUED_RUN_STATE,
+    dispatch_next_queued_run,
+    drop_queued_runs,
+    interrupt_unowned_run,
+)
 from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.webhook_delivery import job_for_run
@@ -46,16 +54,81 @@ logger = structlog.getLogger(__name__)
 # Default stream modes for background run execution
 DEFAULT_STREAM_MODES = ["values"]
 
+# cancel?wait=1 and force-delete poll for the run to reach a terminal state: 20 x 0.5s.
+_SETTLE_ATTEMPTS = 20
+_SETTLE_INTERVAL_SECONDS = 0.5
+
+
+async def _reread_run(session: AsyncSession, run_id: str, thread_id: str, user_id: str) -> RunORM | None:
+    """Re-query one run in place: None when it was deleted meanwhile, where ``refresh()`` would 500.
+    Siblings a bulk cancel is still iterating are not expired."""
+    return await session.scalar(
+        select(RunORM)
+        .where(RunORM.run_id == str(run_id), RunORM.thread_id == thread_id, RunORM.user_id == user_id)
+        .execution_options(populate_existing=True)
+    )
+
+
+def _run_status_filter(status: str | None) -> list[ColumnElement[bool]]:
+    """``pending`` covers the internal ``queued`` state it is reported as; ``queued`` itself is not public."""
+    if status is None:
+        return []
+    if status == QUEUED_RUN_STATE:
+        raise HTTPException(status_code=422, detail="Unknown run status 'queued'; parked runs are listed as 'pending'")
+    if status == "pending":
+        return [RunORM.status.in_(("pending", QUEUED_RUN_STATE))]
+    return [RunORM.status == status]
+
+
+# A selected field the row derives instead of storing: the column it is read from.
+_SELECT_SOURCE_COLUMNS = {"multitask_strategy": "execution_params"}
+
+
+def _selected_value(row: RunORM, name: str) -> Any:
+    """A ``select`` field as the Run model reports it: a parked run is ``pending`` on the wire."""
+    value = getattr(row, name)
+    return "pending" if name == "status" and value == QUEUED_RUN_STATE else value
+
+
+async def _wait_for_run_to_settle(session: AsyncSession, run_id: str, thread_id: str, user_id: str) -> bool:
+    """Poll until the run is terminal or its row is gone. False when the window expired."""
+    for _ in range(_SETTLE_ATTEMPTS):
+        await asyncio.sleep(_SETTLE_INTERVAL_SECONDS)
+        fresh = await _reread_run(session, run_id, thread_id, user_id)
+        if fresh is None or fresh.status in TERMINAL_STATES:
+            return True
+    return False
+
 
 async def _request_run_interruption(
     session: AsyncSession,
     run_orm: RunORM,
     action: RunCancellationAction,
 ) -> None:
-    """Interrupt a run without overwriting a terminal or live-owned run."""
+    """Interrupt a run without overwriting a terminal or live-owned one: a parked (``queued``) run
+    is dropped in place, and one promoted since the caller's read is cancelled as the active run."""
     if run_orm.status in TERMINAL_STATES:
         return
 
+    if run_orm.status == QUEUED_RUN_STATE:
+        if await drop_queued_runs(session, run_orm.thread_id, user_id=run_orm.user_id, run_id=run_orm.run_id):
+            return
+        # Promoted meanwhile: fall through and cancel it like any active run.
+        promoted = await _reread_run(session, run_orm.run_id, run_orm.thread_id, run_orm.user_id)
+        if promoted is None or promoted.status in TERMINAL_STATES:
+            return
+        run_orm = promoted
+
+    if run_orm.run_id in executing_runs:
+        # Its graph executes in this process: the task writes ``interrupted`` (and sends the webhook)
+        # once it has stopped, which keeps the thread occupied until then. Only ask it to stop here.
+        if action == "interrupt":
+            await streaming_service.interrupt_run(run_orm.run_id)
+        else:
+            await streaming_service.cancel_run(run_orm.run_id)
+        return
+
+    claimed_by = run_orm.claimed_by
     reconciled = await interrupt_unowned_run(
         session,
         run_orm.run_id,
@@ -77,10 +150,14 @@ async def _request_run_interruption(
             # Database reconciliation has already committed. A broker outage
             # must not turn the successful interruption into an API error.
             logger.exception("Failed to signal reconciled run interruption", run_id=run_orm.run_id)
+        # A run never claimed by a worker has no task left anywhere. A claimed one whose lease
+        # merely expired may still be executing; its exit is what promotes the queue.
+        if claimed_by is None:
+            await dispatch_next_queued_run(run_orm.thread_id)
         return
 
-    await session.refresh(run_orm)
-    if run_orm.status in TERMINAL_STATES:
+    current = await _reread_run(session, run_orm.run_id, run_orm.thread_id, run_orm.user_id)
+    if current is None or current.status in TERMINAL_STATES:
         return
 
     if action == "interrupt":
@@ -152,6 +229,19 @@ async def create_and_stream_run(
     cancel_on_disconnect = (request.on_disconnect or "cancel").lower() == "cancel"
 
     async def _cancel_on_client_close(_msg: MutableMapping[str, Any]) -> None:
+        # A parked (queued) run has no task for the broker to cancel, so drop it in the database;
+        # kept separate from the broker step so a failure in one cannot skip the other.
+        try:
+            # sse-starlette's anyio cancel punches through asyncio.shield (#530): shield the
+            # checkout so a disconnect mid-query cannot leak the pooled connection.
+            with anyio.CancelScope(shield=True):
+                async with _get_session_maker()() as drop_session:
+                    dropped = await drop_queued_runs(drop_session, thread_id, user_id=user.identity, run_id=run_id)
+        except SQLAlchemyError:
+            dropped = []
+            logger.exception("Failed to drop queued run on client disconnect", run_id=run_id)
+        if dropped:
+            return
         try:
             await broker_manager.request_cancel(run_id, "cancel")
         except (RedisError, OSError):
@@ -218,7 +308,9 @@ async def list_runs(
     limit: int = Query(10, ge=1, description="Maximum number of runs to return"),
     offset: int = Query(0, ge=0, description="Number of runs to skip for pagination"),
     status: str | None = Query(
-        None, description="Filter by run status (e.g. pending, running, success, error, interrupted)"
+        None,
+        description="Filter by run status (pending, running, success, error, timeout, interrupted). "
+        "`pending` includes runs queued behind another run on the thread.",
     ),
     fields: Annotated[
         list[RunSelectField] | None,
@@ -241,7 +333,7 @@ async def list_runs(
         .where(
             RunORM.thread_id == thread_id,
             RunORM.user_id == user.identity,
-            *([RunORM.status == status] if status else []),
+            *_run_status_filter(status),
         )
         .limit(limit)
         .offset(offset)
@@ -250,13 +342,13 @@ async def list_runs(
     names = list(dict.fromkeys(fields)) if fields else None
     if names:
         # Unselected columns stay out of the query: one run's output can be the whole thread history.
-        stmt = stmt.options(load_only(*(getattr(RunORM, name) for name in names)))
+        stmt = stmt.options(load_only(*(getattr(RunORM, _SELECT_SOURCE_COLUMNS.get(name, name)) for name in names)))
     logger.info(f"[list_runs] querying DB thread_id={thread_id} user={user.identity}")
     result = await session.scalars(stmt)
     rows = result.all()
     logger.info(f"[list_runs] total={len(rows)} user={user.identity} thread_id={thread_id}")
     if names:
-        return JSONResponse(jsonable_encoder([{name: getattr(row, name) for name in names} for row in rows]))
+        return JSONResponse(jsonable_encoder([{name: _selected_value(row, name) for name in names} for row in rows]))
     return [Run.model_validate(r) for r in rows]
 
 
@@ -526,18 +618,15 @@ async def cancel_run_endpoint(
     logger.info(f"[cancel_run] request {action} run_id={run_id} user={user.identity} thread_id={thread_id}")
     await _request_run_interruption(session, run_orm, action)
 
-    # Optionally wait for the run to settle
+    # Optionally wait for the run to settle (bounded, ~10s)
     if wait:
-        # Poll DB until the run reaches a terminal state (or 10s timeout).
-        for _ in range(20):
-            await asyncio.sleep(0.5)
-            session.expire_all()  # sync method, clears cache
-            fresh = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
-            if fresh and fresh.status in TERMINAL_STATES:
-                break
+        await _wait_for_run_to_settle(session, run_id, thread_id, user.identity)
 
-    await session.refresh(run_orm)
-    return Run.model_validate(run_orm)
+    fresh = await _reread_run(session, run_id, thread_id, user.identity)
+    if fresh is None:
+        # Deleted while the cancel was in flight: the cancellation landed, the run is gone.
+        raise HTTPException(404, f"Run '{run_id}' not found")
+    return Run.model_validate(fresh)
 
 
 @router.post("/runs/cancel", status_code=204, responses={**NOT_FOUND})
@@ -560,8 +649,13 @@ async def cancel_runs(
     """
     stmt = select(RunORM).where(RunORM.user_id == user.identity)
     if request.status is not None:
-        active = ["pending", "running"] if request.status == "all" else [request.status]
-        stmt = stmt.where(RunORM.status.in_(active))
+        # Runs parked behind another (internal queued) are reported as pending, so a
+        # client cancelling its pending runs expects them included.
+        # A parked run is reported as pending, so cancelling pending runs includes it.
+        statuses = {"all": OPEN_RUN_STATES, "pending": ("pending", QUEUED_RUN_STATE)}.get(
+            request.status, (request.status,)
+        )
+        stmt = stmt.where(RunORM.status.in_(statuses))
     else:
         thread_exists = await session.scalar(
             select(ThreadORM.thread_id).where(
@@ -580,7 +674,8 @@ async def cancel_runs(
         selector=request.model_dump(exclude_none=True),
         count=len(runs),
     )
-    for run_orm in runs:
+    # Parked runs first: an active run ending earlier in the loop would promote one, only to cancel it.
+    for run_orm in sorted(runs, key=lambda run: run.status != QUEUED_RUN_STATE):
         await _request_run_interruption(session, run_orm, action)
 
 
@@ -598,9 +693,11 @@ async def delete_run(
 ) -> None:
     """Delete a run record.
 
-    If the run is active (pending or running) and `force=0`, returns 409
-    Conflict. Set `force=1` to cancel the run first (best-effort) and then
-    delete it. Returns 204 No Content on success.
+    If the run is active (pending, running or enqueued) and `force=0`, returns 409
+    Conflict. Set `force=1` to cancel the run first and then delete it; a run that has
+    not stopped within the bounded wait (~10 s of polling, after up to ~10 s on an
+    in-process task) is left in place with 409 for a retry.
+    Returns 204 No Content on success.
     """
     # Deleting a run authorizes as a thread delete (Agent Protocol has no `runs`
     # resource); @auth.on.threads.delete covers it.
@@ -619,22 +716,46 @@ async def delete_run(
         raise HTTPException(404, f"Run '{run_id}' not found")
 
     # If active and not forcing, reject deletion
-    if run_orm.status in ["pending", "running"] and not force:
+    if run_orm.status in OPEN_RUN_STATES and not force:
         raise HTTPException(
             status_code=409,
             detail="Run is active. Retry with force=1 to cancel and delete.",
         )
 
-    # If forcing and active, cancel first
-    if force and run_orm.status in ["pending", "running"]:
+    # Force: cancel first. A queued run is dropped in place, a live one is asked to stop
+    # (see _request_run_interruption).
+    if force and run_orm.status in OPEN_RUN_STATES:
         logger.info(f"[delete_run] force-cancelling active run run_id={run_id}")
-        await interrupt_run_before_delete(run_orm)
-        await streaming_service.cancel_run(run_id)
-        # Best-effort: wait for bg task to settle
+        # The row is deleted only once the run is terminal, so whoever ended it has already sent
+        # its webhook; a worker never finds the row of a run it is still executing gone.
+        await _request_run_interruption(session, run_orm, "cancel")
+        # Best-effort: wait for the local task to settle, bounded like the row poll below so a task
+        # that ignores its cancel cannot hold the request forever.
         task = active_runs.get(run_id)
         if task:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=_SETTLE_ATTEMPTS * _SETTLE_INTERVAL_SECONDS)
+            except TimeoutError:
+                logger.info(f"[delete_run] run task still executing after the bounded wait run_id={run_id}")
+            except (asyncio.CancelledError, Exception) as exc:
+                logger.debug(f"[delete_run] run task ended with {type(exc).__name__}; the row decides run_id={run_id}")
+        fresh = await _reread_run(session, run_id, thread_id, user.identity)
+        # A row deleted meanwhile needs no wait: the DELETE below matches nothing and 204
+        # stays the honest answer for "this run is gone".
+        if (
+            fresh is not None
+            and fresh.status in ACTIVE_RUN_STATES
+            and not await _wait_for_run_to_settle(session, run_id, thread_id, user.identity)
+        ):
+            # Still executing on a worker after the bounded wait: never delete a row a live worker
+            # owns or promote behind it while it may still write checkpoints. The client retries.
+            raise HTTPException(
+                status_code=409,
+                detail="Run is still executing; cancellation was requested but has not completed. "
+                "Retry the delete once the run has stopped.",
+            )
+        # Terminal now: whoever ended it (its own finalize, or the cancel above) has already freed
+        # the thread and promoted its queue, so only the row itself is left.
 
     # Delete the record
     await session.execute(

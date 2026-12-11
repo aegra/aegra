@@ -1,0 +1,95 @@
+---
+title: "Double-texting (multitask)"
+description: "Control what happens when a new run is created on a thread that already has one in progress."
+---
+
+When a client creates a run on a thread that already has an active run (a user sending a
+follow-up before the agent has finished, or two API calls racing), `multitask_strategy`
+decides what happens. The strategies follow LangGraph Platform's
+[double-texting](https://docs.langchain.com/langsmith/double-texting) model.
+
+## Strategies
+
+| Strategy | Behavior with an active run |
+|:--|:--|
+| `enqueue` *(default)* | Queue the new run; it starts when the runs ahead of it have finished. |
+| `reject` | Refuse the new run with `409 Conflict`. |
+| `interrupt` | Stop the active run (it ends `interrupted`) and start the new run once it has stopped. |
+| `rollback` | Like `interrupt`, then start the new run from the checkpoint before the stopped run, so that run's writes are reverted. |
+
+On an idle thread every strategy starts the new run right away. An unknown value is
+rejected with `422`.
+
+```python
+from langgraph_sdk import get_client
+
+client = get_client(url="http://localhost:2026")
+
+# Queue behind any active run (the default)
+await client.runs.create(thread_id, assistant_id, input={...})
+
+# Refuse if the thread is busy
+await client.runs.create(thread_id, assistant_id, input={...}, multitask_strategy="reject")
+```
+
+## How it works
+
+- **One run at a time.** Run creation checks the thread under a row lock, so two
+  concurrent requests cannot both start a run on the same thread.
+- **Queued runs are reported as `pending`.** A queued run holds no worker slot. It shows
+  as `pending` over the API (the LangGraph SDK has no `queued` status) and moves on to
+  `running` when its turn comes. Poll or stream it like any other run.
+- **`interrupt` and `rollback` wait for the stopped run to exit.** The active run is told
+  to stop at once, but it keeps the thread until its task has actually exited; only then
+  does the new run start. A stopped run cannot start again later: if its cancel message is
+  lost, the worker's heartbeat stops it, and if its worker crashes, the lease reaper ends it
+  as `interrupted` instead of retrying it. Runs queued behind the stopped run are dropped
+  (they end `interrupted`).
+- **`rollback` deletes nothing.** The new run forks from the checkpoint before the stopped
+  run. The old branch stays visible in `GET /threads/{id}/history`, while `state` returns the
+  new head. If the stopped run was the thread's first run, there is no earlier checkpoint,
+  so its input is not removed. `rollback` only applies to a run with fresh dict `input`, not
+  to a `command` or an explicit `checkpoint`.
+
+## Human-in-the-loop pauses
+
+A thread paused on a LangGraph `interrupt()` has status `interrupted`.
+
+- By default (`MULTITASK_PAUSED_THREAD_POLICY=admit`, as on LangGraph Platform), a new run
+  with fresh input is admitted: the graph starts from `__start__` and the pending interrupt
+  is discarded.
+- With `MULTITASK_PAUSED_THREAD_POLICY=reject`, fresh input is refused with `409 Conflict`
+  until a `command={"resume": ...}` run answers the pause, and queued runs wait for it too.
+  The exception is the replacement of an `interrupt`/`rollback` run whose stopped run paused
+  before it could stop: it was admitted before the pause, so it still starts.
+- A resume skips ahead of queued runs, since it is the only run that can answer the pause.
+- While a resume is executing, `interrupt` and `rollback` are refused with `409 Conflict`.
+
+## Cancelling and deleting
+
+- Cancelling a queued run (`POST .../cancel`, `POST /runs/cancel` with `status=pending` or
+  `all`, a client disconnect, or a forced delete) removes it from the queue. It ends
+  `interrupted` and the runs behind it keep their order.
+- Deleting a thread drops its queued runs before cancelling the active one.
+- A forced delete of a run that is still executing waits for it to stop, and answers `409`
+  if it has not stopped in time.
+
+## Recovery
+
+Queued runs are stored in Postgres. If a dispatch is lost, the lease reaper (worker mode)
+or a periodic sweep (dev mode, about every 30 seconds) starts the queue again. When
+`aegra dev` starts, it ends runs left executing by the previous process (`error`, or
+`interrupted` for a run that had been stopped by a double-text) and restarts their queues.
+Other deployments without Redis leave such runs `running`, since another instance may still
+be executing them; cancel them to free their threads, or set
+`RECOVER_ORPHANED_RUNS_ON_STARTUP=true` if only one instance ever runs.
+
+## Limits
+
+- **A run that ignores cancellation.** After `MULTITASK_PREEMPT_TIMEOUT_SECONDS` (default
+  60) the stopped run is marked `interrupted` and the next run starts, even if its task is
+  still executing. For as long as that task keeps running, two runs write to the thread.
+- **A worker that is late, not dead.** An expired lease does not prove the worker stopped.
+  A cancel ends such a run on the spot, so a run created right after it can start before
+  the late worker notices. Its final status write is rejected, but its checkpoint writes in
+  that window are not.

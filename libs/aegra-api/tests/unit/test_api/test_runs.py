@@ -98,6 +98,10 @@ class TestRunsEndpoints:
 
             # DB setup: first scalar = thread ownership check (None = new thread), second = assistant
             mock_session.scalar.side_effect = [None, sample_assistant]
+            # No in-flight run on the thread → multitask gate lets this run start now.
+            no_active = MagicMock()
+            no_active.all.return_value = []
+            mock_session.scalars.return_value = no_active
 
             result = await create_run(thread_id, request, mock_user, mock_session)
 
@@ -313,6 +317,49 @@ class TestRunsEndpoints:
         assert json.loads(response.body) == [
             {"status": "success", "run_id": "run-0", "created_at": "2026-11-01T00:00:00+00:00"}
         ]
+
+    @pytest.mark.asyncio
+    async def test_list_runs_with_select_reports_a_parked_run_as_pending(
+        self, mock_user: User, mock_session: AsyncMock
+    ) -> None:
+        row = RunORM(run_id="run-0", thread_id="t", assistant_id="agent", user_id=mock_user.identity, status="queued")
+        mock_result = MagicMock()
+        mock_result.all.return_value = [row]
+        mock_session.scalars.return_value = mock_result
+
+        response = await list_runs(
+            "t", limit=10, offset=0, status=None, fields=["run_id", "status"], user=mock_user, session=mock_session
+        )
+
+        # The internal park state never reaches the wire, with or without ``select``.
+        assert json.loads(response.body) == [{"run_id": "run-0", "status": "pending"}]
+
+    @pytest.mark.asyncio
+    async def test_list_runs_with_select_reads_multitask_strategy_from_its_column(
+        self, mock_user: User, mock_session: AsyncMock
+    ) -> None:
+        row = RunORM(
+            run_id="run-0",
+            thread_id="t",
+            assistant_id="agent",
+            user_id=mock_user.identity,
+            status="success",
+            execution_params={"behavior": {"multitask_strategy": "rollback"}},
+        )
+        mock_result = MagicMock()
+        mock_result.all.return_value = [row]
+        mock_session.scalars.return_value = mock_result
+
+        response = await list_runs(
+            "t", limit=10, offset=0, status=None, fields=["multitask_strategy"], user=mock_user, session=mock_session
+        )
+
+        stmt = mock_session.scalars.await_args.args[0]
+        selected = str(stmt.compile(dialect=postgresql.dialect())).split("FROM")[0]
+        # Derived from execution_params, so that column is the one loaded (plus the primary key).
+        assert "runs.execution_params" in selected
+        assert "runs.output" not in selected
+        assert json.loads(response.body) == [{"multitask_strategy": "rollback"}]
 
     def test_run_select_fields_cover_every_run_field(self) -> None:
         assert set(get_args(RunSelectField)) == set(Run.model_fields)

@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from aegra_api.api.crons import _authorize_cron_create, _trigger_first_run, update_cron
+from aegra_api.api.crons import _authorize_cron_create, _create_cron_atomic, _trigger_first_run, update_cron
 from aegra_api.models import Run, User
 from aegra_api.models.crons import CronCreate, CronUpdate
 
@@ -222,6 +222,88 @@ class TestAuthorizeCronCreate:
         assert exc_info.value.status_code == 403
         # Only crons.create and assistants.read should have run.
         assert mock_handle.await_count == 2
+
+
+class TestCreateCronAtomic:
+    @pytest.mark.asyncio
+    async def test_failed_first_run_rolls_back_before_deleting_the_cron(self) -> None:
+        # The gate's 409 leaves the thread update of the failed run setup pending on the request
+        # session (and a DB error leaves it failed): delete the committed cron on a clean session.
+        session = AsyncMock()
+        service = AsyncMock()
+        service.create_cron.return_value = SimpleNamespace(cron_id="cron-1", thread_id="t1")
+        order = Mock()
+        order.attach_mock(session.rollback, "rollback")
+        order.attach_mock(service.delete_cron, "delete_cron")
+        request = Mock(enabled=True)
+
+        with (
+            patch("aegra_api.api.crons._trigger_first_run", new_callable=AsyncMock, side_effect=RuntimeError("409")),
+            pytest.raises(RuntimeError),
+        ):
+            await _create_cron_atomic(request, User(identity="u"), service, session, thread_id="t1")
+
+        assert [c[0] for c in order.mock_calls] == ["rollback", "delete_cron"]
+        service.delete_cron.assert_awaited_once_with("cron-1", "u")
+
+    @staticmethod
+    def _session_expiring(cron: "_ExpiringCron") -> AsyncMock:
+        session = AsyncMock()
+        session.rollback.side_effect = cron.expire
+        return session
+
+    @pytest.mark.asyncio
+    async def test_failed_first_run_deletes_the_cron_the_rollback_expired(self) -> None:
+        cron = _ExpiringCron()
+        service = AsyncMock()
+        service.create_cron.return_value = cron
+        first_run_error = RuntimeError("409")
+
+        with (
+            patch("aegra_api.api.crons._trigger_first_run", new_callable=AsyncMock, side_effect=first_run_error),
+            pytest.raises(RuntimeError) as exc_info,
+        ):
+            await _create_cron_atomic(Mock(enabled=True), User(identity="u"), service, self._session_expiring(cron))
+
+        assert exc_info.value is first_run_error
+        service.delete_cron.assert_awaited_once_with("cron-1", "u")
+
+    @pytest.mark.asyncio
+    async def test_failed_cleanup_still_raises_the_first_run_error(self) -> None:
+        cron = _ExpiringCron()
+        service = AsyncMock()
+        service.create_cron.return_value = cron
+        service.delete_cron.side_effect = OSError("database is down")
+        first_run_error = RuntimeError("409")
+
+        with (
+            patch("aegra_api.api.crons._trigger_first_run", new_callable=AsyncMock, side_effect=first_run_error),
+            patch("aegra_api.api.crons.logger") as mock_logger,
+            pytest.raises(RuntimeError) as exc_info,
+        ):
+            await _create_cron_atomic(Mock(enabled=True), User(identity="u"), service, self._session_expiring(cron))
+
+        assert exc_info.value is first_run_error
+        assert mock_logger.exception.call_args.kwargs == {"cron_id": "cron-1"}
+
+
+class _ExpiringCron:
+    """Stands in for the saved ORM row: a rollback expires it, and reading it afterwards fails
+    the way an expired attribute does outside an awaited database call."""
+
+    thread_id = "t1"
+
+    def __init__(self) -> None:
+        self._expired = False
+
+    def expire(self) -> None:
+        self._expired = True
+
+    @property
+    def cron_id(self) -> str:
+        if self._expired:
+            raise AssertionError("cron.cron_id read after the session rollback expired the row")
+        return "cron-1"
 
 
 class TestUpdateCronAuthorization:

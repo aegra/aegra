@@ -20,7 +20,6 @@ from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.database import db_manager
-from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
 from aegra_api.core.orm import _get_session_maker, get_session
@@ -43,7 +42,7 @@ from aegra_api.models import (
 )
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, AgentProtocolError
 from aegra_api.models.search_limit import effective_search_limit
-from aegra_api.services.run_status import interrupt_run_before_delete
+from aegra_api.services.run_status import active_runs_after_dropping_queue, interrupt_run_before_delete
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
@@ -898,12 +897,7 @@ async def delete_thread(
     if not thread:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-    active_runs_stmt = select(RunORM).where(
-        RunORM.thread_id == thread_id,
-        RunORM.user_id == user.identity,
-        RunORM.status.in_(["pending", "running"]),
-    )
-    active_runs_list = (await session.scalars(active_runs_stmt)).all()
+    active_runs_list = await active_runs_after_dropping_queue(session, thread_id, user_id=user.identity)
 
     if active_runs_list:
         logger.info(f"Cancelling {len(active_runs_list)} active runs for thread {thread_id}")

@@ -150,6 +150,7 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 | `BLPOP_TIMEOUT_SECONDS` | `5` | Server-side block time of each job-queue `BLPOP`. Must be positive (`0` would block forever) |
 | `BLOCKING_SOCKET_TIMEOUT_SECONDS` | `15.0` | Read timeout of the dedicated Redis connections that issue `BLPOP`. Must exceed `BLPOP_TIMEOUT_SECONDS` by at least 5s, or a job popped at the end of the block can be lost. Takes precedence over a `socket_timeout` in `REDIS_URL` |
 | `WORKER_DRAIN_TIMEOUT` | `30.0` | Graceful shutdown wait time (seconds) |
+| `RECOVER_ORPHANED_RUNS_ON_STARTUP` | `false` (`true` under `aegra dev`) | Dev mode only. On startup, end runs that a previous process left executing (`error`, or `interrupted` if a double-text had stopped them) and restart their threads' queues. Turn on only when a single instance runs: during an overlapping deploy, the other instance's live runs look the same |
 
 Total capacity per instance = `WORKER_COUNT` x `N_JOBS_PER_WORKER` (default: 30 concurrent runs).
 
@@ -172,6 +173,15 @@ Set `CRON_ENABLED=false` to disable scheduling without removing cron records. Jo
 <Note>
 Cron firing is **at-least-once**: if a worker crashes after claiming a cron but before the run setup commits, the claim eventually expires (after `CRON_CLAIM_DURATION_SECONDS`) and another tick re-fires the cron. Make agent runs idempotent if duplicate firings are unacceptable.
 </Note>
+
+## Double-texting
+
+Controls how a run carrying fresh input is admitted onto a thread paused at a human-in-the-loop `interrupt()`. The per-request `multitask_strategy` itself is covered in the [double-texting guide](/guides/double-texting).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MULTITASK_PAUSED_THREAD_POLICY` | `admit` | `admit` starts the run from `__start__` and discards the pending interrupt, matching LangGraph Platform; `reject` answers `409 Conflict` until a `command={"resume": ...}` run clears the pause |
+| `MULTITASK_PREEMPT_TIMEOUT_SECONDS` | `60` | How long a run pre-empted by `interrupt`/`rollback` may keep executing after being told to stop. Past it the recovery sweeps mark the run `interrupted` and promote the run parked behind it. Must exceed `HEARTBEAT_INTERVAL_SECONDS` (validated at startup) so a worker's own cancel can land first. |
 
 ## Thread TTL
 

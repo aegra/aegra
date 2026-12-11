@@ -7,7 +7,7 @@ resume-command validation, and config/context merging logic.
 import asyncio
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 import structlog
@@ -256,14 +256,16 @@ def _resolve_durability(request: RunCreate) -> Durability | None:
     return get_default_durability()
 
 
-async def _authorize_create_run(user: User, thread_id: str | None, request: RunCreate) -> None:
+async def _authorize_create_run(
+    user: User, thread_id: str | None, request: RunCreate, *, protocol: Literal["v1", "v2"] = "v1"
+) -> None:
     """Authorize threads.create_run and merge config/context overrides into request.
 
     Handler-returned filter dict wins; otherwise fall back to in-place value mutations.
     ``thread_id`` is None for a stateless cron, whose thread is minted at each firing.
     """
     ctx = build_auth_context(user, "threads", "create_run")
-    value = {**request.model_dump(), "thread_id": thread_id}
+    value = {**request.model_dump(), "thread_id": thread_id, "protocol": protocol}
     filters = await handle_event(ctx, value)
 
     source = filters if filters is not None else value
@@ -276,10 +278,16 @@ async def _authorize_create_run(user: User, thread_id: str | None, request: RunC
 
 
 async def _apply_create_run_auth(
-    user: User, thread_id: str, request: RunCreate, *, session: AsyncSession, thread_exists: bool
+    user: User,
+    thread_id: str,
+    request: RunCreate,
+    *,
+    session: AsyncSession,
+    thread_exists: bool,
+    protocol: Literal["v1", "v2"] = "v1",
 ) -> None:
     """Authorize threads.create_run (merging its overrides), assistants.read, and threads.read on an existing thread."""
-    await _authorize_create_run(user, thread_id, request)
+    await _authorize_create_run(user, thread_id, request, protocol=protocol)
 
     # Creating a run also reads its assistant, so per-assistant handler rules
     # apply here exactly as they do in the cron-create chain.

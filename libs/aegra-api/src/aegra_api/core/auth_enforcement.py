@@ -74,7 +74,7 @@ async def _read_json_body(request: Request) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-def build_auth_enforcer(resource: str, action: str) -> Callable[..., Awaitable[None]]:
+def build_auth_enforcer(resource: str, action: str, *, v2_stream: bool = False) -> Callable[..., Awaitable[None]]:
     """Build the dependency that dispatches ``@auth.on`` for one route."""
 
     # Depends on require_auth, not get_current_user: this dependency is prepended
@@ -87,6 +87,8 @@ def build_auth_enforcer(resource: str, action: str) -> Callable[..., Awaitable[N
         # Path params win over the body: the route operates on the URL-selected
         # resource, so a crafted body must not swap the id a handler authorizes.
         value: dict[str, Any] = {**await _read_json_body(request), **request.path_params}
+        if resource == "threads" and action == "read":
+            value["protocol"] = "v2" if v2_stream else "v1"
         ctx = build_auth_context(user, resource, action)
         filters = await handle_event(ctx, value)
         mark_dispatched(resource, action)
@@ -140,7 +142,8 @@ def _wire_route(route: APIRoute) -> int:
             route._aegra_auth_wired = True  # type: ignore[attr-defined]
             return 0
         resource, action = mapping
-        dependency = Depends(build_auth_enforcer(resource, action))
+        v2_stream = route.path == "/threads/{thread_id}/stream/events"
+        dependency = Depends(build_auth_enforcer(resource, action, v2_stream=v2_stream))
         # Prepend so authorization runs before the route's own dependencies.
         route.dependencies = [dependency, *(route.dependencies or [])]
         # `dependencies` alone is only read at construction time; mirror what

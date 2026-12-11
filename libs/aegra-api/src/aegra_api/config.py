@@ -131,6 +131,13 @@ class AuthConfig(TypedDict, total=False):
     """Disable authentication for LangGraph Studio connections"""
 
 
+class HooksConfig(TypedDict, total=False):
+    """Deployment code Aegra calls on server events."""
+
+    thread_deleted: str
+    """Async function called after a thread is deleted, as './file.py:name' or 'module:name'."""
+
+
 # LangGraph accepts these in `auth`; Aegra does not implement them, and neither affects who gets in.
 _UNSUPPORTED_AUTH_KEYS = frozenset({"openapi", "cache"})
 DEFAULT_CONFIG_NAME = "aegra.json"
@@ -314,6 +321,18 @@ def load_auth_config() -> AuthConfig | None:
 
     logger.info(f"Loaded auth config from {_resolve_config_path()}")
     return auth_config
+
+
+def load_hooks_config() -> HooksConfig | None:
+    """Load the hooks block from aegra.json or langgraph.json, unvalidated.
+
+    A missing key and an explicit null both read as None, which the hook loader takes as no hooks;
+    any other value is returned as written, so the loader can reject it.
+    """
+    config = load_config()
+    if config is None:
+        return None
+    return config.get("hooks")
 
 
 def get_config_dir() -> Path | None:

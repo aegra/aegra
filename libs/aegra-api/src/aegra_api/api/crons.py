@@ -20,7 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
-from aegra_api.core.auth_handlers import build_auth_context, handle_event
+from aegra_api.core.auth_handlers import apply_handler_edits, build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.orm import Cron as CronORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -48,6 +48,10 @@ from aegra_api.services.run_preparation import _authorize_assistant_read, _autho
 router = APIRouter(tags=["Crons"], dependencies=auth_dependency)
 logger = structlog.getLogger(__name__)
 
+# A crons handler stamps metadata only: config and context come from the threads.create_run
+# handler, which sees and authorizes exactly the run the cron fires.
+_HANDLER_EDITABLE_FIELDS = ("metadata",)
+
 
 async def _authorize_cron_create(
     user: User,
@@ -64,11 +68,15 @@ async def _authorize_cron_create(
 
     * thread-scoped create: ``crons.create`` → ``assistants.read`` → ``threads.read`` → ``threads.create_run``
     * stateless create:     ``crons.create`` → ``assistants.read`` → ``threads.search`` → ``threads.create_run``
+
+    The ``crons.create`` handler's metadata edits are folded into ``request``,
+    so the stored cron carries them.
     """
     cron_value: dict[str, object] = request.model_dump()
     if thread_id is not None:
         cron_value["thread_id"] = thread_id
-    await handle_event(build_auth_context(user, "crons", "create"), cron_value)
+    filters = await handle_event(build_auth_context(user, "crons", "create"), cron_value)
+    apply_handler_edits(request, filters, cron_value, _HANDLER_EDITABLE_FIELDS)
     await _authorize_cron_targets(user, request.assistant_id, thread_id, session=session)
     await _authorize_scheduled_run(
         user, request, assistant_id=request.assistant_id, payload=_build_payload(request), thread_id=thread_id
@@ -186,7 +194,8 @@ async def update_cron(
     for field in ("end_time", "webhook"):
         if field in request.model_fields_set:
             value[field] = getattr(request, field)
-    await handle_event(ctx, value)
+    filters = await handle_event(ctx, value)
+    merge_metadata = "metadata" in apply_handler_edits(request, filters, value, _HANDLER_EDITABLE_FIELDS)
 
     cron = await service.get_owned_cron(cron_id, user.identity)
     patch_payload = _build_payload(request)
@@ -203,7 +212,7 @@ async def update_cron(
             thread_id=cron.thread_id,
         )
 
-    return await service.update_cron(cron_id, request, user.identity)
+    return await service.update_cron(cron_id, request, user.identity, merge_metadata=merge_metadata)
 
 
 # ---------------------------------------------------------------------------

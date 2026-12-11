@@ -16,7 +16,7 @@ from fastapi import HTTPException
 from aegra_api.api.runs import wait_for_run
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
-from aegra_api.models import User
+from aegra_api.models import RunCreate, User
 
 
 def _make_session_maker(session: AsyncMock) -> MagicMock:
@@ -45,25 +45,8 @@ def _make_multi_session_maker(*sessions: AsyncMock) -> MagicMock:
     return MagicMock(side_effect=_factory)
 
 
-def _make_request() -> MagicMock:
-    """Build a standard mock RunCreate request."""
-    request = MagicMock()
-    request.assistant_id = "test-assistant"
-    request.input = {"message": "test"}
-    request.command = None
-    request.config = {}
-    request.context = None
-    request.checkpoint = None
-    request.durability = None
-    request.checkpoint_during = None
-    request.stream_mode = None
-    request.interrupt_before = None
-    request.interrupt_after = None
-    request.multitask_strategy = None
-    request.stream_subgraphs = False
-    request.metadata = None
-    request.webhook = None
-    return request
+def _make_request() -> RunCreate:
+    return RunCreate(assistant_id="test-assistant", input={"message": "test"}, context=None)
 
 
 def _make_assistant() -> AssistantORM:

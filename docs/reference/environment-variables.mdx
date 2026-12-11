@@ -150,6 +150,7 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 | `BLPOP_TIMEOUT_SECONDS` | `5` | Server-side block time of each job-queue `BLPOP`. Must be positive (`0` would block forever) |
 | `BLOCKING_SOCKET_TIMEOUT_SECONDS` | `15.0` | Read timeout of the dedicated Redis connections that issue `BLPOP`. Must exceed `BLPOP_TIMEOUT_SECONDS` by at least 5s, or a job popped at the end of the block can be lost. Takes precedence over a `socket_timeout` in `REDIS_URL` |
 | `WORKER_DRAIN_TIMEOUT` | `30.0` | Graceful shutdown wait time (seconds) |
+| `RECOVER_ORPHANED_RUNS_ON_STARTUP` | `false` (`true` under `aegra dev`) | Dev mode only. On startup, end runs that a previous process left executing (`error`, or `interrupted` if a double-text had stopped them) and restart their threads' queues. Turn on only when a single instance runs: during an overlapping deploy, the other instance's live runs look the same |
 
 Total capacity per instance = `WORKER_COUNT` x `N_JOBS_PER_WORKER` (default: 30 concurrent runs).
 

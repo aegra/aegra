@@ -359,17 +359,22 @@ class TestSweep:
         monkeypatch.setattr("aegra_api.services.local_executor._get_session_maker", lambda: _maker(AsyncMock()))
 
     @pytest.mark.asyncio
-    async def test_start_records_the_start_time_and_sweeps_once(self) -> None:
+    @pytest.mark.parametrize("recover", [True, False])
+    async def test_start_sweeps_once_and_recovers_orphans_only_when_enabled(
+        self, monkeypatch: pytest.MonkeyPatch, recover: bool
+    ) -> None:
+        # Off by default: a second instance's live runs would look orphaned. `aegra dev` turns it on.
+        monkeypatch.setattr(settings.worker, "RECOVER_ORPHANED_RUNS_ON_STARTUP", recover)
         executor = LocalExecutor()
         with (
-            patch.object(executor, "_recover_orphans", new_callable=AsyncMock, return_value=False) as recover,
+            patch.object(executor, "_recover_orphans", new_callable=AsyncMock, return_value=False) as recover_orphans,
             patch.object(executor, "recover_stranded_queues", new_callable=AsyncMock) as stranded,
         ):
             await executor.start()
             try:
                 assert executor._started_at is not None and executor._started_at.tzinfo is UTC
-                assert executor._orphans_recovered is False  # the next sweep retries
-                recover.assert_awaited_once()
+                assert recover_orphans.await_count == int(recover)
+                assert executor._orphans_recovered is not recover  # a failed recovery is retried by the next sweep
                 stranded.assert_awaited_once()  # queues orphaned with the previous process start again
                 assert not executor._sweep_task.done()
             finally:

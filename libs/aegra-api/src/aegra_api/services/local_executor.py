@@ -25,6 +25,7 @@ from aegra_api.services.run_status import (
     settle_ended_runs,
 )
 from aegra_api.services.webhook_delivery import RunOutcome
+from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
 
@@ -37,7 +38,8 @@ class LocalExecutor(BaseExecutor):
     """Runs graphs as local asyncio tasks (single-instance dev mode)."""
 
     # Set by start(): runs last written before it belong to the previous process. Until one
-    # orphan-recovery pass has succeeded, the periodic sweep retries it.
+    # orphan-recovery pass has succeeded, the periodic sweep retries it. Skipped unless
+    # RECOVER_ORPHANED_RUNS_ON_STARTUP: with two instances up, the other one's runs look orphaned too.
     _started_at: datetime | None = None
     _orphans_recovered: bool = True
 
@@ -87,7 +89,7 @@ class LocalExecutor(BaseExecutor):
     async def start(self) -> None:
         self._accepting = True
         self._started_at = datetime.now(UTC)
-        self._orphans_recovered = False
+        self._orphans_recovered = not settings.worker.RECOVER_ORPHANED_RUNS_ON_STARTUP
         logger.info("Local executor started (in-process asyncio tasks)")
         await self._sweep()
         self._sweep_task = asyncio.create_task(self._sweep_loop())

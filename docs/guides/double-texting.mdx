@@ -77,9 +77,12 @@ A thread paused on a LangGraph `interrupt()` has status `interrupted`.
 ## Recovery
 
 Queued runs are stored in Postgres. If a dispatch is lost, the lease reaper (worker mode)
-or a periodic sweep (dev mode, about every 30 seconds) starts the queue again. When the dev
-server starts, it ends runs left executing by the previous process (`error`, or
+or a periodic sweep (dev mode, about every 30 seconds) starts the queue again. When
+`aegra dev` starts, it ends runs left executing by the previous process (`error`, or
 `interrupted` for a run that had been stopped by a double-text) and restarts their queues.
+Other deployments without Redis leave such runs `running`, since another instance may still
+be executing them; cancel them to free their threads, or set
+`RECOVER_ORPHANED_RUNS_ON_STARTUP=true` if only one instance ever runs.
 
 ## Limits
 

@@ -382,6 +382,9 @@ class WorkerSettings(EnvBase):
     REAPER_INTERVAL_SECONDS: int = 15
     STUCK_PENDING_THRESHOLD_SECONDS: int = 120
     POSTGRES_POLL_INTERVAL_SECONDS: int = 5
+    # Without Redis only: on startup, end the runs a previous process left executing. Safe only while one
+    # instance runs, since a second instance's live runs look the same; `aegra dev` turns it on.
+    RECOVER_ORPHANED_RUNS_ON_STARTUP: bool = False
 
     @model_validator(mode="after")
     def _validate_lease_timing(self) -> "WorkerSettings":

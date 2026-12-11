@@ -4,11 +4,33 @@ import json
 from typing import Any
 
 import structlog
+from langchain_core.messages import BaseMessage
 
 from aegra_api.core.serializers.base import SerializationError, Serializer
 from aegra_api.core.serializers.general import GeneralSerializer
 
 logger = structlog.getLogger(__name__)
+
+
+def _with_message_role(message: Any) -> Any:
+    if isinstance(message, BaseMessage):
+        message = message.model_dump()
+    elif not isinstance(message, dict) or not {"content", "additional_kwargs", "response_metadata"} <= message.keys():
+        return message
+
+    if "role" in message or not isinstance(message_type := message.get("type"), str):
+        return message
+    return {**message, "role": message_type}
+
+
+def with_message_roles(values: dict[str, Any]) -> dict[str, Any]:
+    """Expose the roles of LangGraph messages in HTTP state and run results."""
+    if not isinstance(values, dict):
+        return values
+    messages = values.get("messages")
+    if not isinstance(messages, (list, tuple)):
+        return values
+    return {**values, "messages": [_with_message_role(message) for message in messages]}
 
 
 class LangGraphSerializer(Serializer):

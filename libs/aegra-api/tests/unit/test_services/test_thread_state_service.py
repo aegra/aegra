@@ -3,6 +3,8 @@
 from datetime import UTC, datetime
 from unittest.mock import patch
 
+from langchain_core.messages import HumanMessage, ToolMessage
+
 from aegra_api.services.thread_state_service import ThreadStateService
 from tests.fixtures.langgraph import make_interrupt, make_snapshot, make_task
 
@@ -47,6 +49,29 @@ def test_convert_snapshot_to_thread_state_basic():
     assert task["interrupts"] == [{"value": "Provide value:", "id": TEST_INTERRUPT_ID}]
 
     assert result.interrupts == [{"value": "Provide value:", "id": TEST_INTERRUPT_ID}]
+
+
+def test_snapshot_message_roles_preserve_custom_values() -> None:
+    human = HumanMessage(content="hello", id="human-1")
+    tool = ToolMessage(content="result", tool_call_id="call-1").model_dump()
+    custom = {"content": "graph item", "type": "custom"}
+    preserved = {**human.model_dump(), "role": "user"}
+    values = {"messages": [human, tool, custom, preserved], "nested": {"messages": [custom]}}
+    snapshot = make_snapshot(values, {"configurable": {}})
+
+    result = ThreadStateService().convert_snapshot_to_thread_state(snapshot, "thread-123")
+
+    assert result.values == {
+        "messages": [
+            {**human.model_dump(), "role": "human"},
+            {**tool, "role": "tool"},
+            custom,
+            preserved,
+        ],
+        "nested": {"messages": [custom]},
+    }
+    assert values["messages"][0] is human
+    assert "role" not in tool
 
 
 def test_convert_snapshot_to_thread_state_subgraphs_recurses():

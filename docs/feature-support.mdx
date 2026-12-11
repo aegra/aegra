@@ -31,6 +31,9 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Thread state inspection | Supported | Get current state, values, and next nodes for any thread. |
 | Thread history | Supported | Full checkpoint history with replay capability and metadata filtering. |
 
+LangGraph messages in checkpoint state, history, and run results include `role` alongside `type`.
+For example, a human message has `"role": "human"` and `"type": "human"`.
+
 ### Runs and execution
 
 | Feature | Status | Notes |

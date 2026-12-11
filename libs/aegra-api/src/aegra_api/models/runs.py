@@ -9,11 +9,13 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    field_serializer,
     field_validator,
     model_validator,
 )
 from pydantic.config import JsonDict
 
+from aegra_api.core.serializers.langgraph import with_message_roles
 from aegra_api.utils.status_compat import validate_run_status
 
 # Constraints for ``RunCreate.metadata`` keys/values, enforced at request
@@ -223,6 +225,10 @@ class Run(BaseModel):
     user_id: str = Field(..., description="Identifier of the user who owns this run.")
     created_at: datetime = Field(..., description="Timestamp when the run was created.")
     updated_at: datetime = Field(..., description="Timestamp when the run was last updated.")
+
+    @field_serializer("output")
+    def serialize_output(self, output: dict[str, Any] | None) -> dict[str, Any] | None:
+        return with_message_roles(output) if output is not None else None
 
     @field_validator("status", mode="before")
     @classmethod

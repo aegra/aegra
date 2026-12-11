@@ -139,7 +139,7 @@ Keep your custom routes' own settings in the same config file, under the reserve
 from aegra_api.config import get_extensions
 
 @app.get("/custom/greeting")
-async def greeting():
+async def greeting() -> dict[str, str]:
     return {"message": get_extensions().get("my_app", {}).get("greeting", "Hi")}
 ```
 

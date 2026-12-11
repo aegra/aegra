@@ -88,7 +88,11 @@ class RedisManager:
         if config.sentinel_password is not None:
             sentinel_kwargs["password"] = config.sentinel_password
 
+        # Without a read timeout, commands on a partitioned master hang until it returns instead of
+        # erroring into a retry that asks the sentinels for the promoted one.
         master_kwargs = self._connection_kwargs()
+        master_kwargs["socket_connect_timeout"] = settings.redis.REDIS_SENTINEL_SOCKET_TIMEOUT
+        master_kwargs["socket_timeout"] = settings.redis.REDIS_SENTINEL_SOCKET_TIMEOUT
         master_kwargs["db"] = config.db
         if config.username is not None:
             master_kwargs["username"] = config.username

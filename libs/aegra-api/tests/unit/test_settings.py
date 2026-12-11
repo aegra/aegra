@@ -841,6 +841,25 @@ class TestRedisSentinelURL:
         with pytest.raises(ValidationError, match=expected):
             RedisSettings(_env_file=None)
 
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "redis+sentinel://user:dbsecret@a.example:26379/mymaster/xyz?sentinel_password=sentsecret",
+            "redis+sentinel://user:dbsecret@a.example:26379?sentinel_password=sentsecret",
+        ],
+    )
+    def test_malformed_url_errors_do_not_echo_credentials(self, monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+        """Startup logs the validation error, so it must not print REDIS_URL's passwords."""
+        monkeypatch.setenv("REDIS_URL", url)
+
+        with pytest.raises(ValidationError) as exc_info:
+            RedisSettings(_env_file=None)
+
+        message = str(exc_info.value)
+        assert "dbsecret" not in message
+        assert "sentsecret" not in message
+        assert "input_value" not in message
+
 
 class TestRedisSentinelTLS:
     """Test the rediss+sentinel:// scheme."""

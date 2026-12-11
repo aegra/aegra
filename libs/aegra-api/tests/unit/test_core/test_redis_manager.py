@@ -16,6 +16,7 @@ from redis.asyncio.sentinel import (
 )
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from aegra_api.core import redis_manager as redis_manager_module
 from aegra_api.core.redis_manager import RedisManager
@@ -431,7 +432,7 @@ class TestRedisManagerSentinel:
 
     @pytest.mark.asyncio
     async def test_sentinel_queries_are_bounded_by_the_sentinel_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Discovery asks sentinels in turn, so each query needs a deadline; the data-node hop is untouched."""
+        """Discovery asks sentinels in turn, so each query needs a deadline."""
         self._use_sentinel_url(monkeypatch, "redis+sentinel://a.example:26379/mymaster")
         monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SENTINEL_SOCKET_TIMEOUT", 2.5)
         manager = RedisManager()
@@ -444,8 +445,37 @@ class TestRedisManagerSentinel:
         sentinel_conn = manager._sentinel.sentinels[0].connection_pool.make_connection()
         assert sentinel_conn.socket_connect_timeout == 2.5
         assert sentinel_conn.socket_timeout == 2.5
+
+    @pytest.mark.asyncio
+    async def test_master_commands_are_bounded_by_the_sentinel_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A partitioned master must time out into a retry that rediscovers, not hang until it returns."""
+        self._use_sentinel_url(monkeypatch, "redis+sentinel://a.example:26379/mymaster")
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SENTINEL_SOCKET_TIMEOUT", 2.5)
+        manager = RedisManager()
+        config = redis_manager_module.settings.redis.sentinel
+        assert config is not None
+
+        manager._connect_sentinel(config)
+
         assert manager._pool is not None
-        assert manager._pool.connection_kwargs.get("socket_timeout") is None
+        master_conn = manager._pool.make_connection()
+        assert master_conn.socket_connect_timeout == 2.5
+        assert master_conn.socket_timeout == 2.5
+        assert RedisTimeoutError in master_conn.retry_on_error
+
+    @pytest.mark.asyncio
+    async def test_blocking_client_keeps_its_longer_read_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """BLPOP blocks past the sentinel timeout, so the master timeout must not reach its pool."""
+        self._use_sentinel_url(monkeypatch, "redis+sentinel://a.example:26379/mymaster")
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_SENTINEL_SOCKET_TIMEOUT", 2.5)
+        manager = RedisManager()
+        config = redis_manager_module.settings.redis.sentinel
+        assert config is not None
+
+        manager._connect_sentinel(config)
+
+        blocking_conn = manager.get_blocking_client().connection_pool.make_connection()
+        assert blocking_conn.socket_timeout == settings.worker.BLOCKING_SOCKET_TIMEOUT_SECONDS
 
     @pytest.mark.asyncio
     async def test_an_unresponsive_sentinel_does_not_hang_discovery(self, monkeypatch: pytest.MonkeyPatch) -> None:

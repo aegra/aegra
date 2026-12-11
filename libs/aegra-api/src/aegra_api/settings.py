@@ -516,6 +516,9 @@ class RedisSettings(EnvBase):
     instead of in-memory queues, enabling multi-instance deployments.
     """
 
+    # REDIS_URL can carry passwords, so validation errors must not echo it.
+    model_config = SettingsConfigDict(extra="ignore", hide_input_in_errors=True)
+
     REDIS_BROKER_ENABLED: bool = False
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_CHANNEL_PREFIX: str = "aegra:run:"
@@ -526,8 +529,8 @@ class RedisSettings(EnvBase):
     # Non-negative retries after the initial attempt (up to 4 calls total) on
     # connection and timeout errors, with exponential backoff 50ms..1s.
     REDIS_RETRY_ATTEMPTS: int = Field(default=3, ge=0)
-    # Connect and read timeout (seconds) for each sentinel query, so one unresponsive sentinel
-    # cannot stall master discovery before the others are asked.
+    # Connect and read timeout (seconds) for sentinel queries and master commands in sentinel mode,
+    # so an unresponsive node fails fast and the next attempt rediscovers the master.
     REDIS_SENTINEL_SOCKET_TIMEOUT: float = Field(default=5.0, gt=0)
 
     @property

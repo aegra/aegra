@@ -25,6 +25,7 @@ _WEBHOOK = "https://hooks.example.com/runs?token=secret"
 
 # (webhook, 422 detail) pairs the default policy rejects.
 _REJECTED = [
+    ("https://10.0.0.5/hook", "Webhook host blocked: private IP range"),
     ("http://169.254.169.254/latest/meta-data", "Webhook host blocked: cloud metadata endpoint"),
     ("http://localhost:9000/hook", "Webhook host blocked: localhost address"),
     ("http://127.0.0.1:9000/hook", "Webhook host blocked: loopback IP range"),

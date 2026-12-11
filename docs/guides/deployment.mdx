@@ -160,6 +160,8 @@ PostgreSQL should be a managed service (CloudSQL, RDS, etc.) or a StatefulSet wi
 
 Set `terminationGracePeriodSeconds` a few seconds above `WORKER_DRAIN_TIMEOUT` (default 30). On SIGTERM the pod waits that long for in-flight runs to finish, then hands the rest back to the queue for other pods to resume from the last checkpoint. A pod killed mid-hand-off still recovers: before the database reset, the lease reaper reclaims the runs after lease expiry; after the reset but before the queue push, the stuck-pending scan re-enqueues them after `STUCK_PENDING_THRESHOLD_SECONDS`. See the [worker architecture guide](/guides/worker-architecture#graceful-shutdown).
 
+Run webhooks now block private IP addresses by default. When upgrading a deployment with an internal receiver, add its exact hostname to `webhooks.url.allowed_domains` or set `webhooks.url.disable_private_ips` to `false` to permit private ranges. If the receiver uses HTTP, also set `require_https` to `false` when adding a new URL policy. See the [webhook URL policy](/guides/webhooks#url-policy).
+
 ## Database configuration
 
 Two ways to configure the database connection:

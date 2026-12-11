@@ -14,14 +14,13 @@ import structlog
 from asgi_correlation_id import correlation_id
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import ColumnElement, CursorResult, case, func, literal_column, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, case, func, literal_column, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.config import load_checkpointer_config
-from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
-from aegra_api.core.auth_scope import ensure_thread_visible, scalar_in_session
+from aegra_api.core.auth_scope import assistant_read_scope, ensure_thread_visible, scalar_in_session
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -302,7 +301,7 @@ async def _authorize_assistant_read(user: User, assistant_id: str, *, session: A
     resolved_id = resolve_assistant_id(str(assistant_id), get_langgraph_service().list_graphs())
     stmt = select(AssistantORM.assistant_id).where(
         AssistantORM.assistant_id == resolved_id,
-        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
+        assistant_read_scope(user.identity),
         auth_filter,
     )
     if await scalar_in_session(stmt, session) is None:
@@ -358,7 +357,7 @@ async def _prepare_run(
 
     assistant_stmt = select(AssistantORM).where(
         AssistantORM.assistant_id == resolved_assistant_id,
-        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
+        assistant_read_scope(user.identity),
     )
     assistant = await session.scalar(assistant_stmt)
     if not assistant:

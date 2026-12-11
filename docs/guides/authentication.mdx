@@ -441,6 +441,10 @@ name. With an auth module configured, Aegra sets them the same way. Without one,
 every caller is `anonymous`, so a client may set them to name its own user, as
 LangGraph templates do; read `langgraph_auth_user_id` when the value must come from auth.
 
+<Note>
+A scheduled cron firing has no request, so it runs under the cron owner's `identity` with none of your handler's other fields, unless `auth.cron_user` names a function that returns the full user. See [the user a scheduled firing runs as](/guides/cron#the-user-a-scheduled-firing-runs-as).
+</Note>
+
 ## Provider examples
 
 <Tabs>
@@ -568,7 +572,7 @@ This is the default for local development and testing. Every caller shares the `
 No-auth mode applies only when `auth.path` is not set and `AUTH_TYPE` is `noop`. The server stops at startup with the error instead of serving requests as `anonymous` when:
 
 - `auth.path` is set and the module cannot be loaded (the file is missing, the import raises, or the variable is not an `Auth` instance)
-- `auth` is not an object, has a key other than `path` and `disable_studio_auth`, or `auth.path` is not a string. LangGraph's `openapi` and `cache` keys are accepted and have no effect
+- `auth` is not an object, has a key other than `path`, `disable_studio_auth` and `cron_user`, or `auth.path` or `auth.cron_user` is not a string. LangGraph's `openapi` and `cache` keys are accepted and have no effect
 - `AUTH_TYPE` is `custom` and `auth.path` is not set, or `AUTH_TYPE` is not `noop` or `custom`
 - `AEGRA_CONFIG` names a file that does not exist. Only the default `aegra.json` falls back to `langgraph.json`
 
@@ -578,6 +582,7 @@ No-auth mode applies only when `auth.path` is not set and `AUTH_TYPE` is `noop`.
 |--------|------|---------|-------------|
 | `auth.path` | `string` | — | Import path to your auth handler (`./file.py:variable`) |
 | `auth.disable_studio_auth` | `bool` | `false` | Disable auth for LangGraph Studio connections |
+| `auth.cron_user` | `string` | — | Import path to an async function that returns the user a scheduled cron firing runs as. See [the cron guide](/guides/cron#the-user-a-scheduled-firing-runs-as) |
 
 ## Non-interruptive design
 

@@ -16,6 +16,9 @@ Add this to your aegra.json or langgraph.json:
   "http": {
     "app": "./custom_routes_example.py:app",
     "enable_custom_route_auth": false
+  },
+  "extensions": {
+    "custom_routes_example": {"greeting": "Hello from extensions!"}
   }
 }
 
@@ -35,6 +38,7 @@ You can also configure CORS:
 
 from fastapi import Depends, FastAPI
 
+from aegra_api.config import get_extensions
 from aegra_api.core.auth_deps import require_auth
 from aegra_api.models.auth import User
 
@@ -91,3 +95,9 @@ async def protected_endpoint(user: User = Depends(require_auth)):
         "user": user.identity,
         "role": getattr(user, "role", None),
     }
+
+
+@app.get("/custom/extensions")
+async def extensions_endpoint() -> dict:
+    """Return this app's settings from the `extensions` section of the config file."""
+    return get_extensions().get("custom_routes_example", {})

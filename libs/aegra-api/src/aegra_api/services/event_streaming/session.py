@@ -20,6 +20,7 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from aegra_api.models.enums import TERMINAL_RUN_STATUSES
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.channels import is_supported_channel
 from aegra_api.services.event_streaming.normalizers import (
@@ -41,8 +42,6 @@ _POLL_INTERVAL_SECONDS = 0.25
 # oldest first. Status backstops runs whose broker events expired (see
 # _drain_run); graph_name feeds the run's root lifecycle events.
 RunLister = Callable[[], Awaitable[list[tuple[str, str | None, str | None]]]]
-
-_TERMINAL_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
 
 # A projected channel event: (wire method, params.data, namespace).
 _ChannelEvent = tuple[str, dict[str, Any], list[str]]
@@ -143,7 +142,7 @@ class ThreadEventSession:
         self._open_namespaces = {}
 
         replayed = await broker.replay(None)
-        if run_status in _TERMINAL_RUN_STATUSES and not replayed:
+        if run_status in TERMINAL_RUN_STATUSES and not replayed:
             return
 
         for envelope in self._emit([("lifecycle", self._root_lifecycle("running"), [])], f"{run_id}:running"):
@@ -156,7 +155,7 @@ class ThreadEventSession:
             if _is_terminal(raw_event):
                 return
 
-        if run_status in _TERMINAL_RUN_STATUSES:
+        if run_status in TERMINAL_RUN_STATUSES:
             for envelope in self._project(f"{run_id}:status-end", ("end", {"status": run_status})):
                 yield envelope
             return

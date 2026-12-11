@@ -344,6 +344,20 @@ class TestIsRunTerminal:
 
         assert result is False
 
+    @pytest.mark.asyncio
+    async def test_returns_true_for_timeout(self) -> None:
+        """A timed-out run ends the completion poll instead of holding it to the deadline."""
+        run_orm = MagicMock()
+        run_orm.status = "timeout"
+        session = AsyncMock()
+        session.scalar = AsyncMock(return_value=run_orm)
+        maker = _make_session_maker(session)
+
+        with patch(f"{MODULE}._get_session_maker", return_value=maker):
+            result = await _is_run_terminal("run-1")
+
+        assert result is True
+
 
 # ------------------------------------------------------------------
 # _restore_trace_context

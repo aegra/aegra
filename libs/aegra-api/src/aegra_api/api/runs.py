@@ -24,13 +24,13 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker, get_session
 from aegra_api.core.sse import create_end_event, get_sse_headers, make_sse_response, sse_to_bytes
 from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
-from aegra_api.models.enums import RunCancellationAction
+from aegra_api.models.enums import TERMINAL_RUN_STATUSES, RunCancellationAction
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
 from aegra_api.models.runs import RunListItem, RunSelectField
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.services.run_status import interrupt_run_before_delete, interrupt_unowned_run
-from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
+from aegra_api.services.run_waiters import encode_output, heartbeat_wait_body, run_result_body
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
@@ -53,7 +53,7 @@ async def _request_run_interruption(
     action: RunCancellationAction,
 ) -> None:
     """Interrupt a run without overwriting a terminal or live-owned run."""
-    if run_orm.status in TERMINAL_STATES:
+    if run_orm.status in TERMINAL_RUN_STATUSES:
         return
 
     reconciled = await interrupt_unowned_run(
@@ -80,7 +80,7 @@ async def _request_run_interruption(
         return
 
     await session.refresh(run_orm)
-    if run_orm.status in TERMINAL_STATES:
+    if run_orm.status in TERMINAL_RUN_STATUSES:
         return
 
     if action == "interrupt":
@@ -338,7 +338,7 @@ async def join_run(
         if not run_orm:
             raise HTTPException(404, f"Run '{run_id}' not found")
 
-        if run_orm.status in TERMINAL_STATES:
+        if run_orm.status in TERMINAL_RUN_STATUSES:
             return StreamingResponse(
                 iter([encode_output(run_result_body(run_orm, str(run_id)))]),
                 media_type="application/json",
@@ -449,7 +449,7 @@ async def stream_run(
     # If already terminal and no Last-Event-ID, just emit end.
     # If Last-Event-ID is present, fall through to stream_run_execution
     # which will replay missed events from the buffer before ending.
-    if run_status in TERMINAL_STATES and not last_event_id:
+    if run_status in TERMINAL_RUN_STATUSES and not last_event_id:
         final_status = "error" if run_status == "error" else run_status
 
         async def generate_final() -> AsyncGenerator[str, None]:
@@ -533,7 +533,7 @@ async def cancel_run_endpoint(
             await asyncio.sleep(0.5)
             session.expire_all()  # sync method, clears cache
             fresh = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
-            if fresh and fresh.status in TERMINAL_STATES:
+            if fresh and fresh.status in TERMINAL_RUN_STATUSES:
                 break
 
     await session.refresh(run_orm)

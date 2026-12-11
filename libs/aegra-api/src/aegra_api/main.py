@@ -135,7 +135,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
                     "Cannot connect to Redis. "
                     "Set REDIS_BROKER_ENABLED=false for single-instance mode without Redis, "
                     "or ensure Redis is running at REDIS_URL.",
-                    redis_url=settings.redis.REDIS_URL,
+                    redis_url=settings.redis.redacted_url,
                     error=str(e),
                 )
                 raise

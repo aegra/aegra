@@ -304,7 +304,7 @@ The stock LangGraph SDK drives both endpoints for you. Streaming is **thread-sco
 ```python
 from langgraph_sdk import get_client
 
-client = get_client(url="http://localhost:8000")
+client = get_client(url="http://localhost:2026")
 
 async with client.threads.stream(assistant_id="agent") as ts:
     await ts.run.start(input={"messages": [{"role": "user", "content": "hi"}]})
@@ -326,7 +326,7 @@ The stream is scoped to the **thread**, not a run — you open it, then issue `r
 ### Starting a run
 
 ```bash
-curl -X POST http://localhost:8000/threads/$THREAD/commands \
+curl -X POST http://localhost:2026/threads/$THREAD/commands \
   -H "Content-Type: application/json" \
   -d '{
         "id": 1,
@@ -353,7 +353,7 @@ Params outside the documented set are logged at warning level with their key nam
 The SSE filter is a POST body listing the channels you want — no run id. Pass `since` (the last `seq` you saw) to resume after a dropped connection.
 
 ```bash
-curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \
+curl -N -X POST http://localhost:2026/threads/$THREAD/stream/events \
   -H "Content-Type: application/json" \
   -d '{"channels": ["messages", "values", "lifecycle"]}'
 ```
@@ -402,7 +402,7 @@ Interrupt IDs are deduplicated within each run so the same interrupt is not emit
 `input.respond` resumes the interrupted run. Only `response` is required; `interrupt_id` targets one interrupt when several are pending.
 
 ```bash
-curl -X POST http://localhost:8000/threads/$THREAD/commands   -H "Content-Type: application/json"   -d '{
+curl -X POST http://localhost:2026/threads/$THREAD/commands   -H "Content-Type: application/json"   -d '{
         "id": 2,
         "method": "input.respond",
         "params": {

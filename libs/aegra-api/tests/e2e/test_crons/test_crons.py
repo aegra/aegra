@@ -390,6 +390,34 @@ async def test_cron_update() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_cron_create_and_update_interpret_naive_end_time_as_utc() -> None:
+    client = get_e2e_client()
+    first_end = datetime.now(UTC) + timedelta(days=7)
+    second_end = first_end + timedelta(days=1)
+    cron = await client.crons.create(
+        "cron_example",
+        schedule="0 6 * * *",
+        input={"messages": [{"role": "user", "content": "cron-naive-end-time"}]},
+        end_time=first_end.replace(tzinfo=None),
+        enabled=False,
+    )
+
+    try:
+        updated = await client.crons.update(cron["cron_id"], end_time=second_end.replace(tzinfo=None))
+        stored = next(row for row in await client.crons.search(limit=100) if row["cron_id"] == cron["cron_id"])
+
+        assert cron["end_time"] is not None
+        assert updated["end_time"] is not None
+        assert stored["end_time"] is not None
+        assert datetime.fromisoformat(cron["end_time"]) == first_end
+        assert datetime.fromisoformat(updated["end_time"]) == second_end
+        assert datetime.fromisoformat(stored["end_time"]) == second_end
+    finally:
+        await client.crons.delete(cron["cron_id"])
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_cron_update_with_end_time_none_clears_it() -> None:
     """The SDK sends end_time: null for end_time=None; that clears the end time, and leaving it out keeps it."""
     client = get_e2e_client()

@@ -5,7 +5,7 @@ must be in the future, max_length on string fields, on_run_completed
 literal restriction.
 """
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from pydantic import ValidationError
@@ -69,6 +69,17 @@ class TestEndTimeMustBeFuture:
     def test_rejects_past_end_time_on_update(self) -> None:
         with pytest.raises(ValidationError, match="future"):
             CronUpdate(end_time=datetime.now(UTC) - timedelta(days=365))
+
+    @pytest.mark.parametrize("tz", [None, timezone(timedelta(hours=5, minutes=30))])
+    def test_uses_utc_only_when_end_time_has_no_offset(self, tz: timezone | None) -> None:
+        end = (datetime.now(UTC) + timedelta(days=1)).replace(tzinfo=tz)
+        expected = end if tz is not None else end.replace(tzinfo=UTC)
+
+        create = CronCreate(input={"q": 1}, assistant_id="a", schedule="* * * * *", end_time=end)
+        update = CronUpdate(end_time=end)
+
+        assert create.end_time == expected
+        assert update.end_time == expected
 
     def test_update_accepts_null_end_time_and_marks_it_set(self) -> None:
         req = CronUpdate.model_validate({"end_time": None})

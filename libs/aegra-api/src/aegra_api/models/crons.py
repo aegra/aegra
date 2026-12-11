@@ -43,6 +43,16 @@ def _validate_payload_size(model: BaseModel) -> None:
         raise ValueError(f"cron payload exceeds {cap} bytes")
 
 
+def _validate_end_time(value: datetime | None) -> datetime | None:
+    """Interpret a timezone-less end time as UTC before validating and storing it."""
+    if value is None:
+        return None
+    end_time = value if value.utcoffset() is not None else value.replace(tzinfo=UTC)
+    if end_time <= datetime.now(UTC):
+        raise ValueError("end_time must be in the future")
+    return end_time
+
+
 class CronCreate(BaseModel):
     """Request body for creating a cron job (stateless or thread-bound)."""
 
@@ -70,16 +80,12 @@ class CronCreate(BaseModel):
     # field yet. Accepting it silently drops the value at firing time.
 
     _check_webhook = field_validator("webhook")(_validate_webhook_url)
+    _check_end_time = field_validator("end_time")(_validate_end_time)
 
     @model_validator(mode="after")
     def _check(self) -> "CronCreate":
         if isinstance(self.stream_mode, str) and len(self.stream_mode) > _STREAM_MODE_MAX_LEN:
             raise ValueError("stream_mode is too long")
-        if self.end_time is not None:
-            now = datetime.now(UTC)
-            end = self.end_time if self.end_time.tzinfo else self.end_time.replace(tzinfo=UTC)
-            if end <= now:
-                raise ValueError("end_time must be in the future")
         _validate_payload_size(self)
         return self
 
@@ -128,16 +134,12 @@ class CronUpdate(BaseModel):
     # A field validator, unlike assigning in _check, keeps "webhook" out of model_fields_set when it
     # was omitted, so update_cron can tell an omitted webhook from an explicit null that removes it.
     _check_webhook = field_validator("webhook")(_validate_webhook_url)
+    _check_end_time = field_validator("end_time")(_validate_end_time)
 
     @model_validator(mode="after")
     def _check(self) -> "CronUpdate":
         if isinstance(self.stream_mode, str) and len(self.stream_mode) > _STREAM_MODE_MAX_LEN:
             raise ValueError("stream_mode is too long")
-        if self.end_time is not None:
-            now = datetime.now(UTC)
-            end = self.end_time if self.end_time.tzinfo else self.end_time.replace(tzinfo=UTC)
-            if end <= now:
-                raise ValueError("end_time must be in the future")
         _validate_payload_size(self)
         return self
 

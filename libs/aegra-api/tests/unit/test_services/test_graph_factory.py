@@ -353,15 +353,34 @@ class TestBuildServerRuntime:
 class TestInvokeFactory:
     """Test factory invocation."""
 
-    def test_invoke_no_args_factory(self) -> None:
-        """Factory with no dispatch hook → called with no args."""
-        mock_graph = Mock()
-        factory = Mock(return_value=mock_graph)
+    def test_an_unclassified_graph_id_is_refused_rather_than_called_bare(self) -> None:
+        """A missing hook means fn and graph_id do not belong together.
 
-        result = invoke_factory(factory, "unregistered_graph", {}, Mock())
+        A zero-argument factory is resolved at load time, so it never arrives here.
+        """
+        factory = Mock()
 
-        factory.assert_called_once_with()
-        assert result is mock_graph
+        with pytest.raises(KeyError, match="no dispatch hook"):
+            invoke_factory(factory, "unregistered_graph", {}, Mock())
+
+        factory.assert_not_called()
+
+    def test_a_factory_with_defaults_is_not_built_without_its_runtime(self) -> None:
+        """Called bare, a factory whose parameters all default would build silently.
+
+        It would see no config and no runtime, and build whatever it builds for a
+        caller it knows nothing about, instead of failing.
+        """
+        calls: list[tuple[Any, Any]] = []
+
+        def make_graph(config: dict[str, Any] | None = None, runtime: ServerRuntime | None = None) -> Mock:
+            calls.append((config, runtime))
+            return Mock()
+
+        with pytest.raises(KeyError, match="no dispatch hook"):
+            invoke_factory(make_graph, "unregistered_graph", {"configurable": {}}, Mock())
+
+        assert calls == []
 
     def test_invoke_config_factory(self) -> None:
         """Config factory → called with config kwarg."""

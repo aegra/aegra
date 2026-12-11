@@ -17,5 +17,10 @@
     "scopes": {
       "orgs": ["org_id"]
     }
+  },
+  "extensions": {
+    "custom_routes_example": {
+      "greeting": "Hello from extensions!"
+    }
   }
 }

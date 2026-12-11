@@ -1,9 +1,14 @@
 """Integration tests for custom routes functionality"""
 
 import json
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from aegra_api.config import load_http_config
+from aegra_api.core.app_loader import load_custom_app
 
 
 @pytest.fixture
@@ -207,3 +212,53 @@ async def test_cors_default_expose_headers_without_config(tmp_path, monkeypatch)
     # http_config can be None when no http section exists
     # The main.py code handles this and applies default expose_headers
     assert http_config is None or http_config.get("cors") is None
+
+
+def test_custom_route_reads_extensions_from_resolved_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A custom route sees the `extensions` section of the config file Aegra resolved"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "extensions_app.py").write_text(
+        """
+from fastapi import FastAPI
+
+from aegra_api.config import get_extensions
+
+app = FastAPI()
+
+@app.get("/custom/extensions")
+async def extensions() -> dict:
+    return get_extensions()
+"""
+    )
+    (tmp_path / "aegra.json").write_text(
+        json.dumps(
+            {
+                "graphs": {"test": "./test.py:graph"},
+                "http": {"app": "./extensions_app.py:app"},
+                "extensions": {"my_app": {"default_graph_id": "test"}},
+            }
+        )
+    )
+    http_config = load_http_config()
+    assert http_config is not None
+    user_app = load_custom_app(http_config["app"])
+
+    response = TestClient(user_app).get("/custom/extensions")
+
+    assert response.status_code == 200
+    assert response.json() == {"my_app": {"default_graph_id": "test"}}
+
+
+def test_extensions_section_does_not_affect_http_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keys under `extensions` that mirror Aegra's own sections are not interpreted"""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(
+        json.dumps(
+            {
+                "graphs": {"test": "./test.py:graph"},
+                "extensions": {"http": {"app": "./not_loaded.py:app"}},
+            }
+        )
+    )
+
+    assert load_http_config() is None

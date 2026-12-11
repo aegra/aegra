@@ -262,7 +262,7 @@ The system uses two connection pools:
 **URL format:** LangGraph requires `postgresql://` while SQLAlchemy uses `postgresql+asyncpg://`
 
 ### Configuration
-**aegra.json** defines graphs, auth, HTTP config, and store settings. See `docs/configuration.md` for full reference.
+**aegra.json** defines graphs, auth, HTTP config, and store settings. The reserved `extensions` key holds application-owned settings Aegra never interprets (read via `aegra_api.config.get_extensions()`). See `docs/configuration.md` for full reference.
 
 ### Graph Loading
 Agents are Python modules exporting a `graph` variable. This can be:

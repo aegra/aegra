@@ -3,7 +3,7 @@ title: "Configuration"
 description: "Complete reference for the aegra.json configuration file."
 ---
 
-Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, and the semantic store.
+Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, and the semantic store. It can also carry your application's own settings under `extensions`.
 
 ## Config file resolution
 
@@ -48,6 +48,9 @@ aegra dev
       "embed": "openai:text-embedding-3-small",
       "fields": ["$"]
     }
+  },
+  "extensions": {
+    "my_app": { "default_graph_id": "agent" }
   }
 }
 ```
@@ -269,6 +272,40 @@ Configure semantic store with vector embeddings.
 If `store` is not configured, Aegra operates in basic key-value mode.
 
 See [semantic store guide](/guides/semantic-store) for details.
+
+## `extensions`
+
+Reserved for your application's own settings, such as those read by custom routes, auth handlers, or graph factories.
+
+```json
+{
+  "graphs": { "agent": "./src/agent/graph.py:graph" },
+  "http": { "app": "./src/app.py:app" },
+  "extensions": {
+    "my_app": { "default_graph_id": "agent" }
+  }
+}
+```
+
+Aegra guarantees that:
+
+- It never interprets or validates anything under `extensions`. The contents belong to your application, which is responsible for validating them.
+- It never adds keys of its own under `extensions`, so your keys can't collide with future Aegra settings.
+
+Nest your settings under a key named after your application, as above, so that several libraries can share the section.
+
+Read the section with `get_extensions()`. It returns the `extensions` object from the config file Aegra resolved (`AEGRA_CONFIG`, `aegra.json`, or `langgraph.json`), so it always matches the rest of the configuration:
+
+```python
+from aegra_api.config import get_extensions
+
+settings = get_extensions().get("my_app", {})
+default_graph_id = settings.get("default_graph_id", "agent")
+```
+
+`get_extensions()` returns an empty dict when no config file is found, the file has no `extensions` key, or its value is not a JSON object (a warning is logged in that last case). It reads the file on each call, so cache the result if you call it on a hot path.
+
+Put application settings under `extensions` rather than in other top-level keys of your own: Aegra may reject unknown top-level keys in a future release.
 
 ## Common configurations
 

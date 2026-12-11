@@ -122,6 +122,29 @@ Configure CORS for your custom routes in `aegra.json`:
 
 The default is `allow_origins: ["*"]` with `allow_credentials: false`. When you specify concrete origins, `allow_credentials` defaults to `true` automatically. You can always set `allow_credentials` explicitly to override the default.
 
+## Application settings
+
+Keep your custom routes' own settings in the same config file, under the reserved `extensions` key, and read them with `get_extensions()`:
+
+```json
+{
+  "http": { "app": "./custom_routes.py:app" },
+  "extensions": {
+    "my_app": { "greeting": "Hello!" }
+  }
+}
+```
+
+```python
+from aegra_api.config import get_extensions
+
+@app.get("/custom/greeting")
+async def greeting():
+    return {"message": get_extensions().get("my_app", {}).get("greeting", "Hi")}
+```
+
+Aegra never interprets anything under `extensions`. See the [configuration reference](/reference/configuration#extensions) for details.
+
 ## Configuration reference
 
 | Option | Type | Default | Description |

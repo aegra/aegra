@@ -435,6 +435,7 @@ value a request, an assistant config or a checkpoint sends for them (from `confi
 - `langgraph_auth_user_id`: the user's identity
 - `langgraph_auth_permissions`: the user's permission strings
 - `thread_id`, `run_id`, `assistant_id` and `graph_id`: the run being executed
+- `cron_id` and `cron_scheduled_time`: the cron that fired the run and the occurrence it serves, set only on a run a cron created (see [Reading the cron from a fired run](/guides/cron#reading-the-cron-from-a-fired-run))
 
 `user_id` and `user_display_name` are shorthand for the user's identity and display
 name. With an auth module configured, Aegra sets them the same way. Without one,

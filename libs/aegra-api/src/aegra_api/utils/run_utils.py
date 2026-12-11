@@ -13,8 +13,10 @@ logger = structlog.getLogger(__name__)
 AUTH_USER_CONFIG_KEYS: frozenset[str] = frozenset(
     {"langgraph_auth_user", "langgraph_auth_user_id", "langgraph_auth_permissions"}
 )
+# Set only on a run a cron fired, so a request-created run cannot pose as a scheduled one.
+CRON_PINNED_CONFIG_KEYS: frozenset[str] = frozenset({"cron_id", "cron_scheduled_time"})
 SERVER_OWNED_CONFIG_KEYS: frozenset[str] = (
-    frozenset({"thread_id", "run_id", "assistant_id", "graph_id"}) | AUTH_USER_CONFIG_KEYS
+    frozenset({"thread_id", "run_id", "assistant_id", "graph_id"}) | AUTH_USER_CONFIG_KEYS | CRON_PINNED_CONFIG_KEYS
 )
 
 # Caller shorthand, server-owned only when an auth module runs. Without one every caller is

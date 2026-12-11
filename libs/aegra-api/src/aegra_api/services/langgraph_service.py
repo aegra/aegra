@@ -33,6 +33,7 @@ from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
 from aegra_api.core.orm import get_session
 from aegra_api.models.auth import User
+from aegra_api.models.run_job import CronTrigger
 from aegra_api.observability.base import (
     get_tracing_callbacks,
     get_tracing_metadata,
@@ -787,12 +788,15 @@ def create_run_config(
     graph_id: str,
     additional_config: dict[str, Any] | None = None,
     checkpoint: dict[str, Any] | None = None,
+    trigger: CronTrigger | None = None,
 ) -> dict[str, Any]:
     """Create the LangGraph config for a run: the client config, then server-owned keys over it."""
     client_config = sanitize_client_config(additional_config, server_owned=_server_owned_config_keys())
     cfg = inject_user_context(user, client_config)
     cfg["configurable"].update(checkpoint_coordinates(checkpoint))
     cfg["configurable"].update(thread_id=thread_id, run_id=run_id, assistant_id=assistant_id, graph_id=graph_id)
+    if trigger is not None:
+        cfg["configurable"].update(trigger.pinned_keys())
     # astream_events names its root run after the root run_id.
     cfg["run_id"] = run_id
 

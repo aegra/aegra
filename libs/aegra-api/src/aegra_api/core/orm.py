@@ -147,6 +147,12 @@ class Thread(Base):
     user_id: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+    # Plaintext copy of the latest checkpoint's values: checkpoint encryption must cover this column too.
+    values_json: Mapped[dict | None] = mapped_column("values_json", JsonbSafe, nullable=True)
+    # Pending interrupts keyed by task id, from the same checkpoint as values_json.
+    interrupts_json: Mapped[dict] = mapped_column("interrupts_json", JsonbSafe, server_default=text("'{}'::jsonb"))
+    # Writers only move this forward, so a late run cannot overwrite newer cached state.
+    values_checkpoint_id: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Indexes for performance
     __table_args__ = (Index("idx_thread_user", "user_id"),)

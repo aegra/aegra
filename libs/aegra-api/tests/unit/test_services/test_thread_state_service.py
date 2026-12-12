@@ -1,9 +1,12 @@
 """Unit tests for ThreadStateService."""
 
 from datetime import UTC, datetime
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
-from aegra_api.services.thread_state_service import ThreadStateService
+import psycopg
+import pytest
+
+from aegra_api.services.thread_state_service import ThreadStateService, ThreadValues
 from tests.fixtures.langgraph import make_interrupt, make_snapshot, make_task
 
 TEST_INTERRUPT_ID = "5a2c7e24fdc253a5c72d91717e662021"
@@ -128,3 +131,83 @@ def test_convert_snapshots_to_thread_states_skips_failures():
 
     assert result == ["converted"]
     assert mock_convert.call_count == 2
+
+
+class TestExtractThreadValues:
+    def test_matches_the_state_endpoint_values_and_keys_interrupts_by_task(self) -> None:
+        service = ThreadStateService()
+        interrupt = make_interrupt(value="approve?", interrupt_id="int-1")
+        snapshot = make_snapshot(
+            {"messages": [{"type": "human", "content": "hi"}]},
+            {"configurable": {"checkpoint_id": "cp-1", "checkpoint_ns": ""}},
+            tasks=(
+                make_task(id="task-a", interrupts=(interrupt,)),
+                make_task(id="task-b", name="node_2", interrupts=()),
+            ),
+            interrupts=(interrupt,),
+        )
+
+        result = service.extract_thread_values(snapshot, "thread-1")
+
+        state = service.convert_snapshot_to_thread_state(snapshot, "thread-1").model_dump(mode="json")
+        assert result.values == state["values"]
+        assert result.interrupts == {"task-a": [{"value": "approve?", "id": "int-1"}]}
+        assert result.checkpoint_id == "cp-1"
+
+    def test_empty_state_has_no_values_interrupts_or_checkpoint(self) -> None:
+        service = ThreadStateService()
+
+        result = service.extract_thread_values(make_snapshot({}, {}), "thread-1")
+
+        assert result == ThreadValues(values={}, interrupts={}, checkpoint_id=None)
+
+    def test_raises_for_a_state_the_state_endpoint_cannot_return(self) -> None:
+        service = ThreadStateService()
+
+        with pytest.raises(ValueError):
+            service.extract_thread_values(make_snapshot("scalar-root", {}), "thread-1")
+
+
+class TestReadThreadValues:
+    async def test_reads_the_latest_checkpoint_with_the_given_config(self) -> None:
+        service = ThreadStateService()
+        graph = MagicMock()
+        graph.aget_state = AsyncMock(
+            return_value=make_snapshot({"count": 1}, {"configurable": {"checkpoint_id": "cp"}})
+        )
+        config = {"configurable": {"thread_id": "thread-1"}}
+
+        result = await service.read_thread_values(graph, config, "thread-1")
+
+        assert result == ThreadValues(values={"count": 1}, interrupts={}, checkpoint_id="cp")
+        graph.aget_state.assert_awaited_once_with(config)
+
+    @pytest.mark.parametrize(
+        "error",
+        [ValueError("No checkpointer set"), psycopg.OperationalError("down"), RuntimeError("pool closed")],
+    )
+    async def test_returns_none_when_the_checkpoint_cannot_be_read(self, error: Exception) -> None:
+        service = ThreadStateService()
+        graph = MagicMock()
+        graph.aget_state = AsyncMock(side_effect=error)
+
+        assert await service.read_thread_values(graph, {}, "thread-1") is None
+
+    async def test_returns_none_when_the_state_cannot_be_converted(self) -> None:
+        service = ThreadStateService()
+        graph = MagicMock()
+        graph.aget_state = AsyncMock(return_value=make_snapshot("scalar-root", {}))
+
+        assert await service.read_thread_values(graph, {}, "thread-1") is None
+
+    async def test_does_not_log_state_payloads(self) -> None:
+        service = ThreadStateService()
+        graph = MagicMock()
+        graph.aget_state = AsyncMock(side_effect=ValueError("secret-payload"))
+
+        with patch("aegra_api.services.thread_state_service.logger") as mock_logger:
+            await service.read_thread_values(graph, {}, "thread-1")
+
+        logged = str(mock_logger.warning.call_args)
+        assert "secret-payload" not in logged
+        assert mock_logger.warning.call_args.kwargs == {"thread_id": "thread-1", "error": "ValueError"}

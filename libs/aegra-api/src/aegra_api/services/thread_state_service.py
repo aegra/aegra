@@ -1,14 +1,39 @@
 """Thread state conversion service"""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+import psycopg
 import structlog
+from pydantic_core import PydanticSerializationError
 
 from aegra_api.core.serializers import LangGraphSerializer
+from aegra_api.core.serializers.base import SerializationError
 from aegra_api.models.threads import ThreadCheckpoint, ThreadState
 
 logger = structlog.getLogger(__name__)
+
+# Reading or converting a checkpoint can fail on the database, the checkpoint serde or the state shape.
+_THREAD_VALUES_ERRORS = (
+    ValueError,
+    TypeError,
+    RuntimeError,
+    KeyError,
+    OSError,
+    psycopg.Error,
+    PydanticSerializationError,
+    SerializationError,
+)
+
+
+@dataclass(frozen=True)
+class ThreadValues:
+    """The latest checkpoint's values and task-keyed interrupts, as cached on the thread row."""
+
+    values: dict[str, Any]
+    interrupts: dict[str, list[dict[str, Any]]]
+    checkpoint_id: str | None
 
 
 class ThreadStateService:
@@ -74,6 +99,29 @@ class ThreadStateService:
                 f"(thread_id={thread_id}, snapshot_type={type(snapshot).__name__})"
             )
             raise
+
+    def extract_thread_values(self, snapshot: Any, thread_id: str) -> ThreadValues:
+        """Project a snapshot to the values and interrupts GET /threads/{id}/state returns for it."""
+        state = self.convert_snapshot_to_thread_state(snapshot, thread_id).model_dump(mode="json")
+        interrupts = {str(task["id"]): task["interrupts"] for task in state["tasks"] if task.get("interrupts")}
+        return ThreadValues(values=state["values"], interrupts=interrupts, checkpoint_id=state["checkpoint_id"])
+
+    async def read_thread_values(self, graph: Any, config: dict[str, Any], thread_id: str) -> ThreadValues | None:
+        """Read the latest checkpoint for the thread cache; None when it cannot be read."""
+        try:
+            snapshot = await graph.aget_state(config)
+        except _THREAD_VALUES_ERRORS as exc:
+            logger.warning("Could not read thread state for the cache", thread_id=thread_id, error=type(exc).__name__)
+            return None
+        if snapshot is None:
+            return None
+        try:
+            return self.extract_thread_values(snapshot, thread_id)
+        except _THREAD_VALUES_ERRORS as exc:
+            logger.warning(
+                "Could not convert thread state for the cache", thread_id=thread_id, error=type(exc).__name__
+            )
+            return None
 
     def convert_snapshots_to_thread_states(self, snapshots: list[Any], thread_id: str) -> list[ThreadState]:
         """Convert multiple snapshots to ThreadState objects"""

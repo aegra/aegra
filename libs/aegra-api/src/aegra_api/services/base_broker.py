@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.models.enums import RunCancellationAction
 
 # How long a finished run's events stay replayable, both backends. Reconnects
@@ -16,16 +17,6 @@ class BaseRunBroker(ABC):
 
     Handles both live event broadcast and replay storage for SSE reconnection.
     """
-
-    @abstractmethod
-    async def put(self, event_id: str, payload: Any, *, resumable: bool = True) -> None:
-        """Publish an event to live subscribers and optionally store for replay.
-
-        Args:
-            event_id: Unique event identifier (format: {run_id}_event_{seq}).
-            payload: The event data (typically a tuple like ("values", {...})).
-            resumable: If True, store the event for replay on reconnect.
-        """
 
     @abstractmethod
     def aiter(self) -> AsyncIterator[tuple[str, Any]]:
@@ -98,19 +89,21 @@ class BaseBrokerManager(ABC):
 
     @abstractmethod
     async def get_event_sequence(self, run_id: str) -> int:
-        """Return the current (highest) event sequence number for a run.
+        """Return the current event sequence number for a run."""
 
-        Used by signal methods (cancel, error) to generate the next event ID
-        when they need to inject events into a run's stream.
-        """
+    @abstractmethod
+    async def publish(
+        self,
+        run_id: str,
+        payload: tuple[str, Any],
+        *,
+        attempt: RunAttempt | None,
+        thread_id: str,
+        user_id: str,
+        resumable: bool = True,
+    ) -> None:
+        """Assign the public event ID when accepting graph output for this run."""
 
-    async def allocate_event_id(self, run_id: str) -> str:
-        """Atomically allocate the next event sequence number and return event_id.
-
-        Default implementation uses get_event_sequence + 1 (not atomic).
-        Redis backend overrides with atomic INCR.
-        """
-        from aegra_api.utils import generate_event_id
-
-        counter = await self.get_event_sequence(run_id) + 1
-        return generate_event_id(run_id, counter)
+    @abstractmethod
+    async def finish(self, run_id: str, status: str, *, error: dict[str, str] | None = None) -> None:
+        """Seal the stream on behalf of the actor that committed the terminal state."""

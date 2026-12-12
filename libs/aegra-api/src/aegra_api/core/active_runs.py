@@ -18,6 +18,7 @@ class RunAttempt:
     claim_id: str = field(init=False)
     job_task: asyncio.Task[None] | None = None
     lease_deadline: float | None = None
+    stream_revision: str | None = None
     completed: bool = False
     lost: bool = False
     draining: bool = False

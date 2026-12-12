@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from aegra_api.models import Run
+from aegra_api.models import Run, User
+from aegra_api.models.run_job import RunIdentity, RunJob
+from aegra_api.services.broker import BrokerManager
 from aegra_api.services.streaming_service import StreamingService
 
 
@@ -15,157 +17,40 @@ from aegra_api.services.streaming_service import StreamingService
 class TestStreamingService:
     """Test StreamingService class"""
 
-    async def test_next_event_counter(self) -> None:
-        """Test event counter update logic"""
+    async def test_put_and_cancel_preserve_event_ids_and_skip_repeat_cancel(self) -> None:
+        manager = BrokerManager()
         service = StreamingService()
-        run_id = "run-123"
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            job = RunJob(
+                identity=RunIdentity(run_id="run", thread_id="thread", graph_id="graph"), user=User(identity="user")
+            )
+            publish = service.publisher(job, attempt=None)
+            await publish(("values", {"a": 1}))
+            await service.signal_run_cancelled("run")
+            await service.signal_run_cancelled("run")
+        broker = manager.get_or_create_broker("run")
+        assert broker.is_finished()
+        assert await broker.replay(None) == [
+            ("run_event_1", ("values", {"a": 1})),
+            ("run_event_2", ("end", {"status": "interrupted"})),
+        ]
 
-        # Initial counter
-        count = service._next_event_counter(run_id, "run-123_event_5")
-        assert count == 5
-        assert service.event_counters[run_id] == 5
-
-        # Lower counter should be ignored
-        count = service._next_event_counter(run_id, "run-123_event_3")
-        assert count == 5
-        assert service.event_counters[run_id] == 5
-
-        # Higher counter should update
-        count = service._next_event_counter(run_id, "run-123_event_10")
-        assert count == 10
-        assert service.event_counters[run_id] == 10
-
-        # Malformed event id should handle gracefully
-        count = service._next_event_counter(run_id, "invalid")
-        assert count == 10  # Should remain unchanged
-
-    async def test_put_to_broker(self) -> None:
-        """Test putting event to broker"""
+    @pytest.mark.parametrize("error_type", [None, "ValueError"])
+    async def test_run_error_and_end_are_adjacent_and_close_the_stream(self, error_type: str | None) -> None:
+        manager = BrokerManager()
         service = StreamingService()
-        run_id = "run-123"
-        event_id = "run-123_event_1"
-        raw_event = {"data": "test"}
-
-        mock_broker = AsyncMock()
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-
-            await service.put_to_broker(run_id, event_id, raw_event)
-
-            mock_manager.get_or_create_broker.assert_called_with(run_id)
-            mock_broker.put.assert_awaited_with(event_id, raw_event)
-            assert service.event_counters[run_id] == 1
-
-    async def test_signal_run_cancelled(self) -> None:
-        """Test signalling run cancellation"""
-        service = StreamingService()
-        run_id = "run-123"
-
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.put = AsyncMock()
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-            mock_manager.allocate_event_id = AsyncMock(return_value="run-123_event_1")
-
-            await service.signal_run_cancelled(run_id)
-
-            # Should put end event
-            mock_broker.put.assert_awaited()
-            args = mock_broker.put.call_args
-            assert args[0][1] == ("end", {"status": "interrupted"})
-
-            # Should cleanup broker
-            mock_manager.cleanup_broker.assert_called_with(run_id)
-
-    async def test_signal_run_cancelled_skips_when_finished(self) -> None:
-        """Test that signal_run_cancelled is a no-op when broker is finished"""
-        service = StreamingService()
-
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = True
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-
-            await service.signal_run_cancelled("run-123")
-
-            mock_manager.cleanup_broker.assert_not_called()
-
-    async def test_signal_run_error(self) -> None:
-        """Test signalling run error sends error event then end event"""
-        service = StreamingService()
-        run_id = "run-123"
-        error_msg = "Something went wrong"
-        error_type = "ValueError"
-
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.put = AsyncMock()
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-            mock_manager.allocate_event_id = AsyncMock(side_effect=["run-123_event_1", "run-123_event_2"])
-
-            await service.signal_run_error(run_id, error_msg, error_type)
-
-            # Should put error event first, then end event
-            assert mock_broker.put.await_count == 2
-            call_args_list = mock_broker.put.call_args_list
-
-            # First call should be error event
-            first_call = call_args_list[0]
-            event_type_val, event_data = first_call[0][1]
-            assert event_type_val == "error"
-            assert event_data["error"] == error_type
-            assert event_data["message"] == error_msg
-
-            # Second call should be end event
-            second_call = call_args_list[1]
-            end_type, end_data = second_call[0][1]
-            assert end_type == "end"
-            assert end_data["status"] == "error"
-
-            # Should cleanup broker
-            mock_manager.cleanup_broker.assert_called_with(run_id)
-
-    async def test_signal_run_error_skips_when_finished(self) -> None:
-        """Test that signal_run_error is a no-op when broker is finished"""
-        service = StreamingService()
-
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = True
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-
-            await service.signal_run_error("run-123", "error msg")
-
-            mock_manager.cleanup_broker.assert_not_called()
-
-    async def test_signal_run_error_default_type(self) -> None:
-        """Test signal_run_error with default error type"""
-        service = StreamingService()
-        run_id = "run-123"
-        error_msg = "Generic error"
-
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.put = AsyncMock()
-
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
-            mock_manager.get_or_create_broker.return_value = mock_broker
-            mock_manager.allocate_event_id = AsyncMock(side_effect=["run-123_event_1", "run-123_event_2"])
-
-            await service.signal_run_error(run_id, error_msg)
-
-            call_args = mock_broker.put.call_args_list[0]
-            event_type_val, event_data = call_args[0][1]
-            assert event_type_val == "error"
-            assert event_data["error"] == "Error"
-            assert event_data["message"] == error_msg
+        with patch("aegra_api.services.streaming_service.broker_manager", manager):
+            if error_type:
+                await service.signal_run_error("run", "failed", error_type)
+            else:
+                await service.signal_run_error("run", "failed")
+            await service.signal_run_error("run", "duplicate")
+        broker = manager.get_or_create_broker("run")
+        assert broker.is_finished()
+        assert await broker.replay(None) == [
+            ("run_event_1", ("error", {"error": error_type or "Error", "message": "failed"})),
+            ("run_event_2", ("end", {"status": "error"})),
+        ]
 
     async def test_stream_run_execution(self) -> None:
         """Test overall streaming execution with replay + live"""
@@ -387,13 +272,3 @@ class TestStreamingService:
         with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
             await service.cleanup_run(run_id)
             mock_manager.cleanup_broker.assert_called_with(run_id)
-
-    async def test_cleanup_run_drops_the_event_counter(self) -> None:
-        """The counter dict is global and unbounded; a finished run must leave no entry."""
-        service = StreamingService()
-        service.event_counters["run-123"] = 7
-
-        with patch("aegra_api.services.streaming_service.broker_manager"):
-            await service.cleanup_run("run-123")
-
-        assert "run-123" not in service.event_counters

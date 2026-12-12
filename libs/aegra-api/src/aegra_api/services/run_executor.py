@@ -16,7 +16,6 @@ from aegra_api.core.active_runs import RunAttempt, active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.otel import flush_otel_spans
-from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
@@ -197,9 +196,9 @@ async def _stream_graph(
     ):
         try:
             if job.execution.event_streaming_v2:
-                await _stream_native_v2(job, graph, execution_input, run_config, result)
+                await _stream_native_v2(job, graph, execution_input, run_config, result, attempt=attempt)
             else:
-                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result, attempt=attempt)
         finally:
             # Also after a failure or cancel, so the cache shows what the run checkpointed before it stopped.
             # Thread config, not run_config: a run forked from an old checkpoint must read the newest one.
@@ -220,9 +219,11 @@ async def _stream_legacy(
     run_config: dict[str, Any],
     stream_modes: list[str],
     result: _GraphResult,
+    *,
+    attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the v1 producer (legacy SSE endpoints)."""
-    run_id = job.identity.run_id
+    publish = streaming_service.publisher(job, attempt=attempt)
     async for event_type, event_data in stream_graph_events(
         graph=graph,
         input_data=execution_input,
@@ -234,8 +235,7 @@ async def _stream_legacy(
         on_checkpoint=lambda _: None,
         on_task_result=lambda _: None,
     ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (event_type, event_data))
+        await publish((event_type, event_data))
 
         if isinstance(event_data, dict) and "__interrupt__" in event_data:
             result.has_interrupt = True
@@ -251,6 +251,8 @@ async def _stream_native_v2(
     execution_input: Any,
     run_config: dict[str, Any],
     result: _GraphResult,
+    *,
+    attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the native v3 protocol producer (Agent Protocol v2).
 
@@ -258,7 +260,7 @@ async def _stream_native_v2(
     Interrupts ride on a ``values`` event's ``params.interrupts``; the final
     state is the last ``values`` event's ``params.data``.
     """
-    run_id = job.identity.run_id
+    publish = streaming_service.publisher(job, attempt=attempt)
     async for method, event in stream_native_v3_events(
         graph=graph,
         input_data=execution_input,
@@ -266,8 +268,7 @@ async def _stream_native_v2(
         context=job.execution.context,
         durability=job.execution.durability,
     ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (method, event))
+        await publish((method, event))
 
         params = event.get("params", {})
         data = params.get("data")

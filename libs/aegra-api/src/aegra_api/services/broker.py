@@ -11,7 +11,7 @@ from typing import Any
 
 import structlog
 
-from aegra_api.core.active_runs import active_runs
+from aegra_api.core.active_runs import RunAttempt, active_runs
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS, BaseBrokerManager, BaseRunBroker
 from aegra_api.settings import settings
@@ -176,11 +176,36 @@ class BrokerManager(BaseBrokerManager):
 
         broker = self.get_or_create_broker(run_id)
         if emit_end_event and not broker.is_finished():
-            event_id = await self.allocate_event_id(run_id)
+            event_id = await self._allocate_event_id(run_id)
             await broker.put(event_id, ("end", {"status": "interrupted"}))
             self.cleanup_broker(run_id)
 
-    async def allocate_event_id(self, run_id: str) -> str:
+    async def publish(
+        self,
+        run_id: str,
+        payload: tuple[str, Any],
+        *,
+        attempt: RunAttempt | None,
+        thread_id: str,
+        user_id: str,
+        resumable: bool = True,
+    ) -> None:
+        if payload[0] in {"end", "error"}:
+            logger.warning("Ignoring reserved terminal event from graph", run_id=run_id)
+            return
+
+        broker = self.get_or_create_broker(run_id)
+        await broker.put(await self._allocate_event_id(run_id), payload, resumable=resumable)
+
+    async def finish(self, run_id: str, status: str, *, error: dict[str, str] | None = None) -> None:
+        broker = self.get_or_create_broker(run_id)
+        if broker.is_finished():
+            return
+        if error is not None:
+            await broker.put(await self._allocate_event_id(run_id), ("error", error))
+        await broker.put(await self._allocate_event_id(run_id), ("end", {"status": status}))
+
+    async def _allocate_event_id(self, run_id: str) -> str:
         """Allocate the next event ID using an in-memory counter."""
         seq = self._event_counters.get(run_id, 0) + 1
         self._event_counters[run_id] = seq

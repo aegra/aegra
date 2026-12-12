@@ -134,6 +134,23 @@ class TestBrokerManager:
     """Test BrokerManager class"""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("event", ["end", "error"])
+    async def test_publish_ignores_reserved_graph_events(self, event: str) -> None:
+        manager = BrokerManager()
+        broker = manager.get_or_create_broker("run-1")
+
+        await manager.publish("run-1", (event, {}), attempt=None, thread_id="thread", user_id="user")
+        assert not broker.is_finished()
+        assert await manager.get_event_sequence("run-1") == 0
+
+        await manager.publish("run-1", ("messages", "next"), attempt=None, thread_id="thread", user_id="user")
+        await manager.finish("run-1", "success")
+        assert await broker.replay(None) == [
+            ("run-1_event_1", ("messages", "next")),
+            ("run-1_event_2", ("end", {"status": "success"})),
+        ]
+
+    @pytest.mark.asyncio
     async def test_broker_manager_initialization(self):
         """Test BrokerManager initialization"""
         manager = BrokerManager()
@@ -270,8 +287,8 @@ class TestReplayRetention:
     @pytest.mark.asyncio
     async def test_finished_broker_is_swept_past_the_window(self) -> None:
         manager = BrokerManager()
+        await manager.publish("run-1", ("values", {}), attempt=None, thread_id="thread", user_id="user")
         self._finish_at(manager.get_or_create_broker("run-1"), seconds_ago=REPLAY_RETENTION_SECONDS + 60)
-        await manager.allocate_event_id("run-1")
 
         assert manager.sweep_expired_brokers() == ["run-1"]
         assert manager.get_broker("run-1") is None

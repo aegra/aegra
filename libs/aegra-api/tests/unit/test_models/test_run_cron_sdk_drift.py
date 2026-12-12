@@ -1,4 +1,4 @@
-"""Every JSON key ``langgraph_sdk`` can send for a run or a cron must be a declared field (#503).
+"""Every JSON key ``langgraph_sdk`` can send for a run, a cron or a thread search must be a declared field (#503).
 
 Pydantic drops undeclared keys, so a field added by a new SDK release would
 vanish without an error. This fails first and names the release.
@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from aegra_api.models.crons import CronCreate, CronUpdate
 from aegra_api.models.runs import RunCreate
+from aegra_api.models.threads import ThreadSearchRequest
 
 SDK_VERSION = version("langgraph-sdk")
 
@@ -102,6 +103,7 @@ async def _sent_body(method_path: str) -> dict[str, Any]:
         ("crons.create", CronCreate),
         ("crons.create_for_thread", CronCreate),
         ("crons.update", CronUpdate),
+        ("threads.search", ThreadSearchRequest),
     ],
 )
 async def test_every_sdk_body_key_is_a_declared_field(method_path: str, model: type[BaseModel]) -> None:

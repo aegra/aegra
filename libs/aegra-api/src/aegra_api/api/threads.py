@@ -10,6 +10,8 @@ from uuid import uuid4
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +36,7 @@ from aegra_api.models import (
     ThreadList,
     ThreadPruneRequest,
     ThreadPruneResponse,
+    ThreadSearchItem,
     ThreadSearchRequest,
     ThreadState,
     ThreadStateUpdate,
@@ -49,6 +52,7 @@ from aegra_api.services.run_status import interrupt_run_before_delete, store_thr
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
+from aegra_api.utils.json_path import parse_extract_path, resolve_extract_path
 from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
 from aegra_api.utils.run_utils import checkpoint_coordinates
 
@@ -185,6 +189,35 @@ def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | 
             "interrupts": interrupts if isinstance(interrupts, dict) else {},
         }
     )
+
+
+# --- select / extract for /threads/search ---
+
+_STATE_COLUMNS: dict[str, Any] = {"values": ThreadORM.values_json, "interrupts": ThreadORM.interrupts_json}
+
+
+def _state_fields_needed(request: ThreadSearchRequest) -> set[str]:
+    """The cached state fields (values, interrupts) the response reads, so the rest stay unloaded."""
+    if request.select is None:
+        return set(_STATE_COLUMNS)
+    roots = {parse_extract_path(path)[0] for path in (request.extract or {}).values()}
+    return (set(request.select) | roots) & set(_STATE_COLUMNS)
+
+
+def _project_thread(thread_orm: ThreadORM, request: ThreadSearchRequest, state_fields: set[str]) -> dict[str, Any]:
+    """One search result with only the selected fields, plus `extracted` when the request has `extract`."""
+    full = _serialize_thread_summary(thread_orm).model_dump()
+    if "values" in state_fields:
+        values = getattr(thread_orm, "values_json", None)
+        full["values"] = values if isinstance(values, dict) else None
+    if "interrupts" in state_fields:
+        interrupts = getattr(thread_orm, "interrupts_json", None)
+        full["interrupts"] = interrupts if isinstance(interrupts, dict) else {}
+
+    item = dict(full) if request.select is None else {name: full[name] for name in request.select}
+    if request.extract is not None:
+        item["extracted"] = {alias: resolve_extract_path(full, path) for alias, path in request.extract.items()}
+    return item
 
 
 # --- Endpoints ---
@@ -991,20 +1024,24 @@ async def prune_threads(
     return ThreadPruneResponse(pruned_count=count, pruned=count)
 
 
-@router.post("/threads/search", response_model=list[Thread])
+# exclude_unset: a search without extract must not grow an `extracted: null` key.
+@router.post("/threads/search", response_model=list[ThreadSearchItem], response_model_exclude_unset=True)
 async def search_threads(
     request: ThreadSearchRequest,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
-) -> list[Thread]:
+) -> list[Thread] | JSONResponse:
     """Search threads with filters.
 
-    Filter by status or metadata key-value pairs. Results are paginated via
-    `limit` and `offset` and ordered by creation time (newest first).
+    Filter by IDs, status, metadata or state values. Results are paginated via
+    `limit` and `offset` and ordered by creation time (newest first). Use
+    `select` to return only some fields and `extract` to read single paths
+    out of each thread's values, metadata or interrupts.
     """
     # Authorization check
     ctx = build_auth_context(user, "threads", "search")
-    value = request.model_dump()
+    # select and extract shape the response, they filter nothing.
+    value = request.model_dump(exclude={"select", "extract"})
     filters = await handle_event(ctx, value)
 
     stmt = select(ThreadORM).where(ThreadORM.user_id == user.identity)
@@ -1022,6 +1059,12 @@ async def search_threads(
         # AssistantService.search_assistants for cross-endpoint consistency.
         stmt = stmt.where(ThreadORM.metadata_json.op("@>")(request.metadata))
 
+    if request.values:
+        stmt = stmt.where(ThreadORM.values_json.op("@>")(request.values))
+
+    if request.ids is not None:
+        stmt = stmt.where(ThreadORM.thread_id.in_(request.ids))
+
     offset = request.offset or 0
     limit = request.limit if request.limit is not None else effective_search_limit()
     column, asc = _resolve_sort(request)
@@ -1030,10 +1073,15 @@ async def search_threads(
     # primary sort key has duplicates (status buckets, microsecond ties).
     stmt = stmt.order_by(direction, ThreadORM.thread_id.asc()).offset(offset).limit(limit)
 
+    if request.select is None and request.extract is None:
+        result = await session.scalars(stmt)
+        return [_serialize_thread(t) for t in result.all()]
+
+    state_fields = _state_fields_needed(request)
+    # Unread state columns stay out of the query: a thread's values can hold its whole conversation.
+    stmt = stmt.options(
+        *(defer(col, raiseload=True) for name, col in _STATE_COLUMNS.items() if name not in state_fields)
+    )
     result = await session.scalars(stmt)
-    rows = result.all()
-
-    # Use safe serialization
-    threads_models = [_serialize_thread(t) for t in rows]
-
-    return threads_models
+    items = [_project_thread(t, request, state_fields) for t in result.all()]
+    return JSONResponse(jsonable_encoder(items))

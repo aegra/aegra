@@ -755,7 +755,7 @@ def test_v2_input_respond_authorizes_the_resumed_assistant(
     assert seen == [("threads", "create_run", "agent"), ("assistants", "read", "agent"), ("threads", "read", None)]
 
 
-# --- a returned filter must hide the thread on every by-id read, search and delete --------------
+# --- a returned filter must hide the thread on every by-id route --------------
 
 
 def _filter_auth() -> Auth:
@@ -800,6 +800,7 @@ FILTERED_THREAD_ROUTES = [
     ("GET", "/threads/t-1/state", None),
     ("POST", "/threads/t-1/state", {}),
     ("POST", "/threads/t-1/state", {"subgraphs": True}),
+    ("POST", "/threads/t-1/state", {"values": {"count": 1}}),
     ("GET", "/threads/t-1/state/ckpt-1", None),
     ("POST", "/threads/t-1/state/checkpoint", {}),
     ("GET", "/threads/t-1/history", None),
@@ -809,6 +810,8 @@ FILTERED_THREAD_ROUTES = [
     ("GET", "/threads/t-1/runs/r-1/join", None),
     ("GET", "/threads/t-1/runs/r-1/stream", None),
     ("POST", "/threads/t-1/stream/events", {}),
+    ("PATCH", "/threads/t-1/runs/r-1", {}),
+    ("POST", "/threads/t-1/runs/r-1/cancel", None),
     ("DELETE", "/threads/t-1/runs/r-1", None),
 ]
 
@@ -828,29 +831,6 @@ def test_thread_the_filter_hides_is_a_404_on_every_by_id_route(
     assert response.status_code == 404, f"{method} {path} returned {response.status_code} for a filtered-out thread"
     assert "Thread 't-1' not found" in response.text
     assert len(seen) == 1
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        ("POST", "/threads/t-1/state", {"values": {}}),
-        ("PATCH", "/threads/t-1/runs/r-1", {}),
-        ("POST", "/threads/t-1/runs/r-1/cancel", None),
-    ],
-)
-def test_update_routes_do_not_read_the_returned_dict_as_a_filter(
-    method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """On threads.update a returned dict edits the request (PATCH /threads merges its metadata)."""
-    from aegra_api.core import auth_scope
-
-    app = _build_app(_filter_auth(), monkeypatch)
-    seen = _hidden_rows(app, monkeypatch, (auth_scope, "get_session_maker"))
-
-    with TestClient(app, raise_server_exceptions=False) as client:
-        client.request(method, path, json=body)
-
-    assert not any("thread.metadata" in str(stmt) for stmt in seen)
 
 
 def test_run_on_an_assistant_the_filter_hides_is_a_404(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -73,6 +73,45 @@ class TestThreadAuthorization:
         elog("Thread create with team_id injection", {"response": thread})
 
     @pytest.mark.asyncio
+    async def test_thread_patch_applies_team_filter_and_persists_handler_metadata(self) -> None:
+        owner = get_auth_headers(get_auth_token("alice", team_id="team456"))
+        other_team = get_auth_headers(get_auth_token("alice", team_id="team789"))
+        async with httpx.AsyncClient(base_url=get_server_url(), headers=owner, timeout=10.0) as client:
+            created = (
+                (await client.post("/threads", json={"metadata": {"title": "original"}})).raise_for_status().json()
+            )
+            path = f"/threads/{created['thread_id']}"
+            patch = {"metadata": {"title": "updated"}}
+
+            try:
+                denied = await client.patch(path, headers=other_team, json=patch)
+                assert denied.status_code == 404, denied.text
+                assert (await client.get(path)).raise_for_status().json() == created
+
+                allowed = await client.patch(path, json=patch)
+                assert allowed.status_code == 200, allowed.text
+                expected = {**created["metadata"], "title": "updated", "updated_by": "alice"}
+                assert allowed.json()["metadata"] == expected
+                assert (await client.get(path)).raise_for_status().json()["metadata"] == expected
+            finally:
+                (await client.delete(path)).raise_for_status()
+
+    @pytest.mark.asyncio
+    async def test_thread_state_update_returns_404_for_a_non_matching_team(self) -> None:
+        owner = get_auth_headers(get_auth_token("alice", team_id="team456"))
+        other_team = get_auth_headers(get_auth_token("alice", team_id="team789"))
+        async with httpx.AsyncClient(base_url=get_server_url(), headers=owner, timeout=10.0) as client:
+            created = (await client.post("/threads", json={})).raise_for_status().json()
+            path = f"/threads/{created['thread_id']}"
+
+            try:
+                denied = await client.post(f"{path}/state", headers=other_team, json={"values": {"count": 1}})
+                assert denied.status_code == 404, denied.text
+                assert denied.json()["message"] == f"Thread '{created['thread_id']}' not found"
+            finally:
+                (await client.delete(path)).raise_for_status()
+
+    @pytest.mark.asyncio
     async def test_thread_list_applies_filters(self):
         """Test that thread list/search applies filters from @auth.on.threads.search"""
         # Use httpx for GET /threads (list endpoint) since SDK doesn't have a direct list method

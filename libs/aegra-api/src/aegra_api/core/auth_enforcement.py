@@ -30,9 +30,7 @@ from aegra_api.core.auth_registry import is_self_dispatching, lookup_route_auth
 from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.models.auth import User
 
-# A returned dict filters these. On threads.update it edits the request instead (PATCH /threads
-# merges its metadata), so applying it as a filter there would 404 handlers written for that.
-FILTERED_THREAD_ACTIONS: frozenset[str] = frozenset({"read", "search", "delete"})
+FILTERED_THREAD_ACTIONS: frozenset[str] = frozenset({"read", "search", "update", "delete"})
 
 logger = structlog.getLogger(__name__)
 

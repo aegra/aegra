@@ -188,6 +188,7 @@ async def _stream_graph(
         langgraph_service.get_graph(
             job.identity.graph_id,
             config=run_config,
+            attempt=attempt,
             access_context="threads.create_run",
             user=job.user,
             context=job.execution.context,

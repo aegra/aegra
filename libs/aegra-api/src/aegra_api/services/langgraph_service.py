@@ -10,6 +10,7 @@ Architecture:
 import asyncio
 import copy
 import importlib.util
+import inspect
 import json
 import sys
 from collections.abc import AsyncIterator, Callable
@@ -22,12 +23,15 @@ from uuid import uuid5
 import structlog
 from langchain_core.callbacks import BaseCallbackManager
 from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import StateGraph
 from langgraph.pregel import Pregel
+from langgraph.store.base import BaseStore
 from langgraph_sdk.auth.types import BaseUser
 from sqlalchemy import func, select
 
 from aegra_api.constants import ASSISTANT_NAMESPACE_UUID, SYSTEM_USER_ID
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.auth_middleware import auth_module_configured
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
@@ -47,6 +51,7 @@ from aegra_api.services.graph_factory import (
     invoke_factory,
     is_factory,
 )
+from aegra_api.services.worker_checkpointer import WorkerCheckpointer
 from aegra_api.utils.run_utils import (
     AUTH_USER_CONFIG_KEYS,
     SERVER_OWNED_CONFIG_KEYS,
@@ -96,6 +101,55 @@ def _copy_graph_config(config: RunnableConfig | None) -> RunnableConfig | None:
         handlers = callbacks if isinstance(callbacks, list) else [] if callbacks is None else [callbacks]
     # Handlers like Langfuse's hold clients deepcopy cannot rebuild; pre-seeding the memo reuses them as-is.
     return copy.deepcopy(config, memo={id(handler): handler for handler in handlers})
+
+
+def _bind_persistence(
+    graph: Pregel,
+    *,
+    graph_id: str,
+    checkpointer: AsyncPostgresSaver,
+    store: BaseStore,
+    config: dict[str, Any] | None,
+    factory: bool,
+) -> Pregel:
+    worker = isinstance(checkpointer, WorkerCheckpointer)
+    update: dict[str, Any] = {"checkpointer": checkpointer, "store": store}
+    try:
+        # Pregel.copy is shallow. A cached graph or a factory returning a shared
+        # definition must not inherit metadata written by a previous worker.
+        if worker or not factory:
+            update["config"] = _copy_graph_config(graph.config)
+        bound = graph.copy(update=update)
+    except (AttributeError, TypeError, ValueError, RuntimeError, copy.Error) as exc:
+        if worker:
+            raise RuntimeError(f"Graph '{graph_id}' cannot install the worker checkpointer") from exc
+        logger.warning(
+            "graph_checkpointer_injection_failed",
+            graph_id=graph_id,
+            exc=str(exc),
+            msg="Graph does not support checkpointer injection; running without persistence",
+        )
+        return graph
+
+    if worker:
+        if bound is graph or not isinstance(bound, Pregel) or bound.checkpointer is not checkpointer:
+            raise RuntimeError(f"Graph '{graph_id}' did not retain the worker checkpointer on a fresh copy")
+        # A custom resolver can ignore the injected saver or change it between a
+        # preflight check and invocation. Require LangGraph's own selection path.
+        for hook in ("_defaults", "_resolve_checkpointer", "_apply_checkpointer_allowlist"):
+            expected = getattr(Pregel, hook, None)
+            if not callable(expected):
+                raise RuntimeError(f"Unsupported LangGraph version: worker checkpointer requires Pregel.{hook}")
+            if inspect.getattr_static(bound, hook, None) is not expected:
+                raise RuntimeError(f"Graph '{graph_id}' overrides worker checkpointer selection")
+        # LangGraph gives a parent graph's configurable override precedence over
+        # graph.checkpointer. Root shorthand is also folded into configurable.
+        for source in (bound.config, config):
+            if source and (
+                "__pregel_checkpointer" in source or "__pregel_checkpointer" in (source.get("configurable") or {})
+            ):
+                raise RuntimeError(f"Graph '{graph_id}' overrides the worker checkpointer")
+    return bound
 
 
 def _parse_graph_config_entry(graph_id: str, graph_config: object) -> GraphRegistryEntry:
@@ -400,6 +454,7 @@ class LangGraphService:
         access_context: AccessContext = "threads.create_run",
         user: User | BaseUser | None = None,
         context: dict[str, Any] | None = None,
+        attempt: RunAttempt | None = None,
     ) -> AsyncIterator[Pregel]:
         """Get a graph instance for execution with checkpointer/store injected.
 
@@ -424,6 +479,7 @@ class LangGraphService:
 
         Args:
             graph_id: The graph identifier from aegra.json.
+            attempt: Worker claim to protect checkpoint writes, if executing a queued job.
             config: The ``RunnableConfig`` dict for this request.
             access_context: Why the graph is being accessed.
             user: The authenticated user (or ``None`` for anonymous access).
@@ -440,6 +496,10 @@ class LangGraphService:
         from aegra_api.core.database import db_manager
 
         checkpointer = db_manager.get_checkpointer()
+        if attempt is not None:
+            if user is None:
+                raise RuntimeError("Worker checkpointing requires a user")
+            checkpointer = WorkerCheckpointer(checkpointer, attempt, user.identity)
         store = db_manager.get_store()
 
         # Resolve the factory callable. Normally populated by
@@ -474,49 +534,19 @@ class LangGraphService:
                 if isinstance(graph_obj, StateGraph):
                     graph_obj = graph_obj.compile()
 
-                # Inject checkpointer/store into the factory-produced graph
-                try:
-                    graph_to_use = graph_obj.copy(update={"checkpointer": checkpointer, "store": store})
-                except Exception as exc:
-                    logger.warning(
-                        "graph_checkpointer_injection_failed",
-                        graph_id=graph_id,
-                        exc=str(exc),
-                        msg="Graph does not support checkpointer injection; running without persistence",
-                    )
-                    graph_to_use = graph_obj
-
-                yield graph_to_use
-        else:
-            # Static path — use cached base graph (already loaded above)
-            base_graph = await self._get_base_graph(graph_id)
-
-            # Try to create a copy with checkpointer/store injected.
-            # NOTE: Do this BEFORE yield to avoid dual-yield when exceptions
-            # occur in the context body.
-            # Deep-copy the graph's config to prevent astream from mutating
-            # the cached base graph's nested dicts (e.g. config.metadata).
-            # Pregel.copy() is shallow, so without this, all copies share
-            # the same metadata dict, and writes during execution pollute
-            # the base graph — breaking subsequent runs.
-            try:
-                graph_to_use = base_graph.copy(
-                    update={
-                        "checkpointer": checkpointer,
-                        "store": store,
-                        "config": _copy_graph_config(base_graph.config),
-                    }
-                )
-            except Exception as exc:
-                logger.warning(
-                    "graph_checkpointer_injection_failed",
+                yield _bind_persistence(
+                    graph_obj,
                     graph_id=graph_id,
-                    exc=str(exc),
-                    msg="Graph does not support checkpointer injection; running without persistence",
+                    checkpointer=checkpointer,
+                    store=store,
+                    config=run_config,
+                    factory=True,
                 )
-                graph_to_use = base_graph
-
-            yield graph_to_use
+        else:
+            base_graph = await self._get_base_graph(graph_id)
+            yield _bind_persistence(
+                base_graph, graph_id=graph_id, checkpointer=checkpointer, store=store, config=config, factory=False
+            )
 
     async def get_graph_for_validation(
         self,

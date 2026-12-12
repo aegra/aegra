@@ -24,25 +24,23 @@ from mcp.server.lowlevel.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
-from sqlalchemy import select
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
-from aegra_api.config import load_http_config
+from aegra_api.api.runs import wait_for_run
+from aegra_api.config import CorsConfig, load_http_config
 from aegra_api.core.auth_deps import _to_user_model
 from aegra_api.core.auth_middleware import get_auth_backend
-from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.assistants import Assistant, AssistantSearchRequest
 from aegra_api.models.auth import User
 from aegra_api.models.runs import RunCreate
 from aegra_api.services.assistant_service import AssistantService, _extract_graph_schemas
-from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_cleanup import _CLEANUP_ERRORS, delete_thread_by_id
-from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
-from aegra_api.settings import settings
+from aegra_api.services.run_waiters import ERROR_KEY
 
 logger = structlog.get_logger(__name__)
 
@@ -65,13 +63,45 @@ def clean_tool_name(name: str) -> str:
     return cleaned[:128]
 
 
+def short_assistant_suffix(assistant_id: str) -> str:
+    """Short stable suffix from ``assistant_id`` for collision disambiguation."""
+    compact = assistant_id.replace("-", "")
+    cleaned = clean_tool_name(compact)
+    return (cleaned or compact)[:8]
+
+
+def tool_name_for_assistant(assistant: Assistant, taken: set[str]) -> str:
+    """Assign a tool name; on collision append a short ``assistant_id`` suffix."""
+    base = clean_tool_name(assistant.name)
+    if base not in taken:
+        return base
+    suffix = short_assistant_suffix(assistant.assistant_id)
+    candidate = f"{base}_{suffix}"
+    if len(candidate) > 128:
+        candidate = candidate[:128]
+    if candidate not in taken:
+        return candidate
+    n = 2
+    while True:
+        numbered = f"{base}_{suffix}_{n}"
+        if len(numbered) > 128:
+            numbered = numbered[:128]
+        if numbered not in taken:
+            return numbered
+        n += 1
+
+
 def parse_tools_cursor(cursor: str | None) -> int:
     """Parse ``tools/list`` cursor as a non-negative offset string."""
     if cursor is None or cursor == "":
         return 0
-    if not cursor.isdigit():
+    try:
+        offset = int(cursor)
+    except ValueError as exc:
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="cursor must be a non-negative integer string")) from exc
+    if offset < 0:
         raise McpError(ErrorData(code=INVALID_PARAMS, message="cursor must be a non-negative integer string"))
-    return int(cursor)
+    return offset
 
 
 def inline_json_schema(schema: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -116,9 +146,7 @@ def inline_json_schema(schema: Mapping[str, Any] | None) -> dict[str, Any]:
 def _http_detail_message(detail: object) -> str:
     if isinstance(detail, str):
         return detail
-    if isinstance(detail, list):
-        return json.dumps(detail)
-    if isinstance(detail, dict):
+    if isinstance(detail, list | dict):
         return json.dumps(detail)
     return "Request not allowed"
 
@@ -131,12 +159,34 @@ def _internal_error() -> McpError:
     return McpError(ErrorData(code=INTERNAL_ERROR, message="Internal error"))
 
 
-def _origin_allowed(origin: str | None, allowed_origins: Sequence[str]) -> bool:
-    """Allow missing Origin, configured CORS origins, ``*``, and loopback hosts."""
+async def _guarded[T](operation: str, awaitable: Any) -> T:
+    """Map HTTP 4xx → INVALID_PARAMS; keep McpError; log everything else as INTERNAL_ERROR."""
+    try:
+        return await awaitable
+    except McpError:
+        raise
+    except HTTPException as exc:
+        if 400 <= exc.status_code < 500:
+            raise _invalid_params(_http_detail_message(exc.detail)) from exc
+        logger.exception("mcp_http_error", operation=operation, status=exc.status_code)
+        raise _internal_error() from exc
+    except Exception as exc:
+        logger.exception("mcp_internal_error", operation=operation)
+        raise _internal_error() from exc
+
+
+def _origin_allowed(origin: str | None, allowed_origins: Sequence[str], allow_origin_regex: str | None) -> bool:
+    """Allow missing Origin, configured CORS origins/regex, and loopback hosts."""
     if origin is None or origin == "":
         return True
     if "*" in allowed_origins or origin in allowed_origins:
         return True
+    if allow_origin_regex is not None:
+        try:
+            if re.fullmatch(allow_origin_regex, origin) is not None:
+                return True
+        except re.error:
+            logger.warning("mcp_invalid_origin_regex", pattern=allow_origin_regex)
     try:
         host = (urlparse(origin).hostname or "").lower()
     except ValueError:
@@ -144,22 +194,14 @@ def _origin_allowed(origin: str | None, allowed_origins: Sequence[str]) -> bool:
     return host in {"localhost", "127.0.0.1", "::1"}
 
 
-def _cors_allowed_origins() -> list[str]:
-    http_cfg = load_http_config() or {}
-    cors = http_cfg.get("cors") or {}
-    origins = cors.get("allow_origins")
-    if isinstance(origins, list):
-        return [str(o) for o in origins]
-    return ["*"]
-
-
-async def _assistant_service_for_user(user: User) -> tuple[Any, AssistantService]:
-    """Open a DB session and build ``AssistantService`` for ``user``."""
-    maker = _get_session_maker()
-    session_cm = maker()
-    session = await session_cm.__aenter__()
-    service = AssistantService(session, user, get_langgraph_service())
-    return session_cm, service
+def cors_origin_settings(cors_config: CorsConfig | None) -> tuple[list[str], str | None]:
+    """Mirror ``main._add_cors_middleware`` origin defaults for MCP Origin checks."""
+    if cors_config:
+        allow_origin_regex = cors_config.get("allow_origin_regex")
+        has_origin_regex = allow_origin_regex is not None
+        origins = cors_config.get("allow_origins", [] if has_origin_regex else ["*"])
+        return [str(o) for o in origins], allow_origin_regex
+    return ["*"], None
 
 
 async def _input_schema_for_assistant(service: AssistantService, assistant: Assistant) -> dict[str, Any] | None:
@@ -180,18 +222,35 @@ async def _input_schema_for_assistant(service: AssistantService, assistant: Assi
         return None
 
 
-async def _tools_from_assistants(assistants: Sequence[Assistant], service: AssistantService) -> list[mcp_types.Tool]:
+async def _fetch_assistants_page(service: AssistantService, *, offset: int, limit: int) -> list[Assistant]:
+    return await service.search_assistants(AssistantSearchRequest(limit=limit, offset=offset))
+
+
+async def _fetch_assistants_up_to(service: AssistantService, *, limit: int) -> list[Assistant]:
+    """Fetch assistants from offset 0 through ``limit`` (for naming context)."""
+    if limit <= 0:
+        return []
+    out: list[Assistant] = []
+    offset = 0
+    while offset < limit:
+        batch_size = min(100, limit - offset)
+        batch = await _fetch_assistants_page(service, offset=offset, limit=batch_size)
+        out.extend(batch)
+        if len(batch) < batch_size:
+            break
+        offset += batch_size
+    return out
+
+
+async def _tools_from_assistants(
+    assistants: Sequence[Assistant],
+    service: AssistantService,
+    *,
+    taken: set[str],
+) -> list[mcp_types.Tool]:
     tools: list[mcp_types.Tool] = []
-    seen: set[str] = set()
     for assistant in assistants:
-        name = clean_tool_name(assistant.name)
-        if name in seen:
-            logger.warning(
-                "mcp_duplicate_tool_name",
-                tool_name=name,
-                skipped_assistant_id=assistant.assistant_id,
-            )
-            continue
+        name = tool_name_for_assistant(assistant, taken)
         schema = await _input_schema_for_assistant(service, assistant)
         if schema is None:
             logger.warning(
@@ -200,7 +259,7 @@ async def _tools_from_assistants(assistants: Sequence[Assistant], service: Assis
                 name=assistant.name,
             )
             continue
-        seen.add(name)
+        taken.add(name)
         description = assistant.description or f"Run assistant '{assistant.name}'"
         tools.append(
             mcp_types.Tool(
@@ -215,124 +274,96 @@ async def _tools_from_assistants(assistants: Sequence[Assistant], service: Assis
 
 async def _list_tools_for_user(user: User, *, cursor: str | None) -> mcp_types.ListToolsResult:
     offset = parse_tools_cursor(cursor)
-    session_cm, service = await _assistant_service_for_user(user)
-    try:
-        request = AssistantSearchRequest(limit=_TOOL_PAGE_SIZE, offset=offset)
-        assistants = await service.search_assistants(request)
-        tools = await _tools_from_assistants(assistants, service)
-        next_cursor = str(offset + _TOOL_PAGE_SIZE) if len(assistants) >= _TOOL_PAGE_SIZE else None
+    maker = _get_session_maker()
+    async with maker() as session:
+        service = AssistantService(session, user, get_langgraph_service())
+        prior = await _fetch_assistants_up_to(service, limit=offset)
+        page = await _fetch_assistants_page(service, offset=offset, limit=_TOOL_PAGE_SIZE)
+        taken: set[str] = set()
+        for assistant in prior:
+            taken.add(tool_name_for_assistant(assistant, taken))
+        tools = await _tools_from_assistants(page, service, taken=taken)
+        next_cursor = str(offset + _TOOL_PAGE_SIZE) if len(page) >= _TOOL_PAGE_SIZE else None
         return mcp_types.ListToolsResult(tools=tools, nextCursor=next_cursor)
-    finally:
-        await session_cm.__aexit__(None, None, None)
 
 
-async def _find_assistants_for_tool_name(service: AssistantService, tool_name: str) -> list[Assistant]:
-    matches: list[Assistant] = []
+async def _resolve_assistant_for_tool(service: AssistantService, tool_name: str) -> Assistant:
+    """Find the assistant that list would expose under ``tool_name`` (same naming rules)."""
+    taken: set[str] = set()
     offset = 0
     while True:
-        batch = await service.search_assistants(AssistantSearchRequest(limit=100, offset=offset))
+        batch = await _fetch_assistants_page(service, offset=offset, limit=100)
         for assistant in batch:
-            if clean_tool_name(assistant.name) == tool_name:
-                matches.append(assistant)
+            name = tool_name_for_assistant(assistant, taken)
+            taken.add(name)
+            if name == tool_name:
+                return assistant
         if len(batch) < 100:
             break
         offset += 100
-    return matches
+    raise _invalid_params(f"Unknown tool '{tool_name}'")
 
 
-async def _read_run_result(run_id: str, thread_id: str, user_id: str) -> tuple[str, dict[str, Any], str | None]:
-    maker = _get_session_maker()
-    async with maker() as session:
-        run_orm = await session.scalar(
-            select(RunORM).where(
-                RunORM.run_id == run_id,
-                RunORM.thread_id == thread_id,
-                RunORM.user_id == user_id,
-            )
-        )
-    if not run_orm:
-        return "error", {}, "Run not found"
-    return run_orm.status, run_orm.output or {}, run_orm.error_message
-
-
-def _map_run_result(status: str, output: dict[str, Any], error_msg: str | None) -> mcp_types.CallToolResult:
-    if status == "success":
+def _map_wait_body(body: dict[str, Any]) -> mcp_types.CallToolResult:
+    """Map ``run_result_body`` / wait JSON into an MCP tool result."""
+    error = body.get(ERROR_KEY)
+    if isinstance(error, dict):
+        name = str(error.get("error") or "Error")
+        message = str(error.get("message") or "Run failed")
         return mcp_types.CallToolResult(
-            content=[mcp_types.TextContent(type="text", text=json.dumps(output))],
-            isError=False,
+            content=[mcp_types.TextContent(type="text", text=json.dumps({"error": name, "message": message}))],
+            isError=True,
         )
-    if status == "interrupted":
-        interrupts = output.get("__interrupt__", output.get("interrupts", output))
-        text = json.dumps(
-            {
-                "message": "Tool paused for human input",
-                "interrupts": interrupts,
-            }
-        )
+    if "__interrupt__" in body or "interrupts" in body:
+        interrupts = body.get("__interrupt__", body.get("interrupts", body))
+        text = json.dumps({"message": "Tool paused for human input", "interrupts": interrupts})
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=text)],
             isError=True,
         )
-    message = error_msg or f"Graph execution ended with status '{status}'"
     return mcp_types.CallToolResult(
-        content=[mcp_types.TextContent(type="text", text=json.dumps({"error": message}))],
-        isError=True,
+        content=[mcp_types.TextContent(type="text", text=json.dumps(body))],
+        isError=False,
     )
 
 
-async def _call_tool_for_user(user: User, tool_name: str, arguments: dict[str, Any] | None) -> mcp_types.CallToolResult:
-    session_cm, service = await _assistant_service_for_user(user)
+async def _consume_wait_body(response: Any) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    iterator = response.body_iterator
     try:
-        try:
-            matches = await _find_assistants_for_tool_name(service, tool_name)
-        except HTTPException as exc:
-            if 400 <= exc.status_code < 500:
-                raise _invalid_params(_http_detail_message(exc.detail)) from exc
-            logger.exception("mcp_assistant_search_failed", tool_name=tool_name)
-            raise _internal_error() from exc
-
-        if not matches:
-            raise _invalid_params(f"Unknown tool '{tool_name}'")
-        if len(matches) > 1:
-            raise _invalid_params(f"Duplicate tool name '{tool_name}'")
-
-        assistant = matches[0]
-        request = RunCreate(assistant_id=assistant.assistant_id, input=arguments or {})
-        thread_id = str(uuid4())
-        run_id: str | None = None
-
-        maker = _get_session_maker()
-        try:
-            try:
-                async with maker() as session:
-                    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=False)
-                    run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
-            except HTTPException as exc:
-                if 400 <= exc.status_code < 500:
-                    raise _invalid_params(_http_detail_message(exc.detail)) from exc
-                logger.exception("mcp_run_preparation_http_error", tool_name=tool_name)
-                raise _internal_error() from exc
-            except McpError:
-                raise
-            except Exception as exc:
-                logger.exception("mcp_run_preparation_failed", tool_name=tool_name)
-                raise _internal_error() from exc
-
-            assert run_id is not None
-            try:
-                await executor.wait_for_completion(run_id, timeout=settings.worker.BG_JOB_TIMEOUT_SECS)
-            except TimeoutError as exc:
-                raise _invalid_params("Graph execution timed out") from exc
-
-            status, output, error_msg = await _read_run_result(run_id, thread_id, user.identity)
-            return _map_run_result(status, output, error_msg)
-        finally:
-            try:
-                await delete_thread_by_id(thread_id, user.identity)
-            except _CLEANUP_ERRORS:
-                logger.exception("mcp_thread_cleanup_failed", thread_id=thread_id)
+        async for chunk in iterator:
+            if isinstance(chunk, bytes):
+                chunks.append(chunk)
+            else:
+                chunks.append(bytes(chunk))
     finally:
-        await session_cm.__aexit__(None, None, None)
+        aclose = getattr(iterator, "aclose", None)
+        if aclose is not None:
+            await aclose()
+    raw = b"".join(chunks).strip()
+    if not raw:
+        return {ERROR_KEY: {"error": "EmptyResponse", "message": "Wait returned an empty body"}}
+    return json.loads(raw)
+
+
+async def _call_tool_for_user(user: User, tool_name: str, arguments: dict[str, Any] | None) -> mcp_types.CallToolResult:
+    maker = _get_session_maker()
+    async with maker() as session:
+        service = AssistantService(session, user, get_langgraph_service())
+        assistant = await _resolve_assistant_for_tool(service, tool_name)
+
+    # Session closed before the long wait — same pattern as wait_for_run.
+    request = RunCreate(assistant_id=assistant.assistant_id, input=arguments or {})
+    thread_id = str(uuid4())
+    try:
+        response = await wait_for_run(thread_id, request, user)
+        body = await _consume_wait_body(response)
+        return _map_wait_body(body)
+    finally:
+        try:
+            await delete_thread_by_id(thread_id, user.identity)
+        except _CLEANUP_ERRORS:
+            logger.exception("mcp_thread_cleanup_failed", thread_id=thread_id)
 
 
 def _build_mcp_server() -> Server:
@@ -344,15 +375,16 @@ def _build_mcp_server() -> Server:
         if user is None:
             raise _invalid_params("Authentication required")
         cursor = req.params.cursor if req.params is not None else None
-        return await _list_tools_for_user(user, cursor=cursor)
+        return await _guarded("tools/list", _list_tools_for_user(user, cursor=cursor))
 
-    # Register manually so McpError becomes JSON-RPC invalid/internal errors.
-    # ``@server.call_tool`` swallows Exception into CallToolResult.isError.
     async def _call_tool_handler(req: mcp_types.CallToolRequest) -> mcp_types.ServerResult:
         user = _current_user.get()
         if user is None:
             raise _invalid_params("Authentication required")
-        result = await _call_tool_for_user(user, req.params.name, req.params.arguments)
+        result = await _guarded(
+            "tools/call",
+            _call_tool_for_user(user, req.params.name, req.params.arguments),
+        )
         return mcp_types.ServerResult(result)
 
     server.request_handlers[mcp_types.CallToolRequest] = _call_tool_handler
@@ -375,14 +407,18 @@ async def _authenticate_scope(scope: Scope, receive: Receive) -> User:
 class _McpASGIApp:
     """ASGI entry for ``/mcp``: auth, Origin check, POST-only, then session manager."""
 
-    def __init__(self, session_manager: StreamableHTTPSessionManager) -> None:
+    def __init__(
+        self,
+        session_manager: StreamableHTTPSessionManager,
+        *,
+        allowed_origins: Sequence[str],
+        allow_origin_regex: str | None,
+    ) -> None:
         self._session_manager = session_manager
+        self._allowed_origins = list(allowed_origins)
+        self._allow_origin_regex = allow_origin_regex
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] == "lifespan":
-            # Mounted apps should not handle lifespan; parent owns it.
-            return
-
         if scope["type"] != "http":
             response: Response = JSONResponse(status_code=400, content={"error": "Unsupported scope type"})
             await response(scope, receive, send)
@@ -396,7 +432,7 @@ class _McpASGIApp:
 
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         origin = headers.get("origin")
-        if not _origin_allowed(origin, _cors_allowed_origins()):
+        if not _origin_allowed(origin, self._allowed_origins, self._allow_origin_regex):
             response = JSONResponse(status_code=403, content={"error": "Origin not allowed"})
             await response(scope, receive, send)
             return
@@ -418,19 +454,36 @@ class _McpASGIApp:
             _current_user.reset(token)
 
 
-def mount_mcp(app: FastAPI) -> None:
-    """Mount the MCP streamable HTTP endpoint at ``/mcp``."""
+def mount_mcp(app: FastAPI, *, cors_config: CorsConfig | None = None) -> None:
+    """Register the MCP streamable HTTP endpoint at ``/mcp`` (no slash redirect)."""
     global _session_manager, _mcp_server
+
+    if cors_config is None:
+        http_cfg = load_http_config() or {}
+        raw_cors = http_cfg.get("cors")
+        cors_config = raw_cors if isinstance(raw_cors, dict) else None
+    allowed_origins, allow_origin_regex = cors_origin_settings(cors_config)
 
     _mcp_server = _build_mcp_server()
     _session_manager = StreamableHTTPSessionManager(
         app=_mcp_server,
         json_response=True,
         stateless=True,
-        # Match mcp SDK default; Aegra has no separate app-wide body cap.
         max_request_body_size=4_194_304,
     )
-    app.mount("/mcp", _McpASGIApp(_session_manager))
+    mcp_asgi = _McpASGIApp(
+        _session_manager,
+        allowed_origins=allowed_origins,
+        allow_origin_regex=allow_origin_regex,
+    )
+    # Route (not Mount) so POST /mcp does not 307-redirect to /mcp/ and drop Authorization.
+    app.router.routes.append(
+        Route(
+            "/mcp",
+            endpoint=mcp_asgi,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        )
+    )
     logger.info("mcp_mounted", transport="streamable-http", tools="assistants")
 
 

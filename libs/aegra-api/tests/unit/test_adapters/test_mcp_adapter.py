@@ -8,19 +8,25 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI, HTTPException
 from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
+from starlette.responses import StreamingResponse
 
 from aegra_api.adapters import mcp_adapter
 from aegra_api.adapters.mcp_adapter import (
-    _map_run_result,
+    _guarded,
+    _map_wait_body,
     _origin_allowed,
     clean_tool_name,
+    cors_origin_settings,
     inline_json_schema,
     mount_mcp,
     parse_tools_cursor,
+    short_assistant_suffix,
+    tool_name_for_assistant,
 )
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
+from aegra_api.services.run_waiters import ERROR_KEY
 
 
 def _assistant(*, assistant_id: str = "a1", name: str = "Support Bot", graph_id: str = "agent") -> Assistant:
@@ -63,6 +69,24 @@ def test_parse_tools_cursor_rejects_non_integer() -> None:
     assert exc.value.error.code == INVALID_PARAMS
 
 
+def test_parse_tools_cursor_rejects_unicode_digit() -> None:
+    with pytest.raises(McpError) as exc:
+        parse_tools_cursor("²")
+    assert exc.value.error.code == INVALID_PARAMS
+
+
+def test_tool_name_collision_adds_assistant_id_suffix() -> None:
+    first = _assistant(assistant_id="11111111-aaaa-bbbb-cccc-ddddeeee0001", name="Assistant for agent")
+    second = _assistant(assistant_id="22222222-aaaa-bbbb-cccc-ddddeeee0002", name="Assistant for agent")
+    taken: set[str] = set()
+    name1 = tool_name_for_assistant(first, taken)
+    taken.add(name1)
+    name2 = tool_name_for_assistant(second, taken)
+    assert name1 == "Assistant_for_agent"
+    assert name2 == f"Assistant_for_agent_{short_assistant_suffix(second.assistant_id)}"
+    assert name1 != name2
+
+
 def test_inline_json_schema_resolves_defs_and_ensures_object() -> None:
     schema = {
         "type": "object",
@@ -80,28 +104,78 @@ def test_inline_json_schema_returns_generic_for_invalid() -> None:
     assert inline_json_schema({"type": "string"})["type"] == "object"
 
 
+def test_cors_origin_settings_regex_only_does_not_fallback_to_star() -> None:
+    origins, regex = cors_origin_settings({"allow_origin_regex": r"https://.*\\.example"})
+    assert origins == []
+    assert regex == r"https://.*\\.example"
+
+
+def test_cors_origin_settings_default_star_without_cors() -> None:
+    origins, regex = cors_origin_settings(None)
+    assert origins == ["*"]
+    assert regex is None
+
+
 def test_origin_allowed_for_missing_cors_star_and_loopback() -> None:
-    assert _origin_allowed(None, ["https://app.example"]) is True
-    assert _origin_allowed("https://app.example", ["https://app.example"]) is True
-    assert _origin_allowed("https://other.example", ["*"]) is True
-    assert _origin_allowed("http://localhost:3000", []) is True
-    assert _origin_allowed("https://evil.example", ["https://app.example"]) is False
+    assert _origin_allowed(None, ["https://app.example"], None) is True
+    assert _origin_allowed("https://app.example", ["https://app.example"], None) is True
+    assert _origin_allowed("https://other.example", ["*"], None) is True
+    assert _origin_allowed("http://localhost:3000", [], None) is True
+    assert _origin_allowed("https://evil.example", ["https://app.example"], None) is False
+    assert _origin_allowed("https://app.example", [], r"https://app\.example") is True
+    assert _origin_allowed("https://evil.example", [], r"https://app\.example") is False
 
 
-def test_map_run_result_success_failed_and_interrupted() -> None:
-    ok = _map_run_result("success", {"messages": []}, None)
+def test_map_wait_body_success_error_timeout_and_interrupted() -> None:
+    ok = _map_wait_body({"messages": []})
     assert ok.isError is False
     assert json.loads(ok.content[0].text) == {"messages": []}
 
-    failed = _map_run_result("error", {}, "boom")
+    failed = _map_wait_body({ERROR_KEY: {"error": "Error", "message": "boom"}})
     assert failed.isError is True
-    assert "boom" in failed.content[0].text
+    payload = json.loads(failed.content[0].text)
+    assert payload == {"error": "Error", "message": "boom"}
 
-    interrupted = _map_run_result("interrupted", {"__interrupt__": [{"id": "1"}]}, None)
+    timed_out = _map_wait_body({ERROR_KEY: {"error": "TimeoutError", "message": "timed out"}})
+    assert timed_out.isError is True
+    assert json.loads(timed_out.content[0].text)["error"] == "TimeoutError"
+
+    interrupted = _map_wait_body({"__interrupt__": [{"id": "1"}]})
     assert interrupted.isError is True
-    payload = json.loads(interrupted.content[0].text)
-    assert payload["message"] == "Tool paused for human input"
-    assert payload["interrupts"] == [{"id": "1"}]
+    interrupt_payload = json.loads(interrupted.content[0].text)
+    assert interrupt_payload["message"] == "Tool paused for human input"
+    assert interrupt_payload["interrupts"] == [{"id": "1"}]
+
+
+@pytest.mark.asyncio
+async def test_guarded_maps_http_4xx_keeps_mcp_and_hides_internals() -> None:
+    with pytest.raises(McpError) as invalid:
+        await _guarded("op", _raise_http(400, "bad field"))
+    assert invalid.value.error.code == INVALID_PARAMS
+    assert invalid.value.error.message == "bad field"
+
+    with pytest.raises(McpError) as mcp_err:
+        await _guarded("op", _raise_mcp())
+    assert mcp_err.value.error.code == INVALID_PARAMS
+    assert mcp_err.value.error.message == "already mcp"
+
+    with pytest.raises(McpError) as internal:
+        await _guarded("op", _raise_runtime("SELECT * FROM secrets"))
+    assert internal.value.error.code == INTERNAL_ERROR
+    assert "SELECT" not in internal.value.error.message
+    assert internal.value.error.message == "Internal error"
+
+
+async def _raise_http(status: int, detail: str) -> None:
+    raise HTTPException(status_code=status, detail=detail)
+
+
+async def _raise_mcp() -> None:
+    raise McpError(ErrorData(code=INVALID_PARAMS, message="already mcp"))
+
+
+async def _raise_runtime(message: str) -> None:
+    raise RuntimeError(message)
 
 
 @pytest.mark.asyncio
@@ -133,50 +207,53 @@ async def test_list_tools_for_user_uses_assistant_search() -> None:
     assert len(result.tools) == 1
     assert result.tools[0].name == "Support_Bot"
     assert result.tools[0].title == "Support Bot"
-    service.search_assistants.assert_awaited_once()
+    service.search_assistants.assert_awaited()
 
 
 @pytest.mark.asyncio
-async def test_call_tool_for_user_runs_wait_path() -> None:
+async def test_call_tool_for_user_closes_session_before_wait() -> None:
     user = User(identity="alice", is_authenticated=True, permissions=[])
     assistant = _assistant(name="agent")
     service = MagicMock()
     service.search_assistants = AsyncMock(return_value=[assistant])
 
+    session_exit = AsyncMock(return_value=False)
     session_cm = MagicMock()
     session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
-    session_cm.__aexit__ = AsyncMock(return_value=False)
-    run_session = MagicMock()
-    run_session.__aenter__ = AsyncMock(return_value=MagicMock())
-    run_session.__aexit__ = AsyncMock(return_value=False)
+    session_cm.__aexit__ = session_exit
+
+    order: list[str] = []
+
+    async def _track_exit(*_args: Any, **_kwargs: Any) -> bool:
+        order.append("session_exit")
+        return False
+
+    session_exit.side_effect = _track_exit
+
+    async def _fake_wait(*_args: Any, **_kwargs: Any) -> StreamingResponse:
+        order.append("wait_for_run")
+
+        async def _body() -> Any:
+            yield json.dumps({"ok": True}).encode()
+
+        return StreamingResponse(_body(), media_type="application/json")
 
     with (
-        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=run_session)),
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=session_cm)),
         patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
         patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
-        patch("aegra_api.adapters.mcp_adapter._assistant_service_for_user", new_callable=AsyncMock) as mock_svc,
-        patch("aegra_api.adapters.mcp_adapter._apply_create_run_auth", new_callable=AsyncMock) as mock_auth,
-        patch("aegra_api.adapters.mcp_adapter._prepare_run", new_callable=AsyncMock) as mock_prepare,
-        patch("aegra_api.adapters.mcp_adapter.executor") as mock_executor,
-        patch("aegra_api.adapters.mcp_adapter._read_run_result", new_callable=AsyncMock) as mock_read,
+        patch("aegra_api.adapters.mcp_adapter.wait_for_run", new_callable=AsyncMock, side_effect=_fake_wait),
         patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
     ):
-        mock_svc.return_value = (session_cm, service)
-        mock_prepare.return_value = ("run-1", MagicMock(), MagicMock())
-        mock_executor.wait_for_completion = AsyncMock()
-        mock_read.return_value = ("success", {"ok": True}, None)
-
         result = await mcp_adapter._call_tool_for_user(user, "agent", {"messages": []})
 
     assert result.isError is False
     assert json.loads(result.content[0].text) == {"ok": True}
-    mock_auth.assert_awaited_once()
-    assert mock_auth.await_args is not None
-    assert mock_auth.await_args.kwargs["thread_exists"] is False
+    assert order == ["session_exit", "wait_for_run"]
 
 
 @pytest.mark.asyncio
-async def test_call_tool_for_user_maps_http_4xx_to_invalid_params() -> None:
+async def test_call_tool_for_user_maps_http_4xx_via_guarded_path() -> None:
     user = User(identity="alice", is_authenticated=True, permissions=[])
     assistant = _assistant(name="agent")
     service = MagicMock()
@@ -184,23 +261,20 @@ async def test_call_tool_for_user_maps_http_4xx_to_invalid_params() -> None:
     session_cm = MagicMock()
     session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
     session_cm.__aexit__ = AsyncMock(return_value=False)
-    run_session = MagicMock()
-    run_session.__aenter__ = AsyncMock(return_value=MagicMock())
-    run_session.__aexit__ = AsyncMock(return_value=False)
 
     with (
-        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=run_session)),
-        patch("aegra_api.adapters.mcp_adapter._assistant_service_for_user", new_callable=AsyncMock) as mock_svc,
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=session_cm)),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
         patch(
-            "aegra_api.adapters.mcp_adapter._apply_create_run_auth",
+            "aegra_api.adapters.mcp_adapter.wait_for_run",
             new_callable=AsyncMock,
             side_effect=HTTPException(status_code=403, detail="denied"),
         ),
         patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
+        pytest.raises(McpError) as exc,
     ):
-        mock_svc.return_value = (session_cm, service)
-        with pytest.raises(McpError) as exc:
-            await mcp_adapter._call_tool_for_user(user, "agent", {})
+        await _guarded("tools/call", mcp_adapter._call_tool_for_user(user, "agent", {}))
     assert exc.value.error.code == INVALID_PARAMS
     assert exc.value.error.message == "denied"
 
@@ -209,7 +283,11 @@ async def test_call_tool_for_user_maps_http_4xx_to_invalid_params() -> None:
 async def test_mcp_asgi_rejects_non_post_and_bad_origin() -> None:
     session_manager = MagicMock()
     session_manager.handle_request = AsyncMock()
-    asgi = mcp_adapter._McpASGIApp(session_manager)
+    asgi = mcp_adapter._McpASGIApp(
+        session_manager,
+        allowed_origins=["https://app.example"],
+        allow_origin_regex=None,
+    )
 
     sent: list[Any] = []
 
@@ -235,14 +313,15 @@ async def test_mcp_asgi_rejects_non_post_and_bad_origin() -> None:
         "path": "/",
         "headers": [(b"origin", b"https://evil.example")],
     }
-    with patch("aegra_api.adapters.mcp_adapter._cors_allowed_origins", return_value=["https://app.example"]):
-        await asgi(post_scope, receive, send)
+    await asgi(post_scope, receive, send)
     assert any(m.get("type") == "http.response.start" and m.get("status") == 403 for m in sent)
     session_manager.handle_request.assert_not_called()
 
 
-def test_mount_mcp_registers_route() -> None:
+def test_mount_mcp_registers_route_not_mount() -> None:
     app = FastAPI()
-    mount_mcp(app)
-    paths = [getattr(route, "path", "") for route in app.routes]
-    assert any(path.rstrip("/") == "/mcp" or path.startswith("/mcp") for path in paths)
+    mount_mcp(app, cors_config={"allow_origins": ["https://app.example"]})
+    paths = [getattr(route, "path", None) for route in app.router.routes]
+    assert "/mcp" in paths
+    mounts = [route for route in app.router.routes if route.__class__.__name__ == "Mount"]
+    assert not any(getattr(m, "path", None) == "/mcp" for m in mounts)

@@ -447,7 +447,7 @@ def create_app() -> FastAPI:
 
     # Mount MCP adapter unless disabled
     if not (http_config or {}).get("disable_mcp", False):
-        mount_mcp(application)
+        mount_mcp(application, cors_config=cors_config)
 
     setup_prometheus_metrics(application)
 

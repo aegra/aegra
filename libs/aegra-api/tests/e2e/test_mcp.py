@@ -126,6 +126,7 @@ async def test_mcp_tools_call_runs_assistant() -> None:
     data = _parse_mcp_response(call_resp)
     assert "result" in data
     assert "content" in data["result"]
+    assert data["result"].get("isError") is False, f"Expected successful tool call, got: {data}"
 
 
 @pytest.mark.e2e

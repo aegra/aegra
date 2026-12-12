@@ -107,7 +107,7 @@ class TestThreadAuthorization:
             try:
                 denied = await client.post(f"{path}/state", headers=other_team, json={"values": {"count": 1}})
                 assert denied.status_code == 404, denied.text
-                assert denied.json()["detail"] == f"Thread '{created['thread_id']}' not found"
+                assert denied.json()["message"] == f"Thread '{created['thread_id']}' not found"
             finally:
                 (await client.delete(path)).raise_for_status()
 

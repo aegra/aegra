@@ -1394,3 +1394,168 @@ class TestUpdateThread:
         data = resp.json()
         # Data should not have changed
         assert data["metadata"]["initial"] is True
+
+
+_CACHED_VALUES = {"messages": [{"type": "ai", "content": "done"}]}
+_CACHED_INTERRUPTS = {"task-1": [{"value": "approve?", "id": "int-1"}]}
+
+
+def _cached_thread_row(thread_id: str = "cached-thread") -> Any:
+    thread = _thread_row(thread_id, metadata={"graph_id": "test-graph"})
+    thread.values_json = _CACHED_VALUES
+    thread.interrupts_json = _CACHED_INTERRUPTS
+    return thread
+
+
+class TestThreadValuesInResponses:
+    """Thread responses carry the cached values and task-keyed interrupts."""
+
+    @staticmethod
+    def _client(thread: Any) -> TestClient:
+        app = create_test_app(include_runs=False, include_threads=True)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return thread
+
+            async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+                return DummyScalarResult([thread])
+
+            async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> None:
+                apply_thread_metadata_merge(stmt, thread)
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        return make_client(app)
+
+    def test_get_returns_cached_values_and_interrupts(self) -> None:
+        resp = self._client(_cached_thread_row()).get("/threads/cached-thread")
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] == _CACHED_VALUES
+        assert resp.json()["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_search_returns_cached_values_and_interrupts(self) -> None:
+        resp = self._client(_cached_thread_row()).post("/threads/search", json={})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["values"] == _CACHED_VALUES
+        assert thread["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_patch_returns_cached_values_and_interrupts(self) -> None:
+        resp = self._client(_cached_thread_row()).patch("/threads/cached-thread", json={"metadata": {"k": "v"}})
+
+        assert resp.status_code == 200
+        assert resp.json()["metadata"]["k"] == "v"
+        assert resp.json()["values"] == _CACHED_VALUES
+        assert resp.json()["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_create_do_nothing_returns_the_existing_threads_cached_values(self) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        client = make_client(_conflicting_app(app, _cached_thread_row()))
+
+        resp = client.post("/threads", json={"thread_id": "cached-thread", "if_exists": "do_nothing"})
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] == _CACHED_VALUES
+        assert resp.json()["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_thread_without_a_cache_has_null_values_and_no_interrupts(self) -> None:
+        resp = self._client(_thread_row("fresh-thread")).get("/threads/fresh-thread")
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] is None
+        assert resp.json()["interrupts"] == {}
+
+    def test_new_thread_has_null_values_and_no_interrupts(self) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        override_session_dependency(app, BasicSession)
+
+        resp = make_client(app).post("/threads", json={})
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] is None
+        assert resp.json()["interrupts"] == {}
+
+    def test_unpaginated_list_leaves_the_cache_out_and_unloaded(self) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        statements: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+                statements.append(stmt)
+                return DummyScalarResult([_thread_row("thread-1")])
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+
+        resp = make_client(app).get("/threads")
+
+        assert resp.status_code == 200
+        [thread] = resp.json()["threads"]
+        assert "values" not in thread
+        assert "interrupts" not in thread
+        sql = str(statements[0].compile(dialect=postgresql.dialect()))
+        assert "values_json" not in sql
+        assert "interrupts_json" not in sql
+
+
+class TestUpdateStateRefreshesThreadValues:
+    """POST /threads/{id}/state re-caches the thread's latest state after writing a checkpoint."""
+
+    @staticmethod
+    def _post(monkeypatch: pytest.MonkeyPatch, snapshot: Any) -> tuple[Any, AsyncMock, AsyncMock]:
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return thread
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
+        store = AsyncMock()
+        monkeypatch.setattr(threads_module, "store_thread_values", store)
+
+        graph = AsyncMock()
+        graph.aget_state.return_value = snapshot
+        bound = AsyncMock()
+        bound.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        graph.with_config = Mock(return_value=bound)
+
+        with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
+            mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=graph)
+            resp = make_client(app).post(
+                "/threads/test-123/state", json={"values": {"foo": "bar"}, "checkpoint_id": "old-cp"}
+            )
+        return resp, graph, store
+
+    def test_caches_the_latest_checkpoint_read_without_the_request_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        snapshot = StateSnapshot(
+            values={"foo": "bar"},
+            next=(),
+            config={"configurable": {"thread_id": "test-123", "checkpoint_ns": "", "checkpoint_id": "new-cp"}},
+            metadata={},
+            created_at=None,
+            parent_config=None,
+            tasks=(),
+            interrupts=(),
+        )
+
+        resp, graph, store = self._post(monkeypatch, snapshot)
+
+        assert resp.status_code == 200
+        read_config = graph.aget_state.await_args.args[0]
+        assert "checkpoint_id" not in read_config["configurable"]
+        thread_id, thread_values = store.await_args.args
+        assert thread_id == "test-123"
+        assert (thread_values.values, thread_values.checkpoint_id) == ({"foo": "bar"}, "new-cp")
+        assert store.await_args.kwargs == {"user_id": "test-user"}
+
+    def test_unreadable_state_keeps_the_cache_and_the_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        resp, _graph, store = self._post(monkeypatch, None)
+
+        assert resp.status_code == 200
+        assert resp.json()["checkpoint"]["checkpoint_id"] == "new-cp"
+        store.assert_not_awaited()

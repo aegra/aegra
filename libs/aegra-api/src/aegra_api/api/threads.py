@@ -13,6 +13,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
 
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
@@ -37,13 +38,14 @@ from aegra_api.models import (
     ThreadState,
     ThreadStateUpdate,
     ThreadStateUpdateResponse,
+    ThreadSummary,
     ThreadTTLSpec,
     ThreadUpdate,
     User,
 )
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, AgentProtocolError
 from aegra_api.models.search_limit import effective_search_limit
-from aegra_api.services.run_status import interrupt_run_before_delete
+from aegra_api.services.run_status import interrupt_run_before_delete, store_thread_values
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
@@ -107,9 +109,9 @@ def _resolve_sort(request: ThreadSearchRequest) -> tuple[Any, bool]:
 # --- Helper for safe ORM -> Pydantic conversion (Test/Mock compatible) ---
 
 
-def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | None = None) -> Thread:
+def _serialize_thread_summary(thread_orm: ThreadORM, default_metadata: dict[str, Any] | None = None) -> ThreadSummary:
     """
-    Safely converts ThreadORM to Thread model using dictionary construction.
+    Safely converts ThreadORM to ThreadSummary model using dictionary construction.
     This handles None values and MagicMocks that appear in tests, preventing
     Pydantic V2 ValidationErrors.
     """
@@ -159,7 +161,7 @@ def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | 
         u_at = datetime.now(UTC)
 
     # Validate from dict (more robust than validate(orm_obj) for partial mocks)
-    return Thread.model_validate(
+    return ThreadSummary.model_validate(
         {
             "thread_id": t_id,
             "status": status,
@@ -167,6 +169,20 @@ def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | 
             "user_id": u_id,
             "created_at": c_at,
             "updated_at": u_at,
+        }
+    )
+
+
+# Every route returning a Thread includes the cached state; it reads the row under the caller's
+# user_id after the route's own auth action (create, read, update or search) has run.
+def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | None = None) -> Thread:
+    values = getattr(thread_orm, "values_json", None)
+    interrupts = getattr(thread_orm, "interrupts_json", None)
+    return Thread.model_validate(
+        {
+            **_serialize_thread_summary(thread_orm, default_metadata).model_dump(),
+            "values": values if isinstance(values, dict) else None,
+            "interrupts": interrupts if isinstance(interrupts, dict) else {},
         }
     )
 
@@ -296,15 +312,20 @@ async def list_threads(
 ) -> ThreadList:
     """List all threads owned by the authenticated user.
 
-    Returns every thread without filtering. Use the search endpoint for
-    filtered queries.
+    Returns every thread without filtering or state values. Use the search
+    endpoint for filtered, paginated queries that include each thread's values.
     """
     # Authorization check (search action for listing)
     ctx = build_auth_context(user, "threads", "search")
     value = {}
     filters = await handle_event(ctx, value)
 
-    stmt = select(ThreadORM).where(ThreadORM.user_id == user.identity)
+    # Unpaginated, so the cached state stays unloaded; raiseload makes an accidental read fail loudly.
+    stmt = (
+        select(ThreadORM)
+        .where(ThreadORM.user_id == user.identity)
+        .options(defer(ThreadORM.values_json, raiseload=True), defer(ThreadORM.interrupts_json, raiseload=True))
+    )
     auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
     if auth_filter is not None:
         stmt = stmt.where(auth_filter)
@@ -312,7 +333,7 @@ async def list_threads(
     rows = result.all()
 
     # Use safe serialization
-    user_threads = [_serialize_thread(t) for t in rows]
+    user_threads = [_serialize_thread_summary(t) for t in rows]
     return ThreadList(threads=user_threads, total=len(user_threads))
 
 
@@ -554,10 +575,10 @@ async def update_thread_state(
                 config=config,
                 access_context="threads.update",
                 user=user,
-            ) as agent:
+            ) as graph:
                 # Update state using aupdate_state method
                 # This creates a new checkpoint with the updated values
-                agent = agent.with_config(config)
+                agent = graph.with_config(config)
 
                 # Handle values - can be dict or list of dicts
                 update_values = request.values
@@ -616,6 +637,13 @@ async def update_thread_state(
                     thread_id,
                     checkpoint_info.get("checkpoint_id"),
                 )
+
+                # Unbound graph and thread config: the request's checkpoint_id or ns must not pin this read.
+                thread_values = await thread_state_service.read_thread_values(
+                    graph, create_thread_config(thread_id, user), thread_id
+                )
+                if thread_values is not None:
+                    await store_thread_values(thread_id, thread_values, user_id=user.identity)
 
                 return ThreadStateUpdateResponse(checkpoint=checkpoint_info)
 

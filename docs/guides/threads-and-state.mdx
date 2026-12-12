@@ -74,6 +74,20 @@ print(thread["status"])  # "idle", "busy", "interrupted", "error"
   The snippets below assume you are inside an `async def` function with an initialized `client` — see the example above.
 </Note>
 
+## Latest values on the thread
+
+Threads returned by `threads.get`, `threads.search`, `threads.update` and `threads.create` carry the latest checkpoint's state, so you can read a finished run's result without a separate `get_state` call:
+
+- `values`: the state values, the same as `get_state()["values"]`. `null` until the thread's first run ends.
+- `interrupts`: pending interrupts keyed by the ID of the task that raised them, e.g. `{"<task_id>": [{"value": ..., "id": ...}]}`. Empty when nothing is pending.
+
+```python
+thread = await client.threads.get(thread_id)
+last_message = (thread["values"] or {}).get("messages", [])[-1:]
+```
+
+Aegra refreshes this copy when a run ends, however it ends, and after `update_state`. After a failed run, `values` shows what the run checkpointed before the error. If the refresh can't read the checkpoint, the previous copy stays and a warning is logged, so use `get_state` when you need the exact checkpoint. `GET /threads` is not paginated and leaves both fields out.
+
 ## Getting thread state
 
 The state contains the current values of all state fields, information about what nodes will execute next, and any pending interrupts.

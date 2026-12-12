@@ -85,7 +85,16 @@ class TestRecoverCrashedRuns:
             ) as mock_set_thread,
         ):
             mock_settings.worker.BG_JOB_MAX_RETRIES = 1
-            retryable, exhausted = await LeaseReaper._recover_crashed_runs(["run-1", "run-2"])
+            with (
+                patch("aegra_api.services.streaming_service.streaming_service.signal_run_error") as signal_error,
+                patch("aegra_api.core.redis_manager.redis_manager.get_client", return_value=AsyncMock()) as client,
+            ):
+                retryable, exhausted = await LeaseReaper._recover_crashed_runs(["run-1", "run-2"])
+
+        signal_error.assert_awaited_once()
+        assert signal_error.await_args.args[0] == "run-2"
+        client.return_value.set.assert_awaited_once()
+        assert client.return_value.set.await_args.args[0].endswith("done:run-2")
 
         assert retryable == ["run-1"]
         assert exhausted == ["run-2"]

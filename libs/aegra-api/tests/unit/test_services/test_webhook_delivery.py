@@ -12,6 +12,7 @@ import httpx
 import pytest
 from langchain_core.messages import AIMessage
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
@@ -698,6 +699,24 @@ class TestReportRun:
 
 
 class TestFinishExecuting:
+    def test_late_attempt_cannot_consume_a_replacements_webhook(
+        self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
+    ) -> None:
+        executing, kept = kept_reports
+        first, second = RunAttempt("run-1", "worker"), RunAttempt("run-1", "worker")
+        executing.update([first.claim_id, second.claim_id])
+        job = _job()
+        with patch.object(webhook_delivery, "notify_run_finished") as notify:
+            report_run(job, RunOutcome(status="success"), run_id="run-1", attempt=second)
+            finish_executing(job, values={"step": "stale"}, run_started_at=None, attempt=first)
+            notify.assert_not_called()
+            finish_executing(job, values={"step": "winner"}, run_started_at=_STARTED_AT, attempt=second)
+        notify.assert_called_once()
+        _, outcome = notify.call_args.args
+        assert outcome.values == {"step": "winner"}
+        assert outcome.run_started_at == _STARTED_AT
+        assert not kept and not executing
+
     def test_sends_the_kept_report_with_the_streamed_values_and_start_time(
         self, kept_reports: tuple[set[str], dict[str, RunOutcome]]
     ) -> None:

@@ -19,20 +19,20 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from asgi_correlation_id import correlation_id
 from redis import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, tuple_, update
+from sqlalchemy.exc import DBAPIError, DisconnectionError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
-from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
+from aegra_api.core.active_runs import RunAttempt, active_attempts, finish_before_cancel
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
-    _lease_loss_cancellations,
-    _shutdown_cancellations,
-    _timeout_cancellations,
     execute_run,
 )
 from aegra_api.services.run_status import finalize_run
@@ -51,13 +51,14 @@ def _is_valid_run_id(value: str) -> bool:
     return bool(_RUN_ID_PATTERN.match(value))
 
 
-async def _cleanup_cancelled_execution(run_id: str, execution_task: asyncio.Task[None]) -> None:
+async def _cleanup_cancelled_execution(attempt: RunAttempt, execution_task: asyncio.Task[None]) -> None:
     """Stop execution and persist an explicit cancellation when applicable."""
     if not execution_task.done():
         execution_task.cancel()
     await asyncio.gather(execution_task, return_exceptions=True)
 
-    if run_id not in explicit_run_cancellations:
+    run_id = attempt.run_id
+    if not attempt.cancelled or attempt.lost or attempt.completed:
         return
 
     try:
@@ -66,7 +67,7 @@ async def _cleanup_cancelled_execution(run_id: str, execution_task: asyncio.Task
             return
 
         thread_id, user_id = identity
-        await finalize_run(
+        finalized = await finalize_run(
             run_id,
             thread_id,
             user_id=user_id,
@@ -74,20 +75,12 @@ async def _cleanup_cancelled_execution(run_id: str, execution_task: asyncio.Task
             thread_status="idle",
             output={},
             webhook_job=await _load_webhook_job(run_id),
+            attempt=attempt,
         )
+        if finalized:
+            await notify_run_completed(run_id, "interrupted")
     except Exception:
         logger.exception("Failed to persist explicit run cancellation", run_id=run_id)
-
-
-async def _await_cancellation_cleanup(cleanup_task: asyncio.Task[None]) -> None:
-    """Let cleanup finish even if the owning task is cancelled repeatedly."""
-    while not cleanup_task.done():
-        try:
-            await asyncio.shield(cleanup_task)
-        except asyncio.CancelledError:
-            if cleanup_task.cancelled():
-                raise
-    await cleanup_task
 
 
 class WorkerExecutor(BaseExecutor):
@@ -95,9 +88,8 @@ class WorkerExecutor(BaseExecutor):
 
     def __init__(self) -> None:
         self._worker_tasks: list[asyncio.Task[None]] = []
-        # Task -> run_id, mapped at creation: a task cancelled before it ever
-        # runs has no active_runs entry, yet its run still needs the drain requeue.
-        self._job_tasks: dict[asyncio.Task[None], str] = {}
+        # A task cancelled before it starts still needs to return its queue item.
+        self._job_tasks: dict[asyncio.Task[None], RunAttempt] = {}
         self._running = False
         self._instance_id = f"{socket.gethostname()}-{os.getpid()}"
 
@@ -171,20 +163,20 @@ class WorkerExecutor(BaseExecutor):
         drain_timeout = settings.worker.WORKER_DRAIN_TIMEOUT
 
         # Wait for in-flight job tasks to finish
-        drained: list[str] = []
+        drained: list[RunAttempt] = []
         if self._job_tasks:
             logger.info("Draining in-flight jobs", count=len(self._job_tasks))
             _, pending = await asyncio.wait(set(self._job_tasks), timeout=drain_timeout)
             if pending:
                 # Requeue drain survivors instead of finalizing work that a
                 # plain crash would recover (#474).
-                drained = [
-                    run_id
-                    for task, run_id in self._job_tasks.items()
-                    if task in pending and run_id not in explicit_run_cancellations
-                ]
-                _shutdown_cancellations.update(drained)
                 for task in pending:
+                    attempt = self._job_tasks[task]
+                    if attempt.completed:
+                        continue
+                    if not attempt.cancelled and not attempt.lost:
+                        attempt.draining = True
+                        drained.append(attempt)
                     task.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
 
@@ -241,15 +233,16 @@ class WorkerExecutor(BaseExecutor):
                     semaphore.release()
                     continue
 
+                attempt = RunAttempt(run_id, worker_name)
                 if not self._running:
                     # Dequeued while shutdown was already underway: hand it back
                     # rather than start untracked work on a terminating instance.
-                    await _push_back(run_id)
+                    await _requeue_drained_runs([attempt])
                     semaphore.release()
                     break
 
-                task = asyncio.create_task(self._execute_and_release(run_id, worker_name, semaphore))
-                self._job_tasks[task] = run_id
+                task = asyncio.create_task(self._execute_and_release(attempt, semaphore))
+                self._job_tasks[task] = attempt
                 task.add_done_callback(lambda t: self._job_tasks.pop(t, None))
 
             except asyncio.CancelledError:
@@ -263,23 +256,21 @@ class WorkerExecutor(BaseExecutor):
 
     async def _execute_and_release(
         self,
-        run_id: str,
-        worker_name: str,
+        attempt: RunAttempt,
         semaphore: asyncio.Semaphore,
     ) -> None:
         """Execute a run with lease + timeout, then release the semaphore slot."""
-        # Register in active_runs so cancel-on-disconnect and explicit
-        # cancel can find and cancel this specific job task.
+        run_id, worker_name = attempt.run_id, attempt.worker_name
         current_task = asyncio.current_task()
         if current_task is not None:
-            active_runs[run_id] = current_task
-        execution_task = asyncio.create_task(self._execute_with_lease(run_id, worker_name))
+            active_attempts[current_task] = attempt
+        execution_task = asyncio.create_task(self._execute_with_lease(attempt))
         try:
             done, _ = await asyncio.wait(
                 {execution_task},
                 timeout=settings.worker.BG_JOB_TIMEOUT_SECS,
             )
-            if execution_task in done:
+            if execution_task in done or attempt.completed:
                 await execution_task
             else:
                 logger.error(
@@ -288,14 +279,16 @@ class WorkerExecutor(BaseExecutor):
                     run_id=run_id,
                     timeout_secs=settings.worker.BG_JOB_TIMEOUT_SECS,
                 )
-                _timeout_cancellations.add(run_id)
+                attempt.timed_out = True
                 execution_task.cancel()
                 await asyncio.gather(execution_task, return_exceptions=True)
 
+                if attempt.lost or attempt.completed:
+                    return
                 identity = await _get_run_identity(run_id)
                 if identity is not None:
                     thread_id, user_id = identity
-                    await finalize_run(
+                    finalized = await finalize_run(
                         run_id,
                         thread_id,
                         user_id=user_id,
@@ -304,20 +297,20 @@ class WorkerExecutor(BaseExecutor):
                         error=_TIMEOUT_ERROR,
                         error_type="TimeoutError",
                         webhook_job=await _load_webhook_job(run_id),
+                        attempt=attempt,
                     )
-                await _release_lease(run_id, worker_name)
+                    if finalized:
+                        await notify_run_completed(run_id, "error", error_type="TimeoutError")
         except asyncio.CancelledError:
             logger.info("Job task cancelled", worker=worker_name, run_id=run_id)
-            cleanup_task = asyncio.create_task(_cleanup_cancelled_execution(run_id, execution_task))
-            await _await_cancellation_cleanup(cleanup_task)
+            cleanup_task = asyncio.create_task(_cleanup_cancelled_execution(attempt, execution_task))
+            await finish_before_cancel(cleanup_task)
             raise
         except Exception:
             logger.exception("Unexpected error in job execution", run_id=run_id)
         finally:
-            _timeout_cancellations.discard(run_id)
-            _shutdown_cancellations.discard(run_id)
-            explicit_run_cancellations.discard(run_id)
-            active_runs.pop(run_id, None)
+            if current_task is not None:
+                active_attempts.pop(current_task, None)
             semaphore.release()
 
     # ------------------------------------------------------------------
@@ -340,12 +333,18 @@ class WorkerExecutor(BaseExecutor):
             await asyncio.sleep(settings.worker.POSTGRES_POLL_INTERVAL_SECONDS)
             return await self._poll_postgres()
 
-    async def _execute_with_lease(self, run_id: str, worker_name: str) -> None:
+    async def _execute_with_lease(self, attempt: RunAttempt) -> None:
         """Acquire lease, load job from DB, execute with heartbeat."""
         lease_acquired_at = datetime.now(UTC)
-        loaded = await _acquire_and_load(run_id, worker_name)
+        run_id, worker_name = attempt.run_id, attempt.worker_name
+        loaded = await _acquire_and_load(attempt)
         if loaded is None:
             logger.debug("Lease not acquired or job missing, skipping", run_id=run_id, worker=worker_name)
+            return
+
+        if attempt.lease_deadline is not None and asyncio.get_running_loop().time() >= attempt.lease_deadline:
+            attempt.lose_claim()
+            logger.warning("Lease elapsed during acquisition", run_id=run_id, worker=worker_name)
             return
 
         _restore_trace_context(run_id, loaded.job, loaded.trace)
@@ -357,11 +356,21 @@ class WorkerExecutor(BaseExecutor):
         )
         # Wrap execute_run in a task so the heartbeat can cancel it on
         # lease loss, preventing double execution by a second worker.
-        job_task = asyncio.create_task(execute_run(loaded.job))
+        job_task = asyncio.create_task(execute_run(loaded.job, attempt=attempt))
+        attempt.job_task = job_task
         heartbeat_task = asyncio.create_task(
-            _heartbeat_loop(run_id, worker_name, job_task=job_task),
+            _heartbeat_loop(attempt),
             context=contextvars.copy_context(),
         )
+
+        def stop_on_heartbeat_failure(task: asyncio.Task[None]) -> None:
+            if not task.cancelled() and (error := task.exception()) is not None:
+                attempt.lose_claim()
+                logger.error(
+                    "Heartbeat stopped unexpectedly", run_id=run_id, worker=worker_name, error_type=type(error).__name__
+                )
+
+        heartbeat_task.add_done_callback(stop_on_heartbeat_failure)
 
         try:
             await job_task
@@ -379,7 +388,6 @@ class WorkerExecutor(BaseExecutor):
             heartbeat_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.gather(job_task, heartbeat_task, return_exceptions=True)
-            await _release_lease(run_id, worker_name)
 
             elapsed = (datetime.now(UTC) - lease_acquired_at).total_seconds()
             logger.info(
@@ -445,14 +453,16 @@ class _LoadedRun:
         self.trace = trace
 
 
-async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
+async def _acquire_and_load(attempt: RunAttempt) -> _LoadedRun | None:
     """Acquire lease and load job in a single DB session.
 
-    Combines the lease UPDATE + job SELECT into one session. If the row
-    is missing execution_params (data corruption / pre-migration row),
-    releases the claim and marks the run as errored.
+    If the row is missing execution_params (data corruption / pre-migration
+    row), release the claim and mark the run as errored.
     """
-    lease_until = datetime.now(UTC) + timedelta(seconds=settings.worker.LEASE_DURATION_SECONDS)
+    run_id, worker_name = attempt.run_id, attempt.worker_name
+    duration = settings.worker.LEASE_DURATION_SECONDS
+    deadline = asyncio.get_running_loop().time() + duration
+    lease_until = datetime.now(UTC) + timedelta(seconds=duration)
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
@@ -462,60 +472,55 @@ async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:
                 RunORM.status == "pending",
                 RunORM.claimed_by.is_(None),
             )
-            .values(claimed_by=worker_name, lease_expires_at=lease_until, status="running")
+            .values(claimed_by=attempt.claim_id, lease_expires_at=lease_until, status="running")
+            .returning(RunORM)
         )
-        if result.rowcount == 0:  # type: ignore[union-attr]
+        run_orm = result.scalar_one_or_none()
+        if run_orm is None:
             await session.rollback()
             return None
 
-        run_orm = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
         await session.commit()
+        attempt.lease_deadline = deadline
 
-        if run_orm is None or run_orm.execution_params is None:
-            logger.warning(
-                "Run not found or missing execution_params after lease, releasing claim",
-                run_id=run_id,
-                worker=worker_name,
-            )
-            await session.execute(
-                update(RunORM)
-                .where(RunORM.run_id == run_id, RunORM.claimed_by == worker_name)
-                .values(
-                    claimed_by=None,
-                    lease_expires_at=None,
-                    status="error",
-                    error_message="Run missing execution_params (data corruption or pre-migration row)",
-                )
-            )
-            await session.commit()
-            return None
+    if run_orm.execution_params is None:
+        logger.warning("Missing execution_params after lease", run_id=run_id, worker=worker_name)
+        if await finalize_run(
+            run_id,
+            run_orm.thread_id,
+            user_id=run_orm.user_id,
+            status="error",
+            thread_status="error",
+            error="Run missing execution_params (data corruption or pre-migration row)",
+            webhook_job=None,
+            attempt=attempt,
+        ):
+            await notify_run_completed(run_id, "error")
+        return None
 
-        job = RunJob.from_run_orm(run_orm)
-        trace = run_orm.execution_params.get("trace", {})
-        return _LoadedRun(job=job, trace=trace)
+    job = RunJob.from_run_orm(run_orm)
+    trace = run_orm.execution_params.get("trace", {})
+    return _LoadedRun(job=job, trace=trace)
 
 
-async def _push_back(run_id: str) -> None:
-    """Best-effort return of a dequeued-but-unstarted run to the queue."""
-    try:
-        client = redis_manager.get_client()
-        await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
-    except RedisError:
-        # Row is still pending/unclaimed; the stuck-pending reaper recovers it.
-        logger.warning("Could not push back dequeued run at shutdown", run_id=run_id)
-
-
-async def _requeue_drained_runs(run_ids: list[str]) -> None:
+async def _requeue_drained_runs(attempts: list[RunAttempt]) -> None:
     """Hand runs cancelled at the drain deadline back to the queue.
 
     Rows still 'running' were mid-execution with finalize skipped; rows still
     'pending' were dequeued but never claimed. Both must reach another instance.
     """
+    claims = [(attempt.run_id, attempt.claim_id) for attempt in attempts]
+    unclaimed = [attempt.run_id for attempt in attempts if attempt.lease_deadline is None]
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
             update(RunORM)
-            .where(RunORM.run_id.in_(run_ids), RunORM.status.in_(["running", "pending"]))
+            .where(
+                or_(
+                    and_(RunORM.status == "running", tuple_(RunORM.run_id, RunORM.claimed_by).in_(claims)),
+                    and_(RunORM.status == "pending", RunORM.claimed_by.is_(None), RunORM.run_id.in_(unclaimed)),
+                )
+            )
             .values(status="pending", claimed_by=None, lease_expires_at=None)
             .returning(RunORM.run_id)
         )
@@ -541,57 +546,70 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
         )
 
 
-async def _release_lease(run_id: str, worker_name: str) -> None:
-    """Clear lease fields after job completion, only if this worker still owns the lease."""
+async def _renew_lease(attempt: RunAttempt, duration: float) -> bool:
+    expiry = datetime.now(UTC) + timedelta(seconds=duration)
     maker = _get_session_maker()
     async with maker() as session:
-        await session.execute(
+        result = await session.execute(
             update(RunORM)
-            .where(RunORM.run_id == run_id, RunORM.claimed_by == worker_name)
-            .values(claimed_by=None, lease_expires_at=None)
+            .where(
+                RunORM.run_id == attempt.run_id,
+                RunORM.claimed_by == attempt.claim_id,
+                RunORM.status == "running",
+            )
+            .values(lease_expires_at=expiry)
+            .returning(RunORM.run_id)
         )
+        if result.scalar_one_or_none() is None:
+            attempt.lose_claim()
+            return False
         await session.commit()
+        return True
 
 
-async def _heartbeat_loop(
-    run_id: str,
-    worker_name: str,
-    *,
-    job_task: asyncio.Task[None] | None = None,
-) -> None:
-    """Extend lease periodically while the job is running.
-
-    If the lease is lost (another worker claimed the run), cancels
-    ``job_task`` to prevent double execution.
-    """
+async def _heartbeat_loop(attempt: RunAttempt) -> None:
     interval = settings.worker.HEARTBEAT_INTERVAL_SECONDS
     duration = settings.worker.LEASE_DURATION_SECONDS
-    maker = _get_session_maker()
-
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            new_expiry = datetime.now(UTC) + timedelta(seconds=duration)
-            async with maker() as session:
-                result = await session.execute(
-                    update(RunORM)
-                    .where(RunORM.run_id == run_id, RunORM.claimed_by == worker_name)
-                    .values(lease_expires_at=new_expiry)
-                )
-                await session.commit()
-            if result.rowcount == 0:  # type: ignore[union-attr]
-                logger.warning(
-                    "Lease lost, cancelling job to prevent double execution",
-                    run_id=run_id,
-                    worker=worker_name,
-                )
-                if job_task is not None and not job_task.done():
-                    _lease_loss_cancellations.add(run_id)
-                    job_task.cancel()
+    loop = asyncio.get_running_loop()
+    deadline = attempt.lease_deadline or loop.time() + duration
+    retrying = False
+    while not attempt.lost and not attempt.completed:
+        # Acquisition and renewal can consume most of the lease. Measure the
+        # heartbeat interval from when the database expiry was calculated.
+        now = loop.time()
+        due = min(deadline, now + interval) if retrying else deadline - duration + interval
+        await asyncio.sleep(max(0, due - now))
+        if attempt.lost or attempt.completed:
+            return
+        now = loop.time()
+        if now >= deadline:
+            if retrying:
+                attempt.lose_claim()
                 return
-            logger.debug("Lease extended", run_id=run_id, worker=worker_name)
-        except Exception:
-            logger.warning("Heartbeat lease extension failed", run_id=run_id, worker=worker_name)
+            # An overdue wakeup alone does not revoke a claim. Give a delayed heartbeat
+            # one bounded chance to renew if PostgreSQL has not handed it off.
+            deadline = now + interval
+        # A blocked connection or rollback must not delay cancellation of the graph.
+        watchdog = loop.call_at(deadline, attempt.lose_claim)
+        try:
+            next_deadline = now + duration
+            if not await _renew_lease(attempt, duration):
+                logger.warning("Lease lost", run_id=attempt.run_id, worker=attempt.worker_name)
+                return
+            deadline = next_deadline
+            retrying = False
+        except (OSError, DBAPIError, DisconnectionError, SQLAlchemyTimeoutError) as exc:
+            if isinstance(exc, ProgrammingError):
+                raise
+            retrying = True
+            logger.warning(
+                "Heartbeat lease extension failed",
+                run_id=attempt.run_id,
+                worker=attempt.worker_name,
+                error_type=type(exc).__name__,
+            )
+        finally:
+            watchdog.cancel()
 
 
 async def _is_run_terminal(run_id: str) -> bool:

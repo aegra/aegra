@@ -6,20 +6,23 @@ worker_executor). Extracted from api/runs.py to eliminate the circular
 dependency where service code imported from the API module.
 """
 
+import asyncio
 from collections.abc import Collection
 from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import CursorResult, exists, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, and_, exists, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.core.active_runs import RunAttempt, finish_before_cancel
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.run_job import RunJob
+from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.thread_state_service import ThreadValues
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_run, report_run
 from aegra_api.utils.status_compat import validate_run_status, validate_thread_status
@@ -29,8 +32,20 @@ _serializer = GeneralSerializer()
 ACTIVE_RUN_STATES = ("pending", "running")
 
 
-async def start_run(run_id: str, *, user_id: str) -> bool:
+def _active_claim(attempt: RunAttempt | None) -> ColumnElement[bool]:
+    if attempt is None:
+        return RunORM.status.in_(ACTIVE_RUN_STATES)
+    return and_(
+        RunORM.run_id == attempt.run_id,
+        RunORM.status == "running",
+        RunORM.claimed_by == attempt.claim_id,
+    )
+
+
+async def start_run(run_id: str, *, user_id: str, attempt: RunAttempt | None = None) -> bool:
     """Move an active run to running without reviving a terminal run."""
+    if attempt is not None and (attempt.lost or attempt.draining):
+        return False
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
@@ -38,7 +53,7 @@ async def start_run(run_id: str, *, user_id: str) -> bool:
             .where(
                 RunORM.run_id == run_id,
                 RunORM.user_id == user_id,
-                RunORM.status.in_(ACTIVE_RUN_STATES),
+                _active_claim(attempt),
             )
             .values(status="running", updated_at=datetime.now(UTC))
             .returning(RunORM.run_id)
@@ -48,6 +63,8 @@ async def start_run(run_id: str, *, user_id: str) -> bool:
             await session.commit()
         else:
             await session.rollback()
+            if attempt is not None:
+                attempt.lose_claim()
         return started
 
 
@@ -205,6 +222,7 @@ async def finalize_run(
     error: str | None = None,
     error_type: str = "Error",
     thread_values: ThreadValues | None = None,
+    attempt: RunAttempt | None = None,
 ) -> bool:
     """Conditionally update run and thread status in one transaction, then report the run.
 
@@ -213,12 +231,16 @@ async def finalize_run(
     leaves the run's webhook to that actor, so every run is reported once.
     ``thread_values`` refreshes the thread cache in the same transaction.
     """
+    if attempt is not None and (attempt.lost or attempt.draining):
+        return False
     validated_run = validate_run_status(status)
     validated_thread = validate_thread_status(thread_status)
     maker = _get_session_maker()
 
     run_values: dict[str, Any] = {
         "status": validated_run,
+        "claimed_by": None,
+        "lease_expires_at": None,
         "updated_at": datetime.now(UTC),
     }
     if output is not None:
@@ -232,14 +254,17 @@ async def finalize_run(
             .where(
                 RunORM.run_id == run_id,
                 RunORM.user_id == user_id,
-                RunORM.status.in_(ACTIVE_RUN_STATES),
+                RunORM.thread_id == thread_id,
+                _active_claim(attempt),
             )
             .values(**run_values)
             .returning(RunORM.run_id)
         )
         if result.scalar_one_or_none() is None:
             await session.rollback()
-            logger.info("Skipped finalizing terminal run", run_id=run_id, status=validated_run)
+            if attempt is not None:
+                attempt.lose_claim()
+            logger.info("Skipped finalizing terminal or reassigned run", run_id=run_id, status=validated_run)
             return False
 
         if thread_values is not None:
@@ -250,9 +275,14 @@ async def finalize_run(
             validated_thread,
             user_id=user_id,
         )
-        await session.commit()
+        if attempt is None:
+            await session.commit()
+        else:
+            # A heartbeat can observe our own terminal UPDATE before we receive COMMIT's reply.
+            await finish_before_cancel(asyncio.create_task(session.commit()))
+            attempt.completed = True
         webhook_error = {"error": error_type, "message": error} if error is not None else None
-        report_run(webhook_job, RunOutcome(status=validated_run, error=webhook_error), run_id=run_id)
+        report_run(webhook_job, RunOutcome(status=validated_run, error=webhook_error), run_id=run_id, attempt=attempt)
 
     logger.info("Finalized run", run_id=run_id, status=validated_run, thread_status=validated_thread)
     return True
@@ -279,7 +309,7 @@ async def interrupt_run_before_delete(run: RunORM) -> None:
 
     A worker in another process would find the row gone and could neither finalize nor report the run.
     """
-    await finalize_run(
+    if await finalize_run(
         run.run_id,
         run.thread_id,
         user_id=run.user_id,
@@ -287,7 +317,8 @@ async def interrupt_run_before_delete(run: RunORM) -> None:
         thread_status="idle",
         output={},
         webhook_job=job_for_run(run),
-    )
+    ):
+        await notify_run_completed(run.run_id, "interrupted")
 
 
 def _safe_serialize(output: Any, run_id: str) -> Any:

@@ -19,6 +19,7 @@ from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
+from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
 from aegra_api.settings import settings
@@ -222,6 +223,8 @@ class LeaseReaper:
                 outcome = RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR})
                 report_run(job, outcome, run_id=job.identity.run_id)
 
+        for run_id in exhausted:
+            await notify_run_completed(run_id, "error")
         return retryable, exhausted
 
     @staticmethod

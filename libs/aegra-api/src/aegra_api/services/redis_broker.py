@@ -19,7 +19,7 @@ from typing import Any
 import structlog
 from redis import RedisError
 
-from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
+from aegra_api.core.active_runs import active_attempts
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.enums import RunCancellationAction
@@ -387,7 +387,8 @@ class RedisBrokerManager(BaseBrokerManager):
             {
                 "run_id": run_id,
                 "action": action,
-                "emit_end_event": emit_end_event,
+                # Older workers understand this flag during a rolling deployment.
+                "emit_end_event": False,
             }
         )
         try:
@@ -477,23 +478,11 @@ class RedisBrokerManager(BaseBrokerManager):
             await pubsub.aclose()
 
     async def _execute_cancel(self, run_id: str, *, emit_end_event: bool = True) -> None:
-        """Cancel a locally-owned task and signal the broker."""
-        task = active_runs.get(run_id)
-        if task is None or task.done():
-            return
-
-        logger.info(f"Cancelling run {run_id} (local task found)")
-        explicit_run_cancellations.add(run_id)
-        task.cancel()
-
-        broker = self.get_or_create_broker(run_id)
-        if emit_end_event and not broker.is_finished():
-            event_id = await self.allocate_event_id(run_id)
-            await broker.put(event_id, ("end", {"status": "interrupted"}))
-            # Do NOT call cleanup_broker here - execute_run's finally block
-            # owns cleanup.  Leaving the finished broker in _brokers lets
-            # signal_run_cancelled see is_finished() → True and skip the
-            # duplicate end event.
+        """Stop local attempts. Only the terminal database writer can publish an end event."""
+        for task, attempt in active_attempts.items():
+            if attempt.run_id == run_id and not task.done() and not attempt.cancelled and not attempt.completed:
+                attempt.cancelled = True
+                task.cancel()
 
     async def start_cleanup_task(self) -> None:
         """No-op. Redis TTL handles replay buffer expiry."""

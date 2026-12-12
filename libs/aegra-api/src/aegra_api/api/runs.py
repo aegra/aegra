@@ -28,6 +28,7 @@ from aegra_api.models.enums import RunCancellationAction
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
 from aegra_api.models.runs import RunListItem, RunSelectField
 from aegra_api.services.broker import broker_manager
+from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.services.run_status import interrupt_run_before_delete, interrupt_unowned_run
 from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
@@ -71,12 +72,7 @@ async def _request_run_interruption(
             await streaming_service.interrupt_run(run_orm.run_id, emit_end_event=False)
         else:
             await streaming_service.cancel_run(run_orm.run_id, emit_end_event=False)
-        try:
-            await streaming_service.signal_run_cancelled(run_orm.run_id)
-        except (RedisError, OSError):
-            # Database reconciliation has already committed. A broker outage
-            # must not turn the successful interruption into an API error.
-            logger.exception("Failed to signal reconciled run interruption", run_id=run_orm.run_id)
+        await notify_run_completed(run_orm.run_id, "interrupted")
         return
 
     await session.refresh(run_orm)

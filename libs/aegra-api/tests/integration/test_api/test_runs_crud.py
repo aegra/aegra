@@ -340,6 +340,7 @@ class TestCancelRun:
 
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion.streaming_service.signal_run_cancelled") as signal_cancelled,
             patch(
                 "aegra_api.api.runs.interrupt_unowned_run",
                 new_callable=AsyncMock,
@@ -347,13 +348,12 @@ class TestCancelRun:
             ),
         ):
             mock_streaming.cancel_run = AsyncMock()
-            mock_streaming.signal_run_cancelled = AsyncMock()
 
             resp = client.post("/threads/test-thread-123/runs/test-run-123/cancel")
 
             assert resp.status_code == 200
             mock_streaming.cancel_run.assert_awaited_once_with("test-run-123", emit_end_event=False)
-            mock_streaming.signal_run_cancelled.assert_awaited_once_with("test-run-123")
+            signal_cancelled.assert_awaited_once_with("test-run-123")
 
 
 class TestCancelRuns:
@@ -382,16 +382,16 @@ class TestCancelRuns:
 
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion.streaming_service.signal_run_cancelled") as signal_cancelled,
             patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
         ):
             mock_streaming.interrupt_run = AsyncMock()
-            mock_streaming.signal_run_cancelled = AsyncMock()
 
             resp = client.post("/runs/cancel", json={"status": "all"}, params={"action": "interrupt"})
 
             assert resp.status_code == 204
             assert mock_streaming.interrupt_run.await_count == 2
-            assert mock_streaming.signal_run_cancelled.await_count == 2
+            assert signal_cancelled.await_count == 2
 
     def test_cancel_runs_by_ids_skips_finished_runs(self) -> None:
         runs = [_run_row(run_id="run-a", status="running"), _run_row(run_id="run-b", status="success")]
@@ -399,10 +399,10 @@ class TestCancelRuns:
 
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_completion.streaming_service.signal_run_cancelled") as signal_cancelled,
             patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
         ):
             mock_streaming.cancel_run = AsyncMock()
-            mock_streaming.signal_run_cancelled = AsyncMock()
 
             resp = client.post(
                 "/runs/cancel",
@@ -412,6 +412,7 @@ class TestCancelRuns:
 
             assert resp.status_code == 204
             mock_streaming.cancel_run.assert_awaited_once_with("run-a", emit_end_event=False)
+            signal_cancelled.assert_awaited_once_with("run-a")
 
     def test_cancel_runs_by_ids_unknown_thread_is_404(self) -> None:
         client = self._app_with_runs([], thread_exists=False)

@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.services.redis_broker import (
     _PUT_MAX_ATTEMPTS,
     RedisBrokerManager,
@@ -690,7 +691,7 @@ class TestRedisBrokerManager:
             channel, message = mock_client.publish.call_args[0]
             assert channel == "aegra:run:cancel"
             payload = json.loads(message)
-            assert payload == {"run_id": "run-123", "action": "cancel", "emit_end_event": True}
+            assert payload == {"run_id": "run-123", "action": "cancel", "emit_end_event": False}
 
     @pytest.mark.asyncio
     async def test_request_cancel_falls_back_on_redis_error(self) -> None:
@@ -720,17 +721,17 @@ class TestRedisBrokerManager:
         mock_broker.is_finished.return_value = False
         mock_broker.put = AsyncMock()
 
+        attempt = RunAttempt("run-123", "worker")
         with (
-            patch.dict("aegra_api.core.active_runs.active_runs", {"run-123": mock_task}, clear=True),
-            patch("aegra_api.services.redis_broker.explicit_run_cancellations", set()) as cancellations,
+            patch.dict("aegra_api.core.active_runs.active_attempts", {mock_task: attempt}, clear=True),
             patch.object(manager, "get_or_create_broker", return_value=mock_broker),
             patch.object(manager, "allocate_event_id", new_callable=AsyncMock, return_value="run-123_event_6"),
         ):
             await manager._execute_cancel("run-123")
 
             mock_task.cancel.assert_called_once()
-            mock_broker.put.assert_awaited_once()
-            assert cancellations == {"run-123"}
+            mock_broker.put.assert_not_awaited()
+            assert attempt.cancelled
 
     @pytest.mark.asyncio
     async def test_execute_cancel_can_leave_terminal_signaling_to_api(self) -> None:
@@ -740,16 +741,16 @@ class TestRedisBrokerManager:
         mock_broker = MagicMock()
         mock_broker.put = AsyncMock()
 
+        attempt = RunAttempt("run-123", "worker")
         with (
-            patch.dict("aegra_api.core.active_runs.active_runs", {"run-123": mock_task}, clear=True),
-            patch("aegra_api.services.redis_broker.explicit_run_cancellations", set()) as cancellations,
+            patch.dict("aegra_api.core.active_runs.active_attempts", {mock_task: attempt}, clear=True),
             patch.object(manager, "get_or_create_broker", return_value=mock_broker),
         ):
             await manager._execute_cancel("run-123", emit_end_event=False)
 
         mock_task.cancel.assert_called_once()
         mock_broker.put.assert_not_awaited()
-        assert cancellations == {"run-123"}
+        assert attempt.cancelled
 
     @pytest.mark.asyncio
     async def test_execute_cancel_ignores_missing_task(self) -> None:

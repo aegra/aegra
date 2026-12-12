@@ -4,27 +4,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-import psycopg
 import structlog
-from pydantic_core import PydanticSerializationError
 
 from aegra_api.core.serializers import LangGraphSerializer
-from aegra_api.core.serializers.base import SerializationError
 from aegra_api.models.threads import ThreadCheckpoint, ThreadState
 
 logger = structlog.getLogger(__name__)
-
-# Reading or converting a checkpoint can fail on the database, the checkpoint serde or the state shape.
-_THREAD_VALUES_ERRORS = (
-    ValueError,
-    TypeError,
-    RuntimeError,
-    KeyError,
-    OSError,
-    psycopg.Error,
-    PydanticSerializationError,
-    SerializationError,
-)
 
 
 @dataclass(frozen=True)
@@ -108,19 +93,12 @@ class ThreadStateService:
 
     async def read_thread_values(self, graph: Any, config: dict[str, Any], thread_id: str) -> ThreadValues | None:
         """Read the latest checkpoint for the thread cache; None when it cannot be read."""
+        # Runs in the executor's finally: checkpointers are pluggable, so any failure here must not replace the run's outcome.
         try:
             snapshot = await graph.aget_state(config)
-        except _THREAD_VALUES_ERRORS as exc:
+            return self.extract_thread_values(snapshot, thread_id) if snapshot is not None else None
+        except Exception as exc:
             logger.warning("Could not read thread state for the cache", thread_id=thread_id, error=type(exc).__name__)
-            return None
-        if snapshot is None:
-            return None
-        try:
-            return self.extract_thread_values(snapshot, thread_id)
-        except _THREAD_VALUES_ERRORS as exc:
-            logger.warning(
-                "Could not convert thread state for the cache", thread_id=thread_id, error=type(exc).__name__
-            )
             return None
 
     def convert_snapshots_to_thread_states(self, snapshots: list[Any], thread_id: str) -> list[ThreadState]:

@@ -193,6 +193,16 @@ class TestReadThreadValues:
 
         assert await service.read_thread_values(graph, {}, "thread-1") is None
 
+    async def test_returns_none_when_a_custom_checkpointer_raises_its_own_error(self) -> None:
+        class CheckpointerDown(Exception):
+            pass
+
+        service = ThreadStateService()
+        graph = MagicMock()
+        graph.aget_state = AsyncMock(side_effect=CheckpointerDown("down"))
+
+        assert await service.read_thread_values(graph, {}, "thread-1") is None
+
     async def test_returns_none_when_the_state_cannot_be_converted(self) -> None:
         service = ThreadStateService()
         graph = MagicMock()

@@ -193,7 +193,7 @@ class _GraphResult:
     __slots__ = ("data", "has_interrupt", "state")
 
     def __init__(self) -> None:
-        self.data: dict[str, Any] = {}
+        self.data: Any = {}
         self.has_interrupt: bool = False
         # Graph state for the completion webhook; None until one is seen or read.
         self.state: dict[str, Any] | None = None
@@ -311,7 +311,8 @@ async def _stream_native_v2(
         # in a values/updates payload (the path session.py routes to input.requested).
         if params.get("interrupts") or (isinstance(data, dict) and "__interrupt__" in data):
             result.has_interrupt = True
-        if method == "values" and isinstance(data, dict):
+        # A scalar-root graph streams scalar values; they are its output as is.
+        if method == "values" and "data" in params:
             result.data = data
             if _is_state(data):
                 result.state = data

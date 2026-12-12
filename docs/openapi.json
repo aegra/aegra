@@ -3677,9 +3677,16 @@
             "description": "Assistant context"
           },
           "graph_id": {
-            "type": "string",
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Graph Id",
-            "description": "LangGraph graph ID from aegra.json"
+            "description": "LangGraph graph ID from aegra.json or langgraph.json. Omit or null to use the deployment's `default_graph_id`; a deployment without one answers 422."
           },
           "metadata": {
             "anyOf": [
@@ -3709,9 +3716,6 @@
           }
         },
         "type": "object",
-        "required": [
-          "graph_id"
-        ],
         "title": "AssistantCreate",
         "description": "Request model for creating assistants"
       },

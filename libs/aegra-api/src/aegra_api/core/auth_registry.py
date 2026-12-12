@@ -43,6 +43,7 @@ ROUTE_AUTH_MAP: Final[dict[tuple[str, str], tuple[str, str]]] = {
     # Reading or writing checkpointed state is a thread read/update, not a
     # separate resource: handlers scoping "threads" must cover it.
     ("GET", "/threads/{thread_id}/state"): ("threads", "read"),
+    ("GET", "/threads/{thread_id}/stream"): ("threads", "read"),
     ("POST", "/threads/{thread_id}/state"): ("threads", "update"),
     ("GET", "/threads/{thread_id}/state/{checkpoint_id}"): ("threads", "read"),
     ("POST", "/threads/{thread_id}/state/checkpoint"): ("threads", "read"),

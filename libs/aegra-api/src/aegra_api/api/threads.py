@@ -8,11 +8,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
+import anyio
 import structlog
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sse_starlette import EventSourceResponse
 
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
@@ -24,6 +26,7 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
 from aegra_api.core.orm import _get_session_maker, get_session
+from aegra_api.core.sse import get_sse_headers, make_sse_response, sse_to_bytes
 from aegra_api.models import (
     Thread,
     ThreadCheckpoint,
@@ -41,11 +44,18 @@ from aegra_api.models import (
     ThreadUpdate,
     User,
 )
-from aegra_api.models.errors import CONFLICT, NOT_FOUND, AgentProtocolError
+from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE, AgentProtocolError
 from aegra_api.models.search_limit import effective_search_limit
 from aegra_api.services.run_status import interrupt_run_before_delete
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
+from aegra_api.services.thread_stream import (
+    THREAD_STREAM_MODES,
+    ThreadStream,
+    ThreadStreamRun,
+    ThreadStreamRunLister,
+    publish_state_update,
+)
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
 from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
 from aegra_api.utils.run_utils import checkpoint_coordinates
@@ -399,6 +409,26 @@ async def update_thread(
     return _serialize_thread(thread)
 
 
+async def _publish_thread_state(agent: Any, config: Any, thread_id: str) -> None:
+    """Send the updated state to the thread's open streams as ``state_update``.
+
+    Best effort: the update is already saved, so a failure here only logs.
+    The thread's latest root state is sent, even when the update targeted a
+    subgraph namespace or an older checkpoint.
+    """
+    configurable = {
+        key: value
+        for key, value in (config.get("configurable") or {}).items()
+        if key not in ("checkpoint_id", "checkpoint_ns", "checkpoint_map")
+    }
+    try:
+        snapshot = await agent.aget_state({**config, "configurable": configurable})
+        state = thread_state_service.convert_snapshot_to_thread_state(snapshot, thread_id)
+        await publish_state_update(thread_id, state.model_dump(mode="json"))
+    except Exception:
+        logger.warning("state_update publish failed", thread_id=thread_id, exc_info=True)
+
+
 @router.get("/threads/{thread_id}/state", response_model=ThreadState, responses={**NOT_FOUND})
 async def get_thread_state(
     thread_id: str,
@@ -616,6 +646,7 @@ async def update_thread_state(
                     thread_id,
                     checkpoint_info.get("checkpoint_id"),
                 )
+                await _publish_thread_state(agent, updated_config, thread_id)
 
                 return ThreadStateUpdateResponse(checkpoint=checkpoint_info)
 
@@ -630,6 +661,122 @@ async def update_thread_state(
     except Exception as e:
         logger.exception("Unexpected error updating state for thread '%s'", thread_id)
         raise HTTPException(500, f"Error updating thread state: {str(e)}") from e
+
+
+@router.get("/threads/{thread_id}/stream", responses={**SSE_RESPONSE, **NOT_FOUND})
+async def join_thread_stream(
+    thread_id: str,
+    request: Request,
+    last_event_id: str | None = Header(None, alias="Last-Event-ID"),
+    user: User = Depends(get_current_user),
+) -> EventSourceResponse:
+    """Follow every run on a thread over one SSE connection.
+
+    Runs started from anywhere (another tab, device or a cron) stream here as
+    they run, which is how a client notices work it didn't start. The
+    connection stays open between runs, with an SSE keepalive comment every
+    ``KEEPALIVE_INTERVAL_SECS``, until the client closes it.
+
+    ``stream_mode`` picks what is sent, as on the LangGraph Agent Server:
+
+    - ``run_modes`` (default): every event of every run.
+    - ``lifecycle``: a ``metadata`` event when a run starts (``run_id``,
+      ``attempt``), an ``interrupts`` event naming the interrupts a run
+      answers (``run_id``, ``answered``), and ``metadata`` with
+      ``status: "run_done"`` when it ends, whatever the outcome.
+    - ``state_update``: the thread state after ``POST /threads/{thread_id}/state``.
+
+    Without ``Last-Event-ID``, runs in progress are sent from now on and
+    later runs from their start. With it, everything after that id still in
+    the replay window is sent first. If a run after the id has no events
+    left, a ``gap`` event tells the client to read the thread again.
+    ``state_update`` events are live only and carry no id.
+    """
+    modes = _requested_thread_stream_modes(request)
+    cursor = _parse_thread_stream_cursor(last_event_id)
+
+    # threads.read and its filter are applied by the auth enforcer. The thread
+    # must exist and be the caller's: state updates are keyed by thread id
+    # only, so following an id before its owner creates it would leak them.
+    maker = _get_session_maker()
+    async with maker() as session:
+        owner = await session.scalar(select(ThreadORM.user_id).where(ThreadORM.thread_id == thread_id))
+    if owner is None or owner != user.identity:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+
+    stream = ThreadStream(
+        thread_id,
+        stream_modes=modes,
+        list_runs=_thread_stream_run_lister(thread_id, user),
+        last_event_id=cursor,
+    )
+    # Clients reconnect to Location as is, so it keeps the request's query.
+    query = f"?{request.url.query}" if request.url.query else ""
+    return make_sse_response(
+        sse_to_bytes(stream.stream()),
+        headers={**get_sse_headers(), "Location": f"/threads/{thread_id}/stream{query}"},
+    )
+
+
+def _requested_thread_stream_modes(request: Request) -> list[str]:
+    """The stream modes asked for, ``run_modes`` when none; 422 for an unknown one.
+
+    The JS SDK sends both ``stream_mode`` (once per mode) and ``stream_modes``
+    (comma-joined); SDKs before 1.12 sent one JSON array.
+    """
+    params = request.query_params
+    values = params.getlist("stream_modes") or params.getlist("stream_mode")
+    modes: list[str] = []
+    for value in values:
+        items: Any = value
+        with contextlib.suppress(ValueError):
+            items = json.loads(value)
+        for item in items if isinstance(items, list) else [items]:
+            modes.extend(mode.strip() for mode in str(item).split(",") if mode.strip())
+    for mode in modes:
+        if mode not in THREAD_STREAM_MODES:
+            raise HTTPException(422, f"Invalid stream mode: {mode}")
+    return modes or ["run_modes"]
+
+
+def _parse_thread_stream_cursor(last_event_id: str | None) -> int | None:
+    """``Last-Event-ID`` as the integer ids this stream sends.
+
+    ``-``, ``0-0`` or a value of 0 or below replays from the start of the
+    replay window; an empty header is the same as none.
+    """
+    value = (last_event_id or "").strip()
+    if not value:
+        return None
+    if value in ("-", "0-0"):
+        return 0
+    try:
+        return max(int(value), 0)
+    except ValueError:
+        raise HTTPException(422, "Invalid Last-Event-ID: must be an id this stream sent") from None
+
+
+def _thread_stream_run_lister(thread_id: str, user: User) -> ThreadStreamRunLister:
+    """The thread's runs, oldest first, user-scoped, created at or after ``created_after``.
+
+    Each poll opens a short-lived session so the stream holds no pool
+    connection for its lifetime (#423).
+    """
+
+    async def list_runs(created_after: datetime | None) -> list[ThreadStreamRun]:
+        query = select(RunORM.run_id, RunORM.status, RunORM.created_at, RunORM.updated_at).where(
+            RunORM.thread_id == thread_id, RunORM.user_id == user.identity
+        )
+        if created_after is not None:
+            query = query.where(RunORM.created_at >= created_after)
+        maker = _get_session_maker()
+        # sse-starlette's anyio cancel punches through asyncio.shield (#530).
+        with anyio.CancelScope(shield=True):
+            async with maker() as session:
+                rows = await session.execute(query.order_by(RunORM.created_at.asc()))
+                return [ThreadStreamRun(*row) for row in rows.all()]
+
+    return list_runs
 
 
 @router.get("/threads/{thread_id}/state/{checkpoint_id}", response_model=ThreadState, responses={**NOT_FOUND})

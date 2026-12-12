@@ -1175,6 +1175,78 @@
         }
       }
     },
+    "/threads/{thread_id}/stream": {
+      "get": {
+        "tags": [
+          "Threads"
+        ],
+        "summary": "Join Thread Stream",
+        "description": "Follow every run on a thread over one SSE connection.\n\nRuns started from anywhere (another tab, device or a cron) stream here as\nthey run, which is how a client notices work it didn't start. The\nconnection stays open between runs, with an SSE keepalive comment every\n``KEEPALIVE_INTERVAL_SECS``, until the client closes it.\n\n``stream_mode`` picks what is sent, as on the LangGraph Agent Server:\n\n- ``run_modes`` (default): every event of every run.\n- ``lifecycle``: a ``metadata`` event when a run starts (``run_id``,\n  ``attempt``), an ``interrupts`` event naming the interrupts a run\n  answers (``run_id``, ``answered``), and ``metadata`` with\n  ``status: \"run_done\"`` when it ends, whatever the outcome.\n- ``state_update``: the thread state after ``POST /threads/{thread_id}/state``.\n\nWithout ``Last-Event-ID``, runs in progress are sent from now on and\nlater runs from their start. With it, everything after that id still in\nthe replay window is sent first. If a run after the id has no events\nleft, a ``gap`` event tells the client to read the thread again.\n``state_update`` events are live only and carry no id.",
+        "operationId": "join_thread_stream_threads__thread_id__stream_get",
+        "parameters": [
+          {
+            "name": "thread_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Thread Id"
+            }
+          },
+          {
+            "name": "Last-Event-ID",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Last-Event-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Server-Sent Events stream",
+            "content": {
+              "application/json": {
+                "schema": {}
+              },
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProtocolError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/threads/{thread_id}/state/{checkpoint_id}": {
       "get": {
         "tags": [

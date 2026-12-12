@@ -117,6 +117,7 @@ scalar rules. Key collisions after conversion raise a serialization error.
 | Event | Description |
 |-------|-------------|
 | `metadata` | Run metadata (run_id, attempt number) — sent first |
+| `interrupts` | The interrupt ids a resume answers (`run_id`, `answered`), sent after `metadata` when the run's `command.resume` is keyed by interrupt id |
 | `values` | Full state snapshot (when using `values` mode) |
 | `updates` | State delta from a single node (when using `updates` mode) |
 | `messages/partial` | Partial message chunk (streaming token) |
@@ -154,6 +155,28 @@ GET /threads/{thread_id}/runs/{run_id}/stream
 ```
 
 This supports reconnection via the `Last-Event-ID` header. If the connection drops, the client can reconnect and receive events from where it left off.
+
+### Thread stream
+
+To follow everything that happens on a thread, open one connection to the thread instead of one per run:
+
+```
+GET /threads/{thread_id}/stream?stream_mode=lifecycle
+```
+
+The connection stays open between runs until the client closes it, with an SSE keepalive comment every `KEEPALIVE_INTERVAL_SECS`. A run started anywhere, such as another browser tab, another device or a cron, shows up as it runs. The LangGraph JS SDK's `useStream` from `@langchain/react` 2.x opens this stream for the thread it shows, so a run or an interrupt raised elsewhere appears without a reload.
+
+`stream_mode` takes one or more of:
+
+| Mode | Events |
+|:--|:--|
+| `run_modes` (default) | Every event of every run, as `GET /threads/{thread_id}/runs/{run_id}/stream` sends it. A run's `end` event becomes `metadata` with `status: "run_done"`. |
+| `lifecycle` | `metadata` with `run_id` and `attempt` when a run starts, `interrupts` with `run_id` and `answered` (the interrupt ids a resume answers) before it runs, and `metadata` with `status: "run_done"` and `run_id` when it ends, whatever the outcome. |
+| `state_update` | `state_update` with `state` (the new thread state) and `thread_id` after `POST /threads/{thread_id}/state`. |
+
+The thread must exist and be readable by the caller, otherwise the response is `404`. Without `Last-Event-ID`, runs in progress are sent from the moment you join, and runs that start later are sent from their beginning. Each event's SSE `id` orders it across the thread's runs and is the same on every connection, so reconnecting with `Last-Event-ID` resends what came after it while it is still in the replay window. If a run after that id has no events left, the stream sends one `gap` event: read the thread again.
+
+Runs started over [Agent Protocol v2](#agent-protocol-v2-event-streaming) appear here as their start and `run_done` events; their events stay on the v2 stream. `state_update` events are sent live only, without an `id`, and are not replayed. Runs that overlap on one thread (for example with `multitask_strategy: "interrupt"`) can send ids out of order, so a client that reconnects in between may miss the earlier run's `run_done`.
 
 ### Wait for completion
 

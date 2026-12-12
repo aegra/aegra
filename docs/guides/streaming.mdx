@@ -281,9 +281,13 @@ Aegra stores streaming events in a replay buffer (Redis Lists when `REDIS_BROKER
 
 1. Track the last event ID you received
 2. Reconnect to `GET /threads/{thread_id}/runs/{run_id}/stream` with `Last-Event-ID` header
-3. You'll receive all events from where you left off
+3. Resume with the retained events after that ID
 
-Events are retained for 10 minutes after the run completes, in both dev and production. In production the Redis list keeps the latest 10,000 events of a run.
+In dev mode, events are retained for 10 minutes after completion. In production, Redis retains the latest 10,000 events per run for 10 minutes after the last write.
+
+During [worker recovery](/guides/worker-architecture#streams-during-takeover), a replacement continues the same stream. Use your existing `Last-Event-ID` or v2 `since` cursor while the history is retained.
+
+Delivery is best effort. If a worker cannot verify ownership in PostgreSQL before the publication deadline, the event is missing from both the live stream and replay. Check the persisted run status if the stream ends without a final result.
 
 Replay is on for every run. The SDK's `stream_resumable` option is accepted on runs and crons and changes nothing: a stream can be rejoined whether it is `true`, `false` or unset.
 

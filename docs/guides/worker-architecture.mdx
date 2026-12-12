@@ -124,13 +124,16 @@ sequenceDiagram
     W->>W: execute_run(job)
 
     loop For each event
-        W->>R: PUBLISH event (SSE)
-        W->>R: RPUSH event (replay buffer)
+        opt No revision from the last append
+            W->>R: Read open stream revision
+        end
+        W->>PG: Verify running claim
+        W->>R: Check revision, append to replay and publish atomically
     end
 
-    W->>PG: UPDATE status=success, output={...}
+    W->>PG: Commit status, output, thread status and release claim together
+    W->>R: Publish terminal events and seal stream
     W->>R: SET aegra:run:done:{id} = 1
-    W->>PG: UPDATE claimed_by=NULL (release lease)
     W->>W: semaphore.release()
 ```
 
@@ -163,17 +166,19 @@ sequenceDiagram
 
     Worker->>Redis: BLPOP job queue (5s timeout)
     Redis-->>Worker: run_id
-    Worker->>DB: UPDATE SET status=running, claimed_by=worker, lease_expires_at=now+30s WHERE status=pending
+    Worker->>DB: UPDATE SET status=running, claimed_by=unique_claim_id, lease_expires_at=now+30s WHERE status=pending
     DB-->>Worker: rowcount=1 (lease acquired)
     Worker->>DB: SELECT execution_params
     Worker->>Worker: execute_run(job) + heartbeat_loop
     loop every 10s
         Worker->>DB: UPDATE lease_expires_at = now+30s
     end
-    Worker->>Redis: PUBLISH events to SSE channel
+    Worker->>Redis: Fetch revision if the attempt has none
+    Worker->>DB: Verify running claim for this event
+    Worker->>Redis: Append and publish if the revision still matches
     Redis-->>Client: SSE events
-    Worker->>DB: finalize_run (status=success/interrupted/error)
-    Worker->>DB: UPDATE claimed_by=NULL, lease_expires_at=NULL
+    Worker->>DB: Finalize and release lease WHERE claimed_by=unique_claim_id
+    Worker->>Redis: Publish terminal events and seal stream
     Worker->>Redis: SET done key (TTL 1h)
 
     Note over Reaper: every 15s
@@ -226,13 +231,45 @@ sequenceDiagram
     WB->>PG: UPDATE status=success
 ```
 
-The reaper runs on every instance (default every 15 seconds). This is safe — the atomic lease acquisition prevents duplicate execution.
+### Ownership during recovery
+
+Each attempt gets a unique claim in `runs.claimed_by`, even when the same worker retries the run.
+Lease expiry makes a run eligible for recovery.
+The worker can still renew or finish until PostgreSQL commits a change that revokes its claim.
+After that, it cannot update the run or thread, even while the run is pending.
+Only the writer that commits a terminal state closes the stream and wakes waiters.
+
+A rolling upgrade needs no schema change.
+Drain or stop all older workers before relying on these checks.
+
+### Checkpoints during takeover
+
+Every worker checkpoint and pending write verifies the claim and holds a shared lock on the run row until the write commits.
+An earlier write can finish before recovery, but a revoked attempt cannot write again.
+The reaper skips locked rows, so PostgreSQL limits idle transactions to the lease duration or the database's shorter enabled limit.
+
+Static graphs and factories must support `copy(update=...)` and use the checkpointer Aegra installs on the copy.
+Before executing a node, workers reject graphs that override saver selection and LangGraph versions missing the required hooks.
+Recovery can repeat a step, so make external effects such as tool calls and Store writes idempotent.
+
+### Streams during takeover
+
+For every event, including each token, the worker reads the Redis revision or reuses the one it just wrote, then checks its claim in PostgreSQL.
+A Lua script assigns the event ID, updates replay and publishes atomically only if the revision still matches.
+An event authorized before revocation can still arrive before the replacement's first event.
+Once the replacement publishes or the stream closes, Redis rejects delayed writes from the old attempt.
+
+Publication has a five-second deadline including the wait for a connection from the shared LangGraph pool.
+If Aegra cannot verify the claim, it logs a warning and skips the event in both live delivery and replay.
+If Redis is unavailable, check the persisted run status for completion.
+Stream ordering depends on Redis retaining acknowledged writes across failover.
 
 ## Graceful shutdown
 
 On SIGTERM (rolling deploy, pod reschedule, node drain) the executor waits up to `WORKER_DRAIN_TIMEOUT` (default 30s) for in-flight runs to finish. Runs still executing when the window closes are **handed back to the queue**, not finalized: the run is reset to `pending` with its lease cleared and re-enqueued, so another instance resumes it from the last checkpoint — the same guarantee the crash path provides. Clients streaming the run stay connected and pick up events from the resuming worker.
 
-- A user-initiated cancel that races the shutdown still wins: explicitly cancelled runs are finalized as `interrupted`, never resurrected.
+- The drain hands back only claims the worker still owns and unclaimed work that remains pending.
+  An interruption already committed by a user cancellation stays terminal.
 - If Redis is unreachable during the hand-off, the rows are already `pending` and unclaimed, so a surviving instance's reaper re-enqueues them after `STUCK_PENDING_THRESHOLD_SECONDS`.
 - Drain hand-offs do not consume the crash retry budget (`BG_JOB_MAX_RETRIES`).
 
@@ -244,10 +281,12 @@ Cancel requests can arrive at any instance, but the run may be executing on a di
 The API first tries an ownership-safe database update that succeeds only when the run is active and has no owner or an expired lease.
 That path interrupts the run, clears its lease, and marks the thread idle in one transaction when no other run is active.
 The API still broadcasts a best-effort cancellation after this transaction because an expired worker may be delayed rather than dead.
-It emits the terminal stream event itself so connected clients always receive a definitive end event.
+It also publishes the terminal stream event.
+If Redis is unavailable, clients may need to query the persisted run status.
 When the run has a live owner, the API leaves the database state unchanged and uses Redis pub/sub to ask that worker to cancel its task and finalize the run.
 Requests for runs that are already terminal are no-ops, so a late cancellation cannot overwrite a successful or failed result.
-Worker finalization is also conditional on the run remaining active, which prevents a delayed worker from overwriting a terminal state committed by the API.
+A stop request alone never announces an interruption.
+The worker can finalize the run only while it still holds that exact claim.
 The response contains the currently persisted state; set `wait=1` to wait for a live worker to finalize the run before returning.
 
 ```mermaid
@@ -293,14 +332,19 @@ sequenceDiagram
 
 ## Redis data layout
 
+Use one writable Redis endpoint.
+Restricted accounts need `EVALSHA` and `SCRIPT LOAD` plus access to the keys and channels below.
+The script uses `GET`, `SET`, `TIME`, `INCR`, `RPUSH`, `LTRIM`, `EXPIRE` and `PUBLISH`.
+
 | Key | Purpose | Written by | Read by |
 |:----|:--------|:-----------|:--------|
 | `aegra:jobs` | Job queue (BLPOP) | API (RPUSH) | Worker (BLPOP) |
-| `aegra:run:{run_id}` | SSE live events | Worker (PUBLISH) | API (SUBSCRIBE) |
-| `aegra:run:cache:{run_id}` | SSE replay buffer | Worker (RPUSH) | API (LRANGE) |
-| `aegra:run:counter:{run_id}` | Event sequence counter | Worker (INCR) | API (GET) |
+| `aegra:run:{run_id}` | SSE live events | Broker script (PUBLISH) | API (SUBSCRIBE) |
+| `aegra:run:cache:{run_id}` | SSE replay buffer | Broker script (RPUSH) | API (LRANGE) |
+| `aegra:run:{run_id}:revision` | Open or closed stream revision | Broker script (SET) | Broker script (GET) |
+| `aegra:run:counter:{run_id}` | Event sequence counter | Broker script (INCR) | API (GET) |
 | `aegra:run:cancel` | Cancel commands | API (PUBLISH) | Worker (SUBSCRIBE) |
-| `aegra:run:done:{run_id}` | Completion signal (TTL 1h) | Worker (SET) | API (EXISTS) |
+| `aegra:run:done:{run_id}` | Completion signal (TTL 1h) | Terminal writer (SET) | API (EXISTS) |
 
 ## Configuration
 
@@ -315,7 +359,7 @@ All worker settings are configured via environment variables. See the [environme
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |
 | `BG_JOB_MAX_RETRIES` | `3` | Max retry attempts before a crashed run is permanently failed |
 | `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
-| `LEASE_DURATION_SECONDS` | `30` | Lease TTL before reaper reclaims |
+| `LEASE_DURATION_SECONDS` | `30` | Lease duration before recovery is eligible |
 | `HEARTBEAT_INTERVAL_SECONDS` | `10` | Lease extension frequency |
 | `REAPER_INTERVAL_SECONDS` | `15` | Expired lease scan frequency |
 | `POSTGRES_POLL_INTERVAL_SECONDS` | `5` | Fallback poll interval when Redis is unavailable |
@@ -336,6 +380,7 @@ All worker settings are configured via environment variables. See the [environme
 | `services/run_executor.py` | Shared execution logic (used by both executors) |
 | `services/run_status.py` | Database status updates |
 | `services/run_preparation.py` | Run creation (validate, persist, submit) |
+| `services/worker_checkpointer.py` | Guards worker checkpoint and pending writes in PostgreSQL |
 | `services/lease_reaper.py` | Background task recovering crashed worker runs |
 | `services/broker.py` | In-memory broker + factory |
 | `services/redis_broker.py` | Redis pub/sub broker for SSE |

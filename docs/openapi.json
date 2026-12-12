@@ -5241,30 +5241,12 @@
             "default": "pending"
           },
           "input": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Input",
-            "description": "Input data provided to the run. None for checkpoint-only resume."
+            "description": "Input provided to the run: any JSON value. None for checkpoint-only resume."
           },
           "output": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Output",
-            "description": "Final output produced by the run, or null if not yet complete."
+            "description": "Final output produced by the run: any JSON value, or null if not yet complete."
           },
           "error_message": {
             "anyOf": [

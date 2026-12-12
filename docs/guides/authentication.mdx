@@ -213,6 +213,9 @@ The `ctx` parameter provides:
 | `dict` | Allow with filters (e.g., `{"metadata": {"team_id": "123"}}`) |
 | Modified `value` | Allow with modified request data |
 
+The `crons.update` handler can allow or deny an update. Returned metadata filters
+are ignored. Return `False` to deny the update.
+
 ### Which routes a handler covers
 
 Every Agent Protocol route dispatches to your handlers. Sub-resources authorize

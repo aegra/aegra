@@ -3,7 +3,7 @@ title: "Configuration"
 description: "Complete reference for the aegra.json configuration file."
 ---
 
-Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, the semantic store, checkpointer settings (thread TTL and the default checkpoint durability), and run-completion webhooks.
+Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, MCP behavior, the semantic store, checkpointer settings (thread TTL and the default checkpoint durability), and run-completion webhooks.
 
 ## Config file resolution
 
@@ -246,6 +246,7 @@ Configure custom routes and CORS.
   "http": {
     "app": "./custom_routes.py:app",
     "enable_custom_route_auth": false,
+    "disable_mcp": false,
     "cors": {
       "allow_origin_regex": "^https://[a-z0-9-]+\\.example\\.com$"
     }
@@ -257,6 +258,7 @@ Configure custom routes and CORS.
 |-------|------|---------|-------------|
 | `app` | `string` | `None` | Import path to custom FastAPI app |
 | `enable_custom_route_auth` | `bool` | `false` | Require Aegra auth on every FastAPI route in the custom app. See [custom routes](/guides/custom-routes#authentication-on-custom-routes) for what it covers |
+| `disable_mcp` | `bool` | `false` | Disable the MCP (Model Context Protocol) endpoint at `/mcp` |
 | `cors.allow_origins` | `list[str]` | `["*"]` (`[]` if `allow_origin_regex` is set) | Allowed CORS origins |
 | `cors.allow_origin_regex` | `string` | `None` | Regular expression for additional allowed origins; when present without `allow_origins`, the origin-list default is `[]` |
 | `cors.allow_credentials` | `bool` | `false` with a regex or wildcard origins, `true` with concrete origins and no regex | Allow credentials in CORS requests |
@@ -267,6 +269,11 @@ When `allow_origin_regex` is non-null, it is passed to Starlette's `CORSMiddlewa
 Note: the `allow_credentials` default only recognizes an exact `["*"]` or `"*"`. A wildcard mixed with other concrete origins (e.g. `["*", "https://example.com"]`) currently still defaults `allow_credentials` to `true`, even though Starlette treats that list as allow-all — [tracked in #633](https://github.com/aegra/aegra/issues/633). Set `allow_credentials` explicitly if you use a mixed list.
 
 See [custom routes guide](/guides/custom-routes) for details.
+
+### `disable_mcp`
+- **Type:** `boolean`
+- **Default:** `false`
+- Disable the MCP (Model Context Protocol) endpoint at `/mcp`. When enabled (default), assistants the caller can see are exposed as MCP tools. See the [MCP guide](/mcp).
 
 ## `store`
 

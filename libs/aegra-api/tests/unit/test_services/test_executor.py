@@ -155,6 +155,116 @@ class TestLocalExecutor:
             _run_trace_id.set(None)
             is_trace_id_from_run_id_enabled.cache_clear()
 
+    @pytest.mark.asyncio
+    async def test_in_process_submit_from_running_graph_isolates_child_run_metadata(self) -> None:
+        """Submitting a child run via LocalExecutor from inside a running graph must not leak parent metadata."""
+        import contextlib
+        from collections.abc import AsyncIterator
+        from typing import Any, TypedDict
+
+        from langchain_core.runnables import RunnableConfig
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, StateGraph
+
+        from aegra_api.services.langgraph_service import create_run_config
+
+        class _State(TypedDict, total=False):
+            seen: dict[str, Any]
+
+        parent_run_id = str(uuid.uuid4())
+        parent_thread_id = str(uuid.uuid4())
+        child_run_id = str(uuid.uuid4())
+        child_thread_id = str(uuid.uuid4())
+        child_observed: dict[str, Any] = {}
+        executor = LocalExecutor()
+
+        def child_node(state: _State, config: RunnableConfig) -> _State:
+            child_observed.update(
+                {
+                    "configurable_run_id": config["configurable"].get("run_id"),
+                    "metadata_run_id": config["metadata"].get("run_id"),
+                    "metadata_thread_id": config["metadata"].get("thread_id"),
+                    "metadata_assistant_id": config["metadata"].get("assistant_id"),
+                    "tags": list(config.get("tags") or []),
+                }
+            )
+            return {"seen": dict(child_observed)}
+
+        compiled_child = (
+            StateGraph(_State)
+            .add_node("child", child_node)
+            .add_edge(START, "child")
+            .add_edge("child", END)
+            .compile(checkpointer=InMemorySaver())
+        )
+
+        child_job = RunJob(
+            identity=RunIdentity(
+                run_id=child_run_id,
+                thread_id=child_thread_id,
+                graph_id="child-graph",
+                assistant_id="child-assistant",
+            ),
+            user=User(identity="user-1"),
+            execution=RunExecution(input_data={}),
+        )
+
+        async def parent_node(state: _State, config: RunnableConfig) -> _State:
+            # Simulates an in-process ASGI POST /threads/{child}/runs while inside a running parent graph.
+            await executor.submit(child_job)
+            await executor.wait_for_completion(child_run_id, timeout=5.0)
+            return state
+
+        compiled_parent = (
+            StateGraph(_State)
+            .add_node("parent", parent_node)
+            .add_edge(START, "parent")
+            .add_edge("parent", END)
+            .compile(checkpointer=InMemorySaver())
+        )
+
+        @contextlib.asynccontextmanager
+        async def fake_get_graph(*_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
+            yield compiled_child
+
+        mock_service = MagicMock()
+        mock_service.get_graph = fake_get_graph
+
+        parent_config = create_run_config(
+            parent_run_id,
+            parent_thread_id,
+            User(identity="user-1"),
+            assistant_id="parent-assistant",
+            graph_id="parent-graph",
+            additional_config={"tags": ["parent-tag"]},
+        )
+
+        try:
+            with (
+                patch("aegra_api.services.run_executor.get_langgraph_service", return_value=mock_service),
+                patch("aegra_api.services.run_executor.start_run", new_callable=AsyncMock, return_value=True),
+                patch("aegra_api.services.run_executor.finalize_run", new_callable=AsyncMock, return_value=True),
+                patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock),
+                patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+                patch("aegra_api.services.run_executor.flush_otel_spans"),
+                patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+                patch("aegra_api.services.run_executor.broker_manager") as mock_broker,
+            ):
+                mock_streaming.put_to_broker = AsyncMock()
+                mock_streaming.cleanup_run = AsyncMock()
+                mock_streaming.signal_run_error = AsyncMock()
+                mock_broker.allocate_event_id = AsyncMock(return_value="evt-1")
+
+                await compiled_parent.ainvoke({}, parent_config)
+        finally:
+            active_runs.pop(child_run_id, None)
+
+        assert child_observed["configurable_run_id"] == child_run_id
+        assert child_observed["metadata_run_id"] == child_run_id
+        assert child_observed["metadata_thread_id"] == child_thread_id
+        assert child_observed["metadata_assistant_id"] == "child-assistant"
+        assert "parent-tag" not in child_observed["tags"]
+
 
 class TestRunExecutorBoundaryConditions:
     """Boundary condition tests for run_executor edge cases."""

@@ -1090,3 +1090,47 @@ class TestStreamGraphResult:
 
         graph.aget_state.assert_awaited_once()
         assert result.state == {"count": 2}
+
+    @pytest.mark.asyncio
+    async def test_stream_graph_clears_inherited_parent_runnable_config(self) -> None:
+        """Top-level runs must not inherit a caller's var_child_runnable_config."""
+        from langchain_core.runnables.config import var_child_runnable_config
+
+        observed: list[tuple[str, Any]] = []
+        mock_graph = MagicMock()
+
+        @contextlib.asynccontextmanager
+        async def fake_get_graph(*_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
+            observed.append(("get_graph", var_child_runnable_config.get()))
+            yield mock_graph
+
+        async def fake_stream(*_args: Any, **_kwargs: Any) -> AsyncIterator[tuple[str, Any]]:
+            observed.append(("stream", var_child_runnable_config.get()))
+            yield ("values", {"ok": True})
+
+        mock_service = MagicMock()
+        mock_service.get_graph = fake_get_graph
+
+        parent_cfg: dict[str, Any] = {
+            "metadata": {"run_id": "parent-run", "thread_id": "parent-thread"},
+            "tags": ["parent-tag"],
+        }
+        token = var_child_runnable_config.set(parent_cfg)  # type: ignore[arg-type]
+        try:
+            with (
+                patch.object(run_executor_module, "get_langgraph_service", return_value=mock_service),
+                patch.object(run_executor_module, "with_auth_ctx") as mock_auth,
+                patch.object(run_executor_module, "stream_graph_events", new=fake_stream),
+                patch.object(run_executor_module, "broker_manager") as bm,
+                patch.object(run_executor_module, "streaming_service") as ss,
+            ):
+                mock_auth.return_value.__aenter__ = AsyncMock(return_value=None)
+                mock_auth.return_value.__aexit__ = AsyncMock(return_value=False)
+                bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
+                ss.put_to_broker = AsyncMock()
+                await run_executor_module._stream_graph(_make_job())
+
+            assert observed == [("get_graph", None), ("stream", None)]
+            assert var_child_runnable_config.get() == parent_cfg
+        finally:
+            var_child_runnable_config.reset(token)

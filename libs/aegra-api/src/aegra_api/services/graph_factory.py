@@ -14,6 +14,7 @@ Per-request invocation is handled by ``invoke_factory()`` with the appropriate
 from __future__ import annotations
 
 import asyncio
+import copy
 import dataclasses
 import inspect
 import typing
@@ -31,6 +32,7 @@ from langgraph_sdk.runtime import (
     _ExecutionRuntime,
     _ReadRuntime,
 )
+from pydantic import ValidationError
 
 from aegra_api.core.auth_ctx import get_auth_ctx
 from aegra_api.models.auth import User
@@ -253,20 +255,111 @@ def is_for_execution(access_context: AccessContext) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Context coercion
+# Context validation and coercion
 # ---------------------------------------------------------------------------
+
+
+class ContextValidationError(ValueError):
+    """A context does not satisfy the context type declared by a graph factory.
+
+    Carries Pydantic-shaped ``errors`` (``loc``/``msg``/``type`` entries, ``loc``
+    rooted at ``context``) so the API layer can hand them to the caller as a
+    ``422`` body without re-deriving field locations.
+    """
+
+    def __init__(self, graph_id: str, context_type: type, errors: list[dict[str, Any]]) -> None:
+        self.graph_id = graph_id
+        self.context_type = context_type
+        self.errors = errors
+        super().__init__(f"context does not satisfy {context_type.__name__} declared by graph '{graph_id}'")
+
+
+def validate_context(context: dict[str, Any] | None, graph_id: str) -> None:
+    """Check *context* against the factory's declared context type ``T``.
+
+    A no-op when the graph declares no context type: an unannotated factory
+    accepts anything.
+
+    Raises:
+        ContextValidationError: If the graph declares ``ServerRuntime[T]`` and
+            *context* cannot be converted to ``T``.
+    """
+    ctx_type = _FACTORY_CONTEXT_TYPES.get(graph_id)
+    if context is None or ctx_type is None:
+        return
+
+    try:
+        # Validate a copy: a mode="before" validator may mutate its input, and this result is discarded.
+        _instantiate_context(copy.deepcopy(context), ctx_type)
+    # Rejections are ValueErrors (ValidationError included). Anything else, a validator's
+    # TypeError too, is the server's fault and must stay a 500 rather than echo its message.
+    except ValueError as exc:
+        raise ContextValidationError(graph_id, ctx_type, _context_errors(exc)) from exc
+
+
+def restrict_to_declared_context(context: dict[str, Any], graph_id: str) -> dict[str, Any]:
+    """Drop the keys of *context* that the graph's declared context type cannot take.
+
+    For a context copied from ``config.configurable``, which also carries keys the
+    server sets, such as ``thread_id``. Unchanged when ``T`` takes any keyword.
+    """
+    ctx_type = _FACTORY_CONTEXT_TYPES.get(graph_id)
+    if ctx_type is None or not (_is_pydantic_model(ctx_type) or dataclasses.is_dataclass(ctx_type)):
+        return context
+
+    parameters = inspect.signature(ctx_type).parameters.values()
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+        return context
+    # A pydantic signature names an aliased field by its alias, but populate_by_name accepts the name too.
+    declared = {p.name for p in parameters} | getattr(ctx_type, "model_fields", {}).keys()
+    return {key: value for key, value in context.items() if key in declared}
+
+
+def _instantiate_context(context: dict[str, Any], ctx_type: type) -> Any:
+    """Build a ``ctx_type`` from *context*, or return it unchanged.
+
+    A type with no known construction path gets the raw dict, not a guess.
+    """
+    if _is_pydantic_model(ctx_type):
+        return ctx_type.model_validate(context)
+    if dataclasses.is_dataclass(ctx_type):
+        try:
+            return ctx_type(**context)
+        # The constructor refusing the keys it was given is a rejection of the context.
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+    return context
+
+
+def _context_errors(exc: Exception) -> list[dict[str, Any]]:
+    """Render *exc* as Pydantic-shaped error entries rooted at ``context``.
+
+    Anything that is not a ``ValidationError``, such as a dataclass constructor
+    refusing its arguments, collapses to one entry. ``input`` is dropped rather than
+    echoing the submitted values back.
+    """
+    if isinstance(exc, ValidationError):
+        return [
+            {
+                "loc": ["context", *(entry.get("loc") or ())],
+                "msg": entry.get("msg", ""),
+                "type": entry.get("type", "value_error"),
+            }
+            for entry in exc.errors()
+        ]
+    return [{"loc": ["context"], "msg": str(exc), "type": "value_error"}]
 
 
 def coerce_context(context: dict[str, Any] | None, graph_id: str) -> Any:
     """Coerce a raw context dict to the factory's declared context type ``T``.
 
     If the factory declared ``ServerRuntime[T]``, the raw dict is converted
-    to an instance of ``T``:
-    - Pydantic ``BaseModel`` → ``T.model_validate(context)``
-    - ``dataclass`` → ``T(**context)``
+    to an instance of ``T``.
 
-    On failure (e.g., validation error or missing fields), logs a warning
-    and returns the raw dict for graceful degradation.
+    Contexts are checked by :func:`validate_context` when the run is created,
+    so a failure here means an unchecked context reached execution. Handing the
+    graph the raw dict instead would run it against something other than the
+    type it declared, so the failure is logged and re-raised.
 
     Args:
         context: The raw context dict from the request, or ``None``.
@@ -274,6 +367,9 @@ def coerce_context(context: dict[str, Any] | None, graph_id: str) -> Any:
 
     Returns:
         A coerced ``T`` instance, the raw dict, or ``None``.
+
+    Raises:
+        ContextValidationError: If *context* cannot be converted to ``T``.
     """
     if context is None:
         return None
@@ -283,19 +379,15 @@ def coerce_context(context: dict[str, Any] | None, graph_id: str) -> Any:
         return context
 
     try:
-        if _is_pydantic_model(ctx_type):
-            return ctx_type.model_validate(context)
-        if dataclasses.is_dataclass(ctx_type):
-            return ctx_type(**context)
-    except Exception as exc:
-        logger.warning(
+        return _instantiate_context(context, ctx_type)
+    except ValueError as exc:
+        logger.error(
             "context_coercion_failed",
             graph_id=graph_id,
             context_type=ctx_type.__name__,
             exc=str(exc),
-            msg="Falling back to raw dict",
         )
-    return context
+        raise ContextValidationError(graph_id, ctx_type, _context_errors(exc)) from exc
 
 
 def _is_pydantic_model(cls: type) -> bool:

@@ -7,6 +7,7 @@ context drives model selection, graph structure changes, and system prompt
 customisation.
 """
 
+import httpx
 import pytest
 
 from tests.e2e._utils import check_and_skip_if_geo_blocked, elog, get_e2e_client
@@ -245,3 +246,36 @@ async def test_factory_appears_in_assistants_search() -> None:
     elog("All graph_ids in assistants", sorted(graph_ids))
 
     assert "factory" in graph_ids, "factory not found in assistants"
+
+
+# ---------------------------------------------------------------------------
+# Context validation — a context FactoryContext cannot accept is a 422
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_factory_rejects_a_context_its_type_cannot_accept() -> None:
+    """An unknown key fails ``FactoryContext(**context)``, so no run is created."""
+    client = get_e2e_client()
+
+    assistant = await client.assistants.create(
+        graph_id="factory",
+        config={"tags": ["e2e", "factory-invalid-context"]},
+        if_exists="do_nothing",
+    )
+    thread = await client.threads.create()
+    thread_id = thread["thread_id"]
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await client.runs.create(
+            thread_id=thread_id,
+            assistant_id=assistant["assistant_id"],
+            input={"messages": [{"role": "user", "content": "Say hi."}]},
+            context={"no_such_field": True},
+        )
+    elog("Invalid context response", exc_info.value.response.text)
+
+    assert exc_info.value.response.status_code == 422
+    assert "no_such_field" in exc_info.value.response.json()["message"]
+    assert await client.runs.list(thread_id) == []

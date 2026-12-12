@@ -24,12 +24,14 @@ This example includes:
 - Custom user fields (role, team_id, subscription_tier)
 - Metadata injection in create operations
 - Filter application in search operations
+- Column filters (graph_id, status) for users with role "scoped"
 """
 
 from langgraph_sdk import Auth
 from langgraph_sdk.auth.types import (
     AssistantsCreate,
     AssistantsDelete,
+    AssistantsSearch,
     AuthContext,
     HandlerResult,
     ThreadsCreate,
@@ -143,11 +145,31 @@ async def filter_threads_by_team(ctx: AuthContext, value: ThreadsSearch) -> Hand
     """
     try:
         team_id = ctx.user["team_id"] if "team_id" in ctx.user else getattr(ctx.user, "team_id", None)
+        role = ctx.user["role"] if "role" in ctx.user else getattr(ctx.user, "role", None)
+        if team_id and role == "scoped":
+            # `status` filters the thread's status column, not a metadata key.
+            return {"status": "idle", "metadata": {"team_id": team_id}}
         if team_id:
             return {"metadata": {"team_id": team_id}}
     except (KeyError, AttributeError):
         pass
     return {"user_id": ctx.user.identity}
+
+
+@auth.on.assistants.search
+async def filter_assistants_for_scoped_role(ctx: AuthContext, value: AssistantsSearch) -> HandlerResult:
+    """Users with role="scoped" only see their team's assistants on the `agent` graph.
+
+    `graph_id` filters the assistant's graph_id column; keys under `metadata` filter metadata.
+    """
+    try:
+        role = ctx.user["role"] if "role" in ctx.user else getattr(ctx.user, "role", None)
+        team_id = ctx.user["team_id"] if "team_id" in ctx.user else getattr(ctx.user, "team_id", None)
+    except (KeyError, AttributeError):
+        return True
+    if role != "scoped" or not team_id:
+        return True
+    return {"graph_id": "agent", "metadata": {"team_id": team_id}}
 
 
 @auth.on.assistants.delete

@@ -97,8 +97,8 @@ class ThreadPruneResponse(BaseModel):
     pruned: int = Field(0, description="Threads whose history was pruned (strategy 'keep_latest')")
 
 
-class Thread(BaseModel):
-    """Thread entity model
+class ThreadSummary(BaseModel):
+    """Thread entity without its state, for the unpaginated GET /threads listing
 
     Status values: idle, busy, interrupted, error
     """
@@ -121,10 +121,24 @@ class Thread(BaseModel):
         return validate_thread_status(v)
 
 
+class Thread(ThreadSummary):
+    """Thread entity model, with the latest checkpoint's values and interrupts"""
+
+    values: dict[str, Any] | None = Field(
+        None,
+        description="State values of the latest checkpoint, refreshed when a run ends or the state is updated. "
+        "Null until then.",
+    )
+    interrupts: dict[str, list[dict[str, Any]]] = Field(
+        default_factory=dict,
+        description="Pending interrupts of the latest checkpoint, keyed by the id of the task that raised them.",
+    )
+
+
 class ThreadList(BaseModel):
     """Response model for listing threads"""
 
-    threads: list[Thread]
+    threads: list[ThreadSummary]
     total: int
 
 

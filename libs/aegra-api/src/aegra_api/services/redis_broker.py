@@ -12,20 +12,24 @@ import asyncio
 import contextlib
 import json
 import random
-import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
+from uuid import uuid4
 
+import psycopg
 import structlog
 from redis import RedisError
+from redis.commands.core import AsyncScript
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
+from aegra_api.core.active_runs import RunAttempt, active_attempts
+from aegra_api.core.database import db_manager
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS, BaseBrokerManager, BaseRunBroker
 from aegra_api.settings import settings
-from aegra_api.utils import generate_event_id
 
 logger = structlog.getLogger(__name__)
 
@@ -42,11 +46,56 @@ _BACKOFF_BASE = 0.5
 _BACKOFF_MAX = 30.0
 _BACKOFF_FACTOR = 2.0
 
-# Bounded retry for the write path (put). The read path (aiter) retries
-# RedisError indefinitely; the write path must be bounded so a producer can't
-# block forever, but it should still retry a transient blip rather than drop the
-# event — a dropped event is a permanently lost SSE token.
 _PUT_MAX_ATTEMPTS = 3
+_PUBLICATION_TIMEOUT_SECONDS = 5.0
+_SUBSCRIBE_ACK_TIMEOUT_SECONDS = 5.0
+
+# Initialization is a separate call before authorization. Include Redis time so
+# even a transport retry of initialization after expiry gets a different identity.
+_APPEND = """
+local revision, cache, counter = KEYS[1], KEYS[2], KEYS[3]
+local ttl, token = ARGV[1], ARGV[2]
+local current = redis.call('GET', revision)
+if #ARGV == 2 then
+    if not current then
+        current = token .. ':' .. table.concat(redis.call('TIME'), ':')
+        redis.call('SET', revision, current, 'EX', ttl)
+    end
+    return current
+end
+
+-- The database winner can close any open or expired stream. Ordinary
+-- events must still match the revision read before authorization.
+local terminal = string.sub(token, 1, 1) == '!'
+if not current and not terminal then return -1 end
+local head = current and string.match(current, '^[^/]+') or ''
+if head == token then return 1 end
+if string.sub(head, 1, 1) == '!' then return -1 end
+if not terminal and current ~= ARGV[3] then
+    -- Only a different direct successor proves this token never won.
+    -- A later revision can hide a lost reply. Never retry that event at a new revision.
+    if string.match(current, '/(.+)$') == string.match(ARGV[3], '^[^/]+') then return 0 end
+    return -2
+end
+
+local channel, prefix, limit = ARGV[4], ARGV[5], tonumber(ARGV[6])
+redis.call('SET', revision, token .. '/' .. head, 'EX', ttl)
+local messages = {}
+for i = 7, #ARGV do
+    local seq = redis.call('INCR', counter)
+    messages[#messages+1] = '{"event_id":' .. cjson.encode(prefix .. seq) .. ',"payload":' .. ARGV[i] .. '}'
+end
+redis.call('EXPIRE', counter, ttl)
+if limit > 0 then
+    redis.call('RPUSH', cache, unpack(messages))
+    redis.call('LTRIM', cache, -limit, -1)
+    redis.call('EXPIRE', cache, ttl)
+end
+for _, message in ipairs(messages) do
+    redis.call('PUBLISH', channel, message)
+end
+return 1
+"""
 
 
 def _serialize_payload(payload: Any) -> str:
@@ -73,6 +122,19 @@ def _backoff_delay(attempt: int) -> float:
     return delay + jitter
 
 
+async def _commit_events(script: AsyncScript, keys: list[str], args: list[str | int]) -> int:
+    """Retry ambiguous writes with exactly the same event identity and expected revision."""
+    retry = 0
+    while True:
+        try:
+            return await script(keys=keys, args=args)
+        except (RedisConnectionError, RedisTimeoutError):
+            retry += 1
+            if retry == _PUT_MAX_ATTEMPTS:
+                raise
+            await asyncio.sleep(_backoff_delay(retry - 1))
+
+
 class RedisRunBroker(BaseRunBroker):
     """Broker for a single run backed by Redis pub/sub + Redis Lists.
 
@@ -86,102 +148,67 @@ class RedisRunBroker(BaseRunBroker):
         self._cache_key = cache_key
         self._counter_key = counter_key
         self._finished = False
-        # Serializes writes for this run so concurrent put() calls (e.g. a
-        # cancel/error signal racing a stream write) keep cache-then-publish
-        # ordering — without it, a backoff sleep on one put could let a later
-        # event's publish overtake an earlier one.
-        self._write_lock = asyncio.Lock()
+        self._revision_key = f"{channel}:revision"
 
-    async def put(self, event_id: str, payload: Any, *, resumable: bool = True) -> None:
-        """Append an event to the replay buffer and publish it to live subscribers.
-
-        Writes are retried with bounded backoff (see ``_write_with_retry``), so
-        delivery is **at-least-once**: in the rare case a write times out *after*
-        Redis already applied it, a retry may re-deliver the event. ``event_id``
-        is stable (allocated once upstream), so consumers de-duplicate on
-        ``Last-Event-ID`` during replay.
-        """
+    async def _append(
+        self,
+        payloads: list[tuple[str, Any]],
+        *,
+        authorize: Callable[[], Awaitable[bool]] | None,
+        attempt: RunAttempt | None = None,
+        resumable: bool = True,
+    ) -> None:
+        terminal = authorize is None
         if self._finished:
-            logger.warning(f"Attempted to put event {event_id} into finished broker for run {self.run_id}")
             return
-
-        message = json.dumps(
-            {
-                "event_id": event_id,
-                "payload": json.loads(_serialize_payload(payload)),
-            }
-        )
-
-        is_end = isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end"
-
-        async with self._write_lock:
-            # Cache and publish are retried independently so a publish failure
-            # never re-runs the cache pipeline (which would double-write the
-            # replay buffer and double-increment the sequence counter).
-            operation = "cache"
-            try:
-                if resumable:
-                    await self._write_with_retry(self._cache_event, message)
-
-                operation = "publish"
-                await self._write_with_retry(self._publish_event, message)
-
-                if is_end:
-                    self._finished = True
-            except RedisError as e:
-                logger.error(
-                    f"Redis {operation} write failed for run {self.run_id} after {_PUT_MAX_ATTEMPTS} attempts: {e}"
-                )
-                # Even if Redis fails, mark finished for end events so aiter() can exit
-                # rather than looping forever waiting for an end event that won't arrive.
-                if is_end:
-                    self._finished = True
-
-    async def _cache_event(self, message: str) -> None:
-        """Append the event to the replay buffer and bump the sequence counter."""
-        client = redis_manager.get_client()
-        pipe = client.pipeline()
-        pipe.rpush(self._cache_key, message)
-        pipe.ltrim(self._cache_key, -_REPLAY_MAX_EVENTS, -1)
-        pipe.expire(self._cache_key, _REPLAY_TTL_SECONDS)
-        pipe.incr(self._counter_key)
-        pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
-        await pipe.execute()
-
-    async def _publish_event(self, message: str) -> None:
-        """Broadcast the event to live subscribers."""
-        client = redis_manager.get_client()
-        await client.publish(self._channel, message)
-
-    async def _write_with_retry(self, op: Callable[[str], Awaitable[None]], message: str) -> None:
-        """Run a Redis write with bounded exponential backoff.
-
-        Mirrors the retry/backoff the read path (aiter) already applies, so a
-        transient client-side blip (e.g. socket timeout) is retried instead of
-        dropping the event. Bounded by ``_PUT_MAX_ATTEMPTS`` so a producer never
-        blocks indefinitely; the final ``RedisError`` propagates to ``put()``.
-        """
-        attempt = 0
-        while True:
-            try:
-                await op(message)
-                return
-            except RedisError as e:
-                attempt += 1
-                if attempt >= _PUT_MAX_ATTEMPTS:
-                    raise
-                delay = _backoff_delay(attempt)
-                logger.warning(
-                    f"Redis write failed for run {self.run_id}, retrying in {delay:.1f}s: {e}",
-                    attempt=attempt,
-                )
-                await asyncio.sleep(delay)
+        script = redis_manager.get_client().register_script(_APPEND)
+        keys = [self._revision_key, self._cache_key, self._counter_key]
+        messages = [_serialize_payload(payload) for payload in payloads]
+        remembered = attempt.stream_revision if attempt is not None else None
+        if attempt is not None:
+            attempt.stream_revision = None
+        stage = "redis"
+        try:
+            async with asyncio.timeout(_PUBLICATION_TIMEOUT_SECONDS):
+                for _ in range(2 if remembered else _PUT_MAX_ATTEMPTS):
+                    current = remembered or ""
+                    if authorize is not None:
+                        if not current:
+                            current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
+                        stage = "claim_check"
+                        if current.startswith("!") or not await authorize():
+                            return
+                        stage = "redis"
+                    token = ("!" if terminal else "") + uuid4().hex
+                    args: list[str | int] = [
+                        _REPLAY_TTL_SECONDS,
+                        token,
+                        current,
+                        self._channel,
+                        f"{self.run_id}_event_",
+                        _REPLAY_MAX_EVENTS if resumable else 0,
+                        *messages,
+                    ]
+                    result = await _commit_events(script, keys, args)
+                    if result == 0 or (remembered and result == -1):
+                        remembered = None
+                        continue
+                    if result == 1 and attempt is not None:
+                        attempt.stream_revision = f"{token}/{current.partition('/')[0]}"
+                    return
+            logger.warning("Stream event dropped after revision conflicts", run_id=self.run_id)
+        except TimeoutError:
+            logger.warning("Stream publication timed out", run_id=self.run_id, stage=stage)
+        except RedisError:
+            logger.warning("Stream write failed", run_id=self.run_id, exc_info=True)
 
     async def aiter(self) -> AsyncIterator[tuple[str, Any]]:
         attempt = 0
-        while not self._finished:
+        last_id: str | None = None
+        while True:
             try:
-                async for event_id, payload in self._subscribe_and_listen():
+                async for event_id, payload in self._subscribe_and_listen(last_id):
+                    last_id = event_id
                     attempt = 0
                     yield event_id, payload
                 # Clean exit from _subscribe_and_listen (end event or finished)
@@ -195,25 +222,33 @@ class RedisRunBroker(BaseRunBroker):
                 )
                 await asyncio.sleep(delay)
 
-    async def _subscribe_and_listen(self) -> AsyncIterator[tuple[str, Any]]:
+    async def _subscribe_and_listen(self, last_id: str | None) -> AsyncIterator[tuple[str, Any]]:
         """Subscribe to the channel and yield events until end or disconnect."""
         client = redis_manager.get_client()
         pubsub = client.pubsub()
-        await pubsub.subscribe(self._channel)
-
-        # After subscribing, check if the run already ended (closes the race where
-        # the end event was published before we subscribed on this instance).
-        end_already_in_buffer = await self._check_end_in_buffer()
-
-        last_yielded_event_id: str | None = None
         try:
+            # Wait for SUBSCRIBE to take effect on its connection, then cover the
+            # gap since the caller's replay. Both protocols deduplicate the overlap.
+            await pubsub.subscribe(self._channel)
+            ack = await pubsub.get_message(timeout=_SUBSCRIBE_ACK_TIMEOUT_SECONDS)
+            if not ack or ack["type"] != "subscribe":
+                raise RedisError("Missing subscription acknowledgment")
+            overlap: set[str] = set()
+            for event_id, payload in await self.replay(last_id):
+                overlap.add(event_id)
+                yield event_id, payload
+                if isinstance(payload, tuple) and payload and payload[0] == "end":
+                    self._finished = True
+                    return
+
+            last_yielded_event_id: str | None = None
             while True:
                 message = await pubsub.get_message(
                     ignore_subscribe_messages=True,
                     timeout=0.5,
                 )
                 if message is None:
-                    if self._finished or end_already_in_buffer:
+                    if self._finished:
                         break
                     continue
 
@@ -223,12 +258,9 @@ class RedisRunBroker(BaseRunBroker):
                 data = json.loads(message["data"])
                 event_id: str = data["event_id"]
 
-                # Drop an at-least-once republish (put() retries a transient
-                # publish failure). event_ids are unique per event and the write
-                # lock keeps a retry adjacent, so skipping a repeat of the last
-                # id de-duplicates without dropping a distinct event.
-                if event_id == last_yielded_event_id:
+                if event_id in overlap or event_id == last_yielded_event_id:
                     continue
+                overlap.clear()
                 last_yielded_event_id = event_id
 
                 payload = _deserialize_payload(data["payload"])
@@ -241,25 +273,6 @@ class RedisRunBroker(BaseRunBroker):
         finally:
             await pubsub.unsubscribe(self._channel)
             await pubsub.aclose()
-
-    async def _check_end_in_buffer(self) -> bool:
-        """Check if an 'end' event is already in the replay buffer.
-
-        Used after subscribing to detect runs that finished before we subscribed,
-        preventing infinite loops in cross-instance consumer scenarios.
-        """
-        try:
-            client = redis_manager.get_client()
-            raw_messages = await client.lrange(self._cache_key, -1, -1)  # type: ignore[invalid-await]
-            if raw_messages:
-                data = json.loads(raw_messages[0])
-                payload = _deserialize_payload(data["payload"])
-                if isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end":
-                    self._finished = True
-                    return True
-        except RedisError as e:
-            logger.warning(f"Failed checking replay buffer for end event for run {self.run_id}: {e}")
-        return False
 
     async def replay(self, last_event_id: str | None) -> list[tuple[str, Any]]:
         try:
@@ -280,11 +293,7 @@ class RedisRunBroker(BaseRunBroker):
             data = json.loads(raw)
             event_id: str = data["event_id"]
 
-            # Skip an adjacent duplicate: put() retries are at-least-once, so a
-            # write that timed out *after* Redis applied it can RPUSH the same
-            # event twice. The per-run write lock keeps the copies adjacent, and
-            # event_ids are unique per event, so dropping a run of equal ids is
-            # safe and removes the duplicate from replay.
+            # Older workers may have retried a write that Redis already accepted.
             if event_id == prev_event_id:
                 continue
             prev_event_id = event_id
@@ -337,6 +346,55 @@ class RedisBrokerManager(BaseBrokerManager):
         counter_key = f"{self._counter_prefix}{run_id}"
         return RedisRunBroker(run_id, channel, cache_key, counter_key)
 
+    async def publish(
+        self,
+        run_id: str,
+        payload: tuple[str, Any],
+        *,
+        attempt: RunAttempt | None,
+        thread_id: str,
+        user_id: str,
+        resumable: bool = True,
+    ) -> None:
+        if attempt is None or attempt.run_id != run_id or attempt.lost or attempt.draining:
+            return
+        if payload[0] in {"end", "error"}:
+            logger.warning("Ignoring reserved terminal event from graph", run_id=run_id)
+            return
+
+        async def authorize() -> bool:
+            pool = db_manager.lg_pool
+            if pool is None:
+                logger.warning("Cannot verify stream ownership without PostgreSQL", run_id=run_id)
+                return False
+            try:
+                async with pool.connection() as conn:
+                    cursor = await conn.execute(
+                        "SELECT 1 FROM runs WHERE run_id=%s AND claimed_by=%s AND thread_id=%s "
+                        "AND user_id=%s AND status='running'",
+                        (run_id, attempt.claim_id, thread_id, user_id),
+                    )
+                    authorized = await cursor.fetchone()
+            except (psycopg.Error, OSError, TimeoutError):
+                logger.warning("Cannot verify stream ownership", run_id=run_id, exc_info=True)
+                return False
+            if authorized is None:
+                attempt.lose_claim()
+                return False
+            return not attempt.lost and not attempt.draining
+
+        await self.get_or_create_broker(run_id)._append(
+            [payload], authorize=authorize, attempt=attempt, resumable=resumable
+        )
+
+    async def finish(self, run_id: str, status: str, *, error: dict[str, str] | None = None) -> None:
+        broker = self.get_or_create_broker(run_id)
+        events = [("end", {"status": status})]
+        if error is not None:
+            events.insert(0, ("error", error))
+        await broker._append(events, authorize=None)
+        broker.mark_finished()
+
     def get_or_create_broker(self, run_id: str) -> RedisRunBroker:
         if run_id not in self._brokers:
             self._brokers[run_id] = self._make_broker(run_id)
@@ -387,7 +445,8 @@ class RedisBrokerManager(BaseBrokerManager):
             {
                 "run_id": run_id,
                 "action": action,
-                "emit_end_event": emit_end_event,
+                # Older workers understand this flag during a rolling deployment.
+                "emit_end_event": False,
             }
         )
         try:
@@ -410,24 +469,6 @@ class RedisBrokerManager(BaseBrokerManager):
         except (RedisError, ValueError) as e:
             logger.warning(f"Failed to read event counter for run {run_id}: {e}")
         return 0
-
-    async def allocate_event_id(self, run_id: str) -> str:
-        """Atomically allocate the next event sequence number and return the event_id.
-
-        Uses Redis INCR which is atomic — two concurrent callers will always
-        get different sequence numbers. This prevents the race condition where
-        get_event_sequence + 1 could return the same value to two callers.
-        """
-        counter_key = f"{self._counter_prefix}{run_id}"
-        try:
-            client = redis_manager.get_client()
-            seq = await client.incr(counter_key)
-            await client.expire(counter_key, _REPLAY_TTL_SECONDS)
-            return generate_event_id(run_id, int(seq))
-        except RedisError as e:
-            logger.warning(f"Failed to allocate event_id for run {run_id}: {e}")
-            # Fallback: use timestamp-based ID (unique but not sequential)
-            return generate_event_id(run_id, int(time.time() * 1000))
 
     async def _listen_for_cancel_commands(self) -> None:
         """Background task: subscribe to cancel channel with reconnect backoff."""
@@ -477,23 +518,11 @@ class RedisBrokerManager(BaseBrokerManager):
             await pubsub.aclose()
 
     async def _execute_cancel(self, run_id: str, *, emit_end_event: bool = True) -> None:
-        """Cancel a locally-owned task and signal the broker."""
-        task = active_runs.get(run_id)
-        if task is None or task.done():
-            return
-
-        logger.info(f"Cancelling run {run_id} (local task found)")
-        explicit_run_cancellations.add(run_id)
-        task.cancel()
-
-        broker = self.get_or_create_broker(run_id)
-        if emit_end_event and not broker.is_finished():
-            event_id = await self.allocate_event_id(run_id)
-            await broker.put(event_id, ("end", {"status": "interrupted"}))
-            # Do NOT call cleanup_broker here - execute_run's finally block
-            # owns cleanup.  Leaving the finished broker in _brokers lets
-            # signal_run_cancelled see is_finished() → True and skip the
-            # duplicate end event.
+        """Stop local attempts. Only the terminal database writer can publish an end event."""
+        for task, attempt in active_attempts.items():
+            if attempt.run_id == run_id and not task.done() and not attempt.cancelled and not attempt.completed:
+                attempt.cancelled = True
+                task.cancel()
 
     async def start_cleanup_task(self) -> None:
         """No-op. Redis TTL handles replay buffer expiry."""

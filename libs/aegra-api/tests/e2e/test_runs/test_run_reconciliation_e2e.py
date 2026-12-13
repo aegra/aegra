@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 import httpx
@@ -13,11 +13,16 @@ import pytest
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from aegra_api.core.active_runs import RunAttempt
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
-from aegra_api.services.run_status import finalize_run
-from aegra_api.services.worker_executor import WorkerExecutor
+from aegra_api.models.auth import User
+from aegra_api.models.run_job import RunIdentity, RunJob
+from aegra_api.services.lease_reaper import LeaseReaper
+from aegra_api.services.run_status import finalize_run, start_run
+from aegra_api.services.thread_state_service import ThreadValues
+from aegra_api.services.worker_executor import WorkerExecutor, _acquire_and_load, _renew_lease, _requeue_drained_runs
 from aegra_api.settings import settings
 from tests.e2e._utils import elog
 
@@ -270,7 +275,7 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
         semaphore = asyncio.Semaphore(1)
         await semaphore.acquire()
 
-        async def slow_execution(_run_id: str, _worker_name: str) -> None:
+        async def slow_execution(_attempt: RunAttempt) -> None:
             await asyncio.sleep(60)
 
         try:
@@ -281,7 +286,7 @@ async def test_worker_timeout_cannot_overwrite_reconciled_interruption() -> None
                 patch("aegra_api.services.run_status._get_session_maker", return_value=maker),
             ):
                 mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
-                await executor._execute_and_release(run_id, "delayed-worker", semaphore)
+                await executor._execute_and_release(RunAttempt(run_id, "delayed-worker"), semaphore)
         finally:
             await engine.dispose()
 
@@ -359,3 +364,90 @@ async def test_retry_exhaustion_marks_run_and_thread_error() -> None:
         assert run.claimed_by is None
         assert run.lease_expires_at is None
         assert thread.status == "error"
+
+
+@pytest.mark.e2e
+@pytest.mark.prod_only
+@pytest.mark.parametrize("late_action", ["start", "renew", "success", "error", "interrupted"])
+async def test_same_worker_reclaims_run_without_restoring_previous_authority(late_action: str) -> None:
+    job = RunJob(
+        identity=RunIdentity(run_id="seed", thread_id="seed", graph_id="stress_test"), user=User(identity="anonymous")
+    )
+    async with _seed_run(run_status="pending", thread_status="busy", execution_params=job.to_execution_params()) as (
+        thread_id,
+        run_id,
+    ):
+        engine = create_async_engine(settings.db.database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        first = RunAttempt(run_id, "worker")
+        second = RunAttempt(run_id, "worker")
+        try:
+            with (
+                patch("aegra_api.services.worker_executor._get_session_maker", return_value=maker),
+                patch("aegra_api.services.lease_reaper._get_session_maker", return_value=maker),
+                patch("aegra_api.services.run_status._get_session_maker", return_value=maker),
+            ):
+                assert await _acquire_and_load(first) is not None
+                await _expire_lease(run_id)
+                assert await _renew_lease(first, 30)
+                assert await LeaseReaper._recover_crashed_runs([run_id]) == ([], [])
+                await _expire_lease(run_id)
+                assert await LeaseReaper._recover_crashed_runs([run_id]) == ([run_id], [])
+                if late_action == "start":
+                    assert not await start_run(run_id, user_id="anonymous", attempt=first)
+                assert (await _read_state(thread_id, run_id))[0].status == "pending"
+
+                assert await _acquire_and_load(second) is not None
+                assert first.claim_id != second.claim_id
+                duplicate = RunAttempt(run_id, "worker")
+                assert await _acquire_and_load(duplicate) is None
+                with patch(
+                    "aegra_api.services.lease_reaper.redis_manager.get_client", return_value=AsyncMock()
+                ) as redis:
+                    await _requeue_drained_runs([first, duplicate])
+                    redis.return_value.rpush.assert_not_awaited()
+                if late_action == "renew":
+                    assert not await _renew_lease(first, 30)
+                elif late_action != "start":
+                    assert not await finalize_run(
+                        run_id,
+                        thread_id,
+                        user_id="anonymous",
+                        attempt=first,
+                        status=late_action,
+                        thread_status="error",
+                        thread_values=ThreadValues(
+                            values={"stale": True}, interrupts={"task": [{"value": "stale"}]}, checkpoint_id="cp-2"
+                        ),
+                        webhook_job=None,
+                    )
+                assert first.lost
+                run, thread = await _read_state(thread_id, run_id)
+                assert (run.claimed_by, run.status, thread.status) == (second.claim_id, "running", "busy")
+                assert (thread.values_json, thread.interrupts_json, thread.values_checkpoint_id) == (None, {}, None)
+                await _expire_lease(run_id)
+                assert await finalize_run(
+                    run_id,
+                    thread_id,
+                    user_id="anonymous",
+                    attempt=second,
+                    status="success",
+                    thread_status="idle",
+                    output={"winner": 2},
+                    thread_values=ThreadValues(values={"winner": 2}, interrupts={}, checkpoint_id="cp-1"),
+                    webhook_job=None,
+                )
+                run, thread = await _read_state(thread_id, run_id)
+                assert (thread.values_json, thread.interrupts_json, thread.values_checkpoint_id) == (
+                    {"winner": 2},
+                    {},
+                    "cp-1",
+                )
+                assert (run.claimed_by, run.lease_expires_at, run.output, thread.status) == (
+                    None,
+                    None,
+                    {"winner": 2},
+                    "idle",
+                )
+        finally:
+            await engine.dispose()

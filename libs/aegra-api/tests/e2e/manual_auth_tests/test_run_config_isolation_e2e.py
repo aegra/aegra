@@ -155,3 +155,28 @@ class TestRunConfigCannotSpoofIdentity:
             resp = await system.post("/assistants/search", json={})
 
         assert resp.status_code == 401
+
+
+@pytest.mark.e2e
+@pytest.mark.auth_only
+async def test_client_cannot_disable_persistence_and_only_owner_can_edit_the_checkpoint() -> None:
+    async with _client("alice") as alice, _client("bob") as bob:
+        thread_id = (await alice.post("/threads", json={})).raise_for_status().json()["thread_id"]
+        thread = f"/threads/{thread_id}"
+        body = {
+            "assistant_id": ASSISTANT_ID,
+            "input": _message("ALICE"),
+            "config": {"__pregel_checkpointer": "override", "configurable": {"__pregel_checkpointer": False}},
+        }
+        (await alice.post(f"{thread}/runs/wait", json=body)).raise_for_status()
+        before = (await alice.get(f"{thread}/state")).raise_for_status().json()
+        assert _markers(before["values"]) == ["ALICE"]
+
+        edit = {"values": _message("EDIT"), "as_node": "respond"}
+        assert (await bob.post(f"{thread}/state", json=edit)).status_code == 404
+        assert (await alice.get(f"{thread}/state")).json() == before
+        (await alice.post(f"{thread}/state", json=edit)).raise_for_status()
+        after = (await alice.get(f"{thread}/state")).raise_for_status().json()
+
+        assert after["checkpoint"]["checkpoint_id"] != before["checkpoint"]["checkpoint_id"]
+        assert _markers(after["values"]) == ["ALICE", "EDIT"]

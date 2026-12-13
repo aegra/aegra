@@ -19,7 +19,7 @@ import httpx
 import structlog
 from pydantic import ValidationError
 
-from aegra_api.core.active_runs import executing_runs
+from aegra_api.core.active_runs import RunAttempt, executing_runs
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.run_job import RunJob
@@ -322,24 +322,27 @@ def job_for_run(run: RunORM) -> RunJob | None:
 _reports_for_executor: dict[str, RunOutcome] = {}
 
 
-def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str) -> None:
+def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str, attempt: RunAttempt | None = None) -> None:
     """Report a run whose terminal status the caller's conditional update has just committed.
 
     Only one such update wins per run, so this is the run's only report. A run still executing in
     this process is sent by its executor instead, which adds the values it streamed and its start time.
     """
-    if run_id in executing_runs:
-        _reports_for_executor[run_id] = outcome
+    key = attempt.claim_id if attempt else run_id
+    if key in executing_runs:
+        _reports_for_executor[key] = outcome
         return
     if job is not None:
         notify_run_finished(job, outcome)
 
 
-def finish_executing(job: RunJob, *, values: Any, run_started_at: datetime | None) -> None:
+def finish_executing(
+    job: RunJob, *, values: Any, run_started_at: datetime | None, attempt: RunAttempt | None = None
+) -> None:
     """Take the run out of ``executing_runs`` and send the report kept for its executor, if any."""
-    run_id = job.identity.run_id
+    key = attempt.claim_id if attempt else job.identity.run_id
     # No await between the two, so report_run either kept the report here or sends it itself.
-    executing_runs.discard(run_id)
-    outcome = _reports_for_executor.pop(run_id, None)
+    executing_runs.discard(key)
+    outcome = _reports_for_executor.pop(key, None)
     if outcome is not None:
         notify_run_finished(job, replace(outcome, values=values, run_started_at=run_started_at))

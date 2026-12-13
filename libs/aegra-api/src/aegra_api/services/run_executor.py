@@ -12,20 +12,18 @@ from typing import Any
 
 import structlog
 
-from aegra_api.core.active_runs import active_runs, executing_runs
+from aegra_api.core.active_runs import RunAttempt, active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
-from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.otel import flush_otel_spans
-from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
+from aegra_api.services.run_completion import notify_run_completed
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService, ThreadValues
 from aegra_api.services.webhook_delivery import finish_executing
-from aegra_api.settings import settings
 from aegra_api.utils.run_utils import map_command_to_langgraph
 
 logger = structlog.getLogger(__name__)
@@ -34,16 +32,10 @@ _thread_state_service = ThreadStateService()
 
 _DEFAULT_STREAM_MODES = ["values"]
 
-# Cancellation provenance prevents infrastructure stops from looking user-initiated.
-_lease_loss_cancellations: set[str] = set()
-_shutdown_cancellations: set[str] = set()
-_timeout_cancellations: set[str] = set()
-
 _TIMEOUT_ERROR = "Job exceeded maximum execution time"
-_TIMEOUT_SAFE_MESSAGE = "TimeoutError: execution failed"
 
 
-async def execute_run(job: RunJob) -> None:
+async def execute_run(job: RunJob, *, attempt: RunAttempt | None = None) -> None:
     """Execute a graph run, stream events to the broker, and update DB.
 
     Handles the full lifecycle: status transitions, event streaming,
@@ -52,54 +44,41 @@ async def execute_run(job: RunJob) -> None:
     run_id = job.identity.run_id
     thread_id = job.identity.thread_id
     user_id = job.user.identity
-    resumes_elsewhere = False
     finalized = False
+    status = "interrupted"
+    error_type: str | None = None
     # What the completion webhook reports; partial values survive a failed run.
     result = _GraphResult()
     started_at: datetime | None = None
-    executing_runs.add(run_id)
+    executing_runs.add(attempt.claim_id if attempt else run_id)
 
     try:
-        if not await start_run(run_id, user_id=user_id):
+        if not await start_run(run_id, user_id=user_id, attempt=attempt):
             logger.info("Run became terminal before execution started", run_id=run_id)
             return
         started_at = datetime.now(UTC)
 
-        final_output = await _stream_graph(job, result)
+        final_output = await _stream_graph(job, result, attempt=attempt)
 
-        if final_output.has_interrupt:
-            finalized = await finalize_run(
-                run_id,
-                thread_id,
-                user_id=user_id,
-                status="interrupted",
-                thread_status="interrupted",
-                output=final_output.data,
-                webhook_job=job,
-                thread_values=result.thread_values,
-            )
-        else:
-            finalized = await finalize_run(
-                run_id,
-                thread_id,
-                user_id=user_id,
-                status="success",
-                thread_status="idle",
-                output=final_output.data,
-                webhook_job=job,
-                thread_values=result.thread_values,
-            )
-
+        status = "interrupted" if final_output.has_interrupt else "success"
+        finalized = await finalize_run(
+            run_id,
+            thread_id,
+            user_id=user_id,
+            status=status,
+            thread_status="interrupted" if final_output.has_interrupt else "idle",
+            output=final_output.data,
+            webhook_job=job,
+            thread_values=result.thread_values,
+            attempt=attempt,
+        )
     except asyncio.CancelledError:
-        if run_id in _lease_loss_cancellations:
-            resumes_elsewhere = True
-            logger.info("Lease-loss cancel, skipping finalize", run_id=run_id)
-        elif run_id in _shutdown_cancellations:
-            # Drain cancel: the run goes back to the queue, so finalizing here
-            # would destroy work a plain crash (SIGKILL) recovers (#474).
-            resumes_elsewhere = True
-            logger.info("Shutdown drain cancel, skipping finalize for requeue", run_id=run_id)
-        elif run_id in _timeout_cancellations:
+        if attempt and (attempt.lost or attempt.draining):
+            logger.info("Attempt stopped for handoff", run_id=run_id)
+            raise
+        status = "interrupted"
+        if attempt and attempt.timed_out:
+            status, error_type = "error", "TimeoutError"
             finalized = await finalize_run(
                 run_id,
                 thread_id,
@@ -111,14 +90,8 @@ async def execute_run(job: RunJob) -> None:
                 error_type="TimeoutError",
                 webhook_job=job,
                 thread_values=result.thread_values,
+                attempt=attempt,
             )
-            if finalized:
-                await _best_effort_signal(
-                    streaming_service.signal_run_error,
-                    run_id,
-                    _TIMEOUT_SAFE_MESSAGE,
-                    "TimeoutError",
-                )
         else:
             finalized = await finalize_run(
                 run_id,
@@ -129,13 +102,15 @@ async def execute_run(job: RunJob) -> None:
                 output={},
                 webhook_job=job,
                 thread_values=result.thread_values,
+                attempt=attempt,
             )
-            if finalized:
-                await _best_effort_signal(streaming_service.signal_run_cancelled, run_id)
         raise
     except Exception as exc:
+        if attempt and (attempt.lost or attempt.draining):
+            logger.info("Lost attempt stopped with a graph error", run_id=run_id)
+            return
         logger.exception("Run failed", run_id=run_id)
-        safe_message = f"{type(exc).__name__}: execution failed"
+        status, error_type = "error", type(exc).__name__
         finalized = await finalize_run(
             run_id,
             thread_id,
@@ -147,22 +122,14 @@ async def execute_run(job: RunJob) -> None:
             error_type=type(exc).__name__,
             webhook_job=job,
             thread_values=result.thread_values,
+            attempt=attempt,
         )
-        if finalized:
-            await _best_effort_signal(streaming_service.signal_run_error, run_id, safe_message, type(exc).__name__)
-    else:
-        if finalized:
-            status = "interrupted" if final_output.has_interrupt else "success"
-            await _best_effort_signal(_signal_end_event, run_id, status)
     finally:
-        _lease_loss_cancellations.discard(run_id)
-        _shutdown_cancellations.discard(run_id)
-        _timeout_cancellations.discard(run_id)
-        active_runs.pop(run_id, None)
-        finish_executing(job, values=result.state, run_started_at=started_at)
-        if not resumes_elsewhere:
-            await streaming_service.cleanup_run(run_id)
-            await _signal_run_done(run_id)
+        if active_runs.get(run_id) is asyncio.current_task():
+            active_runs.pop(run_id)
+        finish_executing(job, values=result.state, run_started_at=started_at, attempt=attempt)
+        if finalized:
+            await notify_run_completed(run_id, status, error_type=error_type)
             await _best_effort_flush(run_id)
 
 
@@ -181,18 +148,6 @@ async def _best_effort_flush(run_id: str) -> None:
         logger.warning("OTEL span flush cancelled (best-effort)", run_id=run_id)
     except Exception:
         logger.warning("OTEL span flush failed (best-effort)", run_id=run_id, exc_info=True)
-
-
-async def _best_effort_signal(fn: Any, *args: Any) -> None:
-    """Call a signaling function, logging but not raising on failure.
-
-    Signaling (end events, cancel/error notifications) must not override
-    an already-committed DB status if it fails.
-    """
-    try:
-        await fn(*args)
-    except Exception:
-        logger.warning("Signal failed (best-effort, DB status already committed)", fn=fn.__name__)
 
 
 class _GraphResult:
@@ -214,7 +169,9 @@ def _is_state(data: Any) -> bool:
     return isinstance(data, dict) and set(data) != {"__interrupt__"}
 
 
-async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _GraphResult:
+async def _stream_graph(
+    job: RunJob, result: _GraphResult | None = None, *, attempt: RunAttempt | None = None
+) -> _GraphResult:
     """Load the graph, stream events to the broker, return final output.
 
     Pass *result* to keep the values streamed so far when the run fails midway.
@@ -230,6 +187,7 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
         langgraph_service.get_graph(
             job.identity.graph_id,
             config=run_config,
+            attempt=attempt,
             access_context="threads.create_run",
             user=job.user,
             context=job.execution.context,
@@ -238,9 +196,9 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
     ):
         try:
             if job.execution.event_streaming_v2:
-                await _stream_native_v2(job, graph, execution_input, run_config, result)
+                await _stream_native_v2(job, graph, execution_input, run_config, result, attempt=attempt)
             else:
-                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result, attempt=attempt)
         finally:
             # Also after a failure or cancel, so the cache shows what the run checkpointed before it stopped.
             # Thread config, not run_config: a run forked from an old checkpoint must read the newest one.
@@ -261,9 +219,11 @@ async def _stream_legacy(
     run_config: dict[str, Any],
     stream_modes: list[str],
     result: _GraphResult,
+    *,
+    attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the v1 producer (legacy SSE endpoints)."""
-    run_id = job.identity.run_id
+    publish = streaming_service.publisher(job, attempt=attempt)
     async for event_type, event_data in stream_graph_events(
         graph=graph,
         input_data=execution_input,
@@ -275,8 +235,7 @@ async def _stream_legacy(
         on_checkpoint=lambda _: None,
         on_task_result=lambda _: None,
     ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (event_type, event_data))
+        await publish((event_type, event_data))
 
         if isinstance(event_data, dict) and "__interrupt__" in event_data:
             result.has_interrupt = True
@@ -292,6 +251,8 @@ async def _stream_native_v2(
     execution_input: Any,
     run_config: dict[str, Any],
     result: _GraphResult,
+    *,
+    attempt: RunAttempt | None = None,
 ) -> None:
     """Stream via the native v3 protocol producer (Agent Protocol v2).
 
@@ -299,7 +260,7 @@ async def _stream_native_v2(
     Interrupts ride on a ``values`` event's ``params.interrupts``; the final
     state is the last ``values`` event's ``params.data``.
     """
-    run_id = job.identity.run_id
+    publish = streaming_service.publisher(job, attempt=attempt)
     async for method, event in stream_native_v3_events(
         graph=graph,
         input_data=execution_input,
@@ -307,8 +268,7 @@ async def _stream_native_v2(
         context=job.execution.context,
         durability=job.execution.durability,
     ):
-        event_id = await broker_manager.allocate_event_id(run_id)
-        await streaming_service.put_to_broker(run_id, event_id, (method, event))
+        await publish((method, event))
 
         params = event.get("params", {})
         data = params.get("data")
@@ -357,46 +317,3 @@ def _resolve_stream_modes(stream_mode: str | list[str] | None) -> list[str]:
     if isinstance(stream_mode, str):
         return [stream_mode]
     return list(stream_mode)
-
-
-# ------------------------------------------------------------------
-# End event (tells SSE consumers the stream is finished)
-# ------------------------------------------------------------------
-
-
-async def _signal_end_event(run_id: str, status: str) -> None:
-    """Publish an 'end' event to the broker so SSE consumers close cleanly.
-
-    Without this, the SSE connection hangs after the last data event
-    because the broker never signals completion on success/interrupt.
-    Error and cancel paths already send end events via signal_run_error
-    and signal_run_cancelled respectively.
-    """
-    broker = broker_manager.get_broker(run_id)
-    if broker is None or broker.is_finished():
-        return
-
-    event_id = await broker_manager.allocate_event_id(run_id)
-    await broker.put(event_id, ("end", {"status": status}))
-
-
-# ------------------------------------------------------------------
-# Done signal (Redis key for fast completion polling)
-# ------------------------------------------------------------------
-
-_DONE_KEY_TTL_SECONDS = 3600
-
-
-async def _signal_run_done(run_id: str) -> None:
-    """Set a Redis key indicating the run has finished.
-
-    WorkerExecutor.wait_for_completion polls this key instead of
-    subscribing to the broker's event channel. Simpler, no subscription
-    race, no message parsing. Falls back silently if Redis unavailable.
-    """
-    try:
-        client = redis_manager.get_client()
-        done_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}done:{run_id}"
-        await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
-    except Exception:
-        logger.debug("Redis done-key set failed (non-critical)", run_id=run_id)

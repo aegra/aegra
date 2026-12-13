@@ -5,10 +5,14 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.asyncio import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import NoPermissionError
 
+from aegra_api.core import redis_manager as redis_manager_module
+from aegra_api.core.active_runs import RunAttempt
+from aegra_api.core.redis_manager import RedisManager
 from aegra_api.services.redis_broker import (
-    _PUT_MAX_ATTEMPTS,
     RedisBrokerManager,
     RedisRunBroker,
     _deserialize_payload,
@@ -69,214 +73,60 @@ class TestRedisRunBroker:
             f"aegra:run:counter:{run_id}",
         )
 
-    @pytest.mark.asyncio
-    async def test_put_publishes_and_caches(self) -> None:
-        """Test that put() publishes to channel and stores in cache list via pipeline"""
-        broker = self._make_broker()
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock()
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock()
-        mock_client.pipeline.return_value = mock_pipe
-
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
-            await broker.put("evt-1", ("values", {"msg": "hello"}))
-
-            # Should publish to channel
-            mock_client.publish.assert_called_once()
-            channel, message = mock_client.publish.call_args[0]
-            assert channel == "aegra:run:run-123"
-
-            data = json.loads(message)
-            assert data["event_id"] == "evt-1"
-            assert data["payload"] == ["values", {"msg": "hello"}]
-
-            # Should use pipeline for cache operations
-            mock_client.pipeline.assert_called_once()
-            mock_pipe.rpush.assert_called_once()
-            cache_key, cached_msg = mock_pipe.rpush.call_args[0]
-            assert cache_key == "aegra:run:cache:run-123"
-            assert json.loads(cached_msg) == data
-
-            # Should trim, set TTL, and increment counter in pipeline
-            mock_pipe.ltrim.assert_called_once()
-            mock_pipe.expire.assert_called()
-            mock_pipe.incr.assert_called_once_with("aegra:run:counter:run-123")
-            mock_pipe.execute.assert_awaited_once()
-
-    @pytest.mark.asyncio
-    async def test_put_non_resumable_skips_cache(self) -> None:
-        """Test that put() with resumable=False skips the cache pipeline"""
-        broker = self._make_broker()
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock()
-
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
-            await broker.put("evt-1", ("values", {"msg": "hello"}), resumable=False)
-
-            mock_client.publish.assert_called_once()
-            mock_client.pipeline.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_put_end_event_marks_finished(self) -> None:
-        broker = self._make_broker()
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock()
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock()
-        mock_client.pipeline.return_value = mock_pipe
-
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
-            await broker.put("evt-end", ("end", {"status": "success"}))
-
-            assert broker.is_finished()
-
-    @pytest.mark.asyncio
-    async def test_put_after_finished_skips(self) -> None:
-        broker = self._make_broker()
-        broker.mark_finished()
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock()
-
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
-            await broker.put("evt-1", ("values", {"data": "test"}))
-
-            mock_client.publish.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_put_handles_redis_failure_gracefully(self) -> None:
-        broker = self._make_broker()
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(side_effect=RedisConnectionError("Redis down"))
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock()
-        mock_client.pipeline.return_value = mock_pipe
+    @pytest.mark.parametrize("mode", ["offline", "denied", "unverifiable"])
+    async def test_worker_suppresses_unsafe_writes(self, mode: str) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock()
+        client.publish = AsyncMock()
+        script = AsyncMock(return_value="open")
+        client.register_script.return_value = script
+        if mode == "offline":
+            script.side_effect = RedisConnectionError("offline")
+        elif mode == "denied":
+            script.side_effect = NoPermissionError("scripting denied")
 
         with (
-            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
-            patch("aegra_api.services.redis_broker.asyncio.sleep", new_callable=AsyncMock),
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
+            patch("aegra_api.services.redis_broker.db_manager.lg_pool", None),
         ):
-            mock_rm.get_client.return_value = mock_client
+            await manager.publish(
+                "run", ("messages", "token"), attempt=RunAttempt("run", "worker"), thread_id="thread", user_id="owner"
+            )
 
-            # Should not raise even after retries are exhausted
-            await broker.put("evt-1", ("values", {"data": "test"}))
+        assert script.await_count == 1
+        client.publish.assert_not_awaited()
+        client.pipeline.assert_not_called()
+        assert not manager.get_or_create_broker("run").is_finished()
 
-        # Retried up to the bounded limit before giving up
-        assert mock_pipe.execute.await_count == _PUT_MAX_ATTEMPTS
-
-    @pytest.mark.asyncio
-    async def test_put_retries_cache_write_then_succeeds(self) -> None:
-        """A transient RedisError on the cache pipeline is retried, not dropped.
-
-        Mirrors the read path (aiter), which already retries on RedisError.
-        """
+    @pytest.mark.parametrize("retry_result", [0, 1])
+    async def test_warns_only_when_revision_conflict_persists_after_refresh(self, retry_result: int) -> None:
         broker = self._make_broker()
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(side_effect=[RedisConnectionError("blip"), None])
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock()
-        mock_client.pipeline.return_value = mock_pipe
+        attempt = RunAttempt(broker.run_id, "worker", stream_revision="remembered")
+        authorize = AsyncMock(return_value=True)
+        script = AsyncMock(side_effect=[0, "fresh", retry_result])
 
         with (
-            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
-            patch("aegra_api.services.redis_broker.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+            patch("aegra_api.services.redis_broker.redis_manager.get_client") as get_client,
+            patch("aegra_api.services.redis_broker.logger") as log,
         ):
-            mock_rm.get_client.return_value = mock_client
+            get_client.return_value.register_script.return_value = script
+            await broker._append([("messages", "token")], authorize=authorize, attempt=attempt)
 
-            await broker.put("evt-1", ("values", {"msg": "hi"}))
+        assert authorize.await_count == 2
+        assert script.await_count == 3
+        if retry_result == 0:
+            assert attempt.stream_revision is None
+            log.warning.assert_called_once_with("Stream event dropped after revision conflicts", run_id=broker.run_id)
+        else:
+            log.warning.assert_not_called()
 
-        assert mock_pipe.execute.await_count == 2  # one retry
-        mock_client.publish.assert_awaited_once()  # publish runs after cache succeeds
-        mock_sleep.assert_awaited()  # backed off between attempts
-
-    @pytest.mark.asyncio
-    async def test_put_retries_publish_without_rerunning_cache(self) -> None:
-        """A publish failure retries publish only — the cache pipeline is not
-        re-run, so the replay buffer is never double-written (no duplicate RPUSH)."""
-        broker = self._make_broker()
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock()
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock(side_effect=[RedisConnectionError("blip"), None])
-        mock_client.pipeline.return_value = mock_pipe
-
-        with (
-            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
-            patch("aegra_api.services.redis_broker.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_rm.get_client.return_value = mock_client
-
-            await broker.put("evt-1", ("values", {"msg": "hi"}))
-
-        assert mock_client.publish.await_count == 2  # publish retried
-        mock_pipe.execute.assert_awaited_once()  # cache written exactly once
-
-    @pytest.mark.asyncio
-    async def test_put_end_event_marks_finished_even_when_dropped(self) -> None:
-        """If an 'end' event can't be delivered after retries, the broker is still
-        marked finished so aiter() can exit instead of looping forever."""
-        broker = self._make_broker()
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(side_effect=RedisConnectionError("down"))
-        mock_client = MagicMock()
-        mock_client.publish = AsyncMock(side_effect=RedisConnectionError("down"))
-        mock_client.pipeline.return_value = mock_pipe
-
-        with (
-            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
-            patch("aegra_api.services.redis_broker.asyncio.sleep", new_callable=AsyncMock),
-        ):
-            mock_rm.get_client.return_value = mock_client
-
-            await broker.put("evt-end", ("end", {"status": "success"}))
-
-        assert broker.is_finished()
-
-    @pytest.mark.asyncio
-    async def test_put_serializes_concurrent_calls(self) -> None:
-        """The per-broker write lock keeps concurrent put() calls from
-        interleaving: a second put cannot start writing while the first is
-        mid-flight, preserving cache-then-publish event ordering."""
-        broker = self._make_broker()
-        order: list[str] = []
-        gate = asyncio.Event()
-
-        async def slow_first_cache(message: str) -> None:
-            order.append("A-cache-start")
-            await gate.wait()  # hold the write lock until released
-            order.append("A-cache-end")
-
-        async def publish_noop(message: str) -> None:
-            order.append("publish")
-
-        async def second_cache(message: str) -> None:
-            order.append("B-cache")
-
-        broker._cache_event = slow_first_cache  # type: ignore[method-assign]
-        broker._publish_event = publish_noop  # type: ignore[method-assign]
-        task_a = asyncio.create_task(broker.put("evt-A", ("values", {})))
-        await asyncio.sleep(0)  # let A acquire the lock and enter its cache write
-        assert order == ["A-cache-start"]
-
-        # B is queued while A holds the lock — it must not write yet.
-        broker._cache_event = second_cache  # type: ignore[method-assign]
-        task_b = asyncio.create_task(broker.put("evt-B", ("values", {})))
-        await asyncio.sleep(0)
-        assert "B-cache" not in order
-
-        gate.set()  # release A
-        await asyncio.gather(task_a, task_b)
-
-        # A fully completes (cache then publish) before B begins.
-        assert order == ["A-cache-start", "A-cache-end", "publish", "B-cache", "publish"]
+    async def test_unavailable_redis_cannot_block_terminal_cleanup(self) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock()
+        client.register_script.return_value = AsyncMock(side_effect=RedisConnectionError("offline"))
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client):
+            await manager.finish("run", "success")
+        assert manager.get_or_create_broker("run").is_finished()
 
     @pytest.mark.asyncio
     async def test_replay_dedups_adjacent_duplicate_event(self) -> None:
@@ -291,9 +141,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-3", "payload": ["end", {}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert [event_id for event_id, _ in events] == ["evt-1", "evt-2", "evt-3"]
@@ -304,6 +152,7 @@ class TestRedisRunBroker:
         broker = self._make_broker()
 
         messages = [
+            {"type": "subscribe", "data": 1},
             {"type": "message", "data": json.dumps({"event_id": "evt-1", "payload": ["values", {"msg": "hi"}]})},
             {"type": "message", "data": json.dumps({"event_id": "evt-1", "payload": ["values", {"msg": "hi"}]})},  # dup
             {"type": "message", "data": json.dumps({"event_id": "evt-2", "payload": ["end", {"status": "success"}]})},
@@ -328,9 +177,7 @@ class TestRedisRunBroker:
         mock_client.pubsub.return_value = mock_pubsub
         mock_client.lrange = AsyncMock(return_value=[])
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events: list[tuple[str, object]] = []
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
@@ -342,6 +189,7 @@ class TestRedisRunBroker:
         broker = self._make_broker()
 
         messages = [
+            {"type": "subscribe", "data": 1},
             {"type": "message", "data": json.dumps({"event_id": "evt-1", "payload": ["values", {"msg": "hi"}]})},
             {"type": "message", "data": json.dumps({"event_id": "evt-2", "payload": ["end", {"status": "success"}]})},
         ]
@@ -363,12 +211,9 @@ class TestRedisRunBroker:
 
         mock_client = MagicMock()
         mock_client.pubsub.return_value = mock_pubsub
-        # _check_end_in_buffer calls lrange — return empty (no end in buffer yet)
         mock_client.lrange = AsyncMock(return_value=[])
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events: list[tuple[str, object]] = []
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
@@ -405,9 +250,7 @@ class TestRedisRunBroker:
         mock_client.pubsub.return_value = mock_pubsub
         mock_client.lrange = AsyncMock(return_value=[])
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events: list[tuple[str, object]] = []
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
@@ -424,9 +267,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-2", "payload": ["values", {"a": 2}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert len(events) == 2
@@ -444,9 +285,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-3", "payload": ["end", {}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay("evt-1")
 
         assert len(events) == 2
@@ -462,9 +301,7 @@ class TestRedisRunBroker:
             json.dumps({"event_id": "evt-1", "payload": ["values", {"a": 1}]}),
         ]
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay("evt-999")
 
         assert len(events) == 1
@@ -476,9 +313,7 @@ class TestRedisRunBroker:
         mock_client = AsyncMock()
         mock_client.lrange.return_value = []
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert events == []
@@ -489,69 +324,54 @@ class TestRedisRunBroker:
         mock_client = AsyncMock()
         mock_client.lrange.side_effect = RedisConnectionError("Redis down")
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             events = await broker.replay(None)
 
         assert events == []
 
-    @pytest.mark.asyncio
-    async def test_check_end_in_buffer_returns_true_when_end_present(self) -> None:
-        """Test that _check_end_in_buffer detects end events in replay buffer"""
+    async def test_aiter_delivers_gap_events_once_even_if_queued_on_subscription(self) -> None:
         broker = self._make_broker()
-        mock_client = AsyncMock()
-        mock_client.lrange.return_value = [
-            json.dumps({"event_id": "evt-end", "payload": ["end", {"status": "success"}]})
+        raw = json.dumps({"event_id": "evt-1", "payload": ["values", {"a": 1}]})
+        end = json.dumps({"event_id": "evt-end", "payload": ["end", {"status": "success"}]})
+        client = MagicMock()
+        client.lrange = AsyncMock(return_value=[raw])
+        sub = AsyncMock()
+        sub.get_message.side_effect = [
+            {"type": "subscribe", "data": 1},
+            {"type": "message", "data": raw},
+            {"type": "message", "data": end},
         ]
+        client.pubsub.return_value = sub
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-            result = await broker._check_end_in_buffer()
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
+            patch("aegra_api.services.redis_broker._SUBSCRIBE_ACK_TIMEOUT_SECONDS", 1.25),
+        ):
+            events = [event async for event in broker.aiter()]
 
-        assert result is True
+        assert sub.get_message.await_args_list[0].kwargs == {"timeout": 1.25}
+        assert events == [("evt-1", ("values", {"a": 1})), ("evt-end", ("end", {"status": "success"}))]
+        assert broker.is_finished()
 
-    @pytest.mark.asyncio
-    async def test_check_end_in_buffer_returns_false_when_no_end(self) -> None:
-        """Test that _check_end_in_buffer returns False when no end event"""
-        broker = self._make_broker()
-        mock_client = AsyncMock()
-        mock_client.lrange.return_value = [json.dumps({"event_id": "evt-1", "payload": ["values", {"a": 1}]})]
+    async def test_publication_deadline_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        manager = RedisBrokerManager()
+        redis = RedisManager()
+        monkeypatch.setattr("aegra_api.services.redis_broker._PUBLICATION_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_URL", "redis://localhost:1/0")
+        monkeypatch.setattr(Redis, "ping", AsyncMock())
+        monkeypatch.setattr("aegra_api.services.redis_broker.redis_manager", redis)
+        await redis.initialize()
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-            result = await broker._check_end_in_buffer()
+        async def blocked(*args: object, **kwargs: object) -> None:
+            await asyncio.Event().wait()
 
-        assert result is False
-
-    @pytest.mark.asyncio
-    async def test_aiter_exits_when_end_already_in_buffer(self) -> None:
-        """Test that aiter() exits immediately when end event is already in replay buffer"""
-        broker = self._make_broker()
-
-        mock_pubsub = AsyncMock()
-        mock_pubsub.subscribe = AsyncMock()
-        mock_pubsub.unsubscribe = AsyncMock()
-        mock_pubsub.aclose = AsyncMock()
-        # Return None (no live messages) — should exit because end is in buffer
-        mock_pubsub.get_message = AsyncMock(return_value=None)
-
-        mock_client = MagicMock()
-        mock_client.pubsub.return_value = mock_pubsub
-        # _check_end_in_buffer sees end event in last position
-        mock_client.lrange = AsyncMock(
-            return_value=[json.dumps({"event_id": "evt-end", "payload": ["end", {"status": "success"}]})]
-        )
-
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
-            events: list[tuple[str, object]] = []
-            async for event_id, payload in broker.aiter():
-                events.append((event_id, payload))
-
-        # Should exit with no live events since end was already in buffer
-        assert len(events) == 0
+        monkeypatch.setattr(redis.get_client(), "execute_command", blocked)
+        try:
+            async with asyncio.timeout(1):
+                await manager.finish("run", "success")
+        finally:
+            await redis.close()
+        assert manager.get_or_create_broker("run").is_finished()
 
     def test_mark_finished(self) -> None:
         broker = self._make_broker()
@@ -681,16 +501,14 @@ class TestRedisBrokerManager:
         mock_client = MagicMock()
         mock_client.publish = AsyncMock()
 
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = mock_client
-
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client):
             await manager.request_cancel("run-123", "cancel")
 
             mock_client.publish.assert_awaited_once()
             channel, message = mock_client.publish.call_args[0]
             assert channel == "aegra:run:cancel"
             payload = json.loads(message)
-            assert payload == {"run_id": "run-123", "action": "cancel", "emit_end_event": True}
+            assert payload == {"run_id": "run-123", "action": "cancel", "emit_end_event": False}
 
     @pytest.mark.asyncio
     async def test_request_cancel_falls_back_on_redis_error(self) -> None:
@@ -700,56 +518,32 @@ class TestRedisBrokerManager:
         mock_client.publish = AsyncMock(side_effect=RedisConnectionError("Redis down"))
 
         with (
-            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=mock_client),
             patch.object(manager, "_execute_cancel", new_callable=AsyncMock) as mock_exec,
         ):
-            mock_rm.get_client.return_value = mock_client
-
             await manager.request_cancel("run-123", "cancel")
 
             mock_exec.assert_awaited_once_with("run-123", emit_end_event=True)
 
-    @pytest.mark.asyncio
-    async def test_execute_cancel_cancels_local_task(self) -> None:
-        """Test that _execute_cancel cancels a locally-owned task"""
+    @pytest.mark.parametrize("emit_end", [True, False])
+    async def test_cancel_stops_attempt_without_closing_stream(self, emit_end: bool) -> None:
         manager = self._make_manager()
-        mock_task = MagicMock()
-        mock_task.done.return_value = False
-
-        mock_broker = MagicMock()
-        mock_broker.is_finished.return_value = False
-        mock_broker.put = AsyncMock()
-
+        task = MagicMock()
+        task.done.return_value = False
+        attempt = RunAttempt("run-123", "worker")
+        broker = manager.get_or_create_broker(attempt.run_id)
+        client = MagicMock()
         with (
-            patch.dict("aegra_api.core.active_runs.active_runs", {"run-123": mock_task}, clear=True),
-            patch("aegra_api.services.redis_broker.explicit_run_cancellations", set()) as cancellations,
-            patch.object(manager, "get_or_create_broker", return_value=mock_broker),
-            patch.object(manager, "allocate_event_id", new_callable=AsyncMock, return_value="run-123_event_6"),
+            patch.dict("aegra_api.core.active_runs.active_attempts", {task: attempt}, clear=True),
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
         ):
-            await manager._execute_cancel("run-123")
+            await manager._execute_cancel(attempt.run_id, emit_end_event=emit_end)
 
-            mock_task.cancel.assert_called_once()
-            mock_broker.put.assert_awaited_once()
-            assert cancellations == {"run-123"}
-
-    @pytest.mark.asyncio
-    async def test_execute_cancel_can_leave_terminal_signaling_to_api(self) -> None:
-        manager = self._make_manager()
-        mock_task = MagicMock()
-        mock_task.done.return_value = False
-        mock_broker = MagicMock()
-        mock_broker.put = AsyncMock()
-
-        with (
-            patch.dict("aegra_api.core.active_runs.active_runs", {"run-123": mock_task}, clear=True),
-            patch("aegra_api.services.redis_broker.explicit_run_cancellations", set()) as cancellations,
-            patch.object(manager, "get_or_create_broker", return_value=mock_broker),
-        ):
-            await manager._execute_cancel("run-123", emit_end_event=False)
-
-        mock_task.cancel.assert_called_once()
-        mock_broker.put.assert_not_awaited()
-        assert cancellations == {"run-123"}
+        task.cancel.assert_called_once()
+        assert attempt.cancelled
+        assert not broker.is_finished()
+        client.register_script.assert_not_called()
+        client.publish.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_execute_cancel_ignores_missing_task(self) -> None:

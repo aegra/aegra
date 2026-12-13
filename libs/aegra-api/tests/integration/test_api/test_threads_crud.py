@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langgraph.types import StateSnapshot
 from psycopg import Error as PsycopgError
+from sqlalchemy import Select, Update
 from sqlalchemy.dialects import postgresql
 
 from aegra_api.api import threads as threads_module
@@ -1291,9 +1292,10 @@ class TestUpdateThread:
             async def scalar(self, _stmt):
                 return thread
 
-            async def execute(self, stmt, *args, **kwargs):
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
                 # The merge happens in the database; stand in for it.
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass
@@ -1331,8 +1333,9 @@ class TestUpdateThread:
             async def scalar(self, _stmt):
                 return thread
 
-            async def execute(self, stmt, *args, **kwargs):
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass
@@ -1366,6 +1369,30 @@ class TestUpdateThread:
         assert resp.status_code == 404
         assert "not found" in resp.json()["detail"]
 
+    def test_update_thread_returns_404_when_filtered_update_matches_no_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("thread-update-filter", metadata={"locked": False})
+        auth_filter = {"locked": False}
+        monkeypatch.setattr(threads_module, "handle_event", AsyncMock(return_value=auth_filter))
+
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Select[Any]) -> DummyThread:
+                assert auth_filter in stmt.compile(dialect=postgresql.dialect()).params.values()
+                return thread
+
+            async def execute(self, stmt: Update) -> Mock:
+                assert auth_filter in stmt.compile(dialect=postgresql.dialect()).params.values()
+                return Mock(scalar_one_or_none=Mock(return_value=None))
+
+            async def commit(self) -> None:
+                pytest.fail("A PATCH that matched no row must not commit")
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        response = make_client(app).patch("/threads/thread-update-filter", json={"metadata": {"title": "updated"}})
+        assert response.status_code == 404, response.text
+
     def test_update_thread_empty_body(self):
         """Test patch with empty body (should just update timestamp, not crash)"""
         app = create_test_app(include_runs=False, include_threads=True)
@@ -1375,8 +1402,9 @@ class TestUpdateThread:
             async def scalar(self, _stmt):
                 return thread
 
-            async def execute(self, stmt, *args, **kwargs):
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass

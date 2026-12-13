@@ -362,11 +362,7 @@ async def update_thread(
     filters = await handle_event(ctx, value)
 
     # If handler modified metadata, update request
-    if filters and "metadata" in filters:
-        handler_meta = filters["metadata"]
-        if isinstance(handler_meta, dict):
-            request.metadata = {**(request.metadata or {}), **handler_meta}
-    elif value.get("metadata"):
+    if value.get("metadata"):
         handler_meta = value["metadata"]
         if isinstance(handler_meta, dict):
             request.metadata = {**(request.metadata or {}), **handler_meta}
@@ -374,8 +370,11 @@ async def update_thread(
     # This read is the 404 probe and the ownership check; the merge below does
     # not read the column into Python, so it cannot lose a concurrent writer's
     # keys no matter how long this request takes.
-    stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
-    thread = await session.scalar(stmt)
+    conditions = [ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity]
+    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
+    if auth_filter is not None:
+        conditions.append(auth_filter)
+    thread = await session.scalar(select(ThreadORM).where(*conditions))
 
     if not thread:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
@@ -386,12 +385,15 @@ async def update_thread(
             ThreadORM.metadata_json, jsonb_patch(request.metadata, "metadata_patch")
         )
 
-    await session.execute(
+    result = await session.execute(
         update(ThreadORM)
-        .where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
+        .where(*conditions)
         .values(**values)
+        .returning(ThreadORM.thread_id)
         .execution_options(synchronize_session=False)
     )
+    if result.scalar_one_or_none() is None:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
 
     await session.commit()
     await session.refresh(thread)

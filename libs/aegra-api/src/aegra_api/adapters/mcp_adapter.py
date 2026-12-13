@@ -11,7 +11,7 @@ import contextvars
 import copy
 import json
 import re
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import urlparse
@@ -33,6 +33,7 @@ from aegra_api.api.runs import wait_for_run
 from aegra_api.config import CorsConfig, load_http_config
 from aegra_api.core.auth_deps import _to_user_model
 from aegra_api.core.auth_middleware import get_auth_backend
+from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.assistants import Assistant, AssistantSearchRequest
 from aegra_api.models.auth import User
@@ -70,22 +71,30 @@ def short_assistant_suffix(assistant_id: str) -> str:
     return (cleaned or compact)[:8]
 
 
+def _fit_tool_name(base: str, *parts: str) -> str:
+    """Join ``base`` with ``parts`` under ``_``, truncating ``base`` so the result fits 128 chars."""
+    suffix = "_".join(parts)
+    budget = 128 - 1 - len(suffix)
+    if budget < 1:
+        # Extremely long counters are still unique via ``parts``; keep a one-char stem.
+        budget = 1
+        suffix = suffix[-(128 - 2) :]
+    stem = base[:budget].rstrip("._-") or "a"
+    return f"{stem}_{suffix}"
+
+
 def tool_name_for_assistant(assistant: Assistant, taken: set[str]) -> str:
     """Assign a tool name; on collision append a short ``assistant_id`` suffix."""
     base = clean_tool_name(assistant.name)
     if base not in taken:
         return base
     suffix = short_assistant_suffix(assistant.assistant_id)
-    candidate = f"{base}_{suffix}"
-    if len(candidate) > 128:
-        candidate = candidate[:128]
+    candidate = _fit_tool_name(base, suffix)
     if candidate not in taken:
         return candidate
     n = 2
     while True:
-        numbered = f"{base}_{suffix}_{n}"
-        if len(numbered) > 128:
-            numbered = numbered[:128]
+        numbered = _fit_tool_name(base, suffix, str(n))
         if numbered not in taken:
             return numbered
         n += 1
@@ -159,7 +168,7 @@ def _internal_error() -> McpError:
     return McpError(ErrorData(code=INTERNAL_ERROR, message="Internal error"))
 
 
-async def _guarded[T](operation: str, awaitable: Any) -> T:
+async def _guarded[T](operation: str, awaitable: Awaitable[T]) -> T:
     """Map HTTP 4xx → INVALID_PARAMS; keep McpError; log everything else as INTERNAL_ERROR."""
     try:
         return await awaitable
@@ -170,9 +179,9 @@ async def _guarded[T](operation: str, awaitable: Any) -> T:
             raise _invalid_params(_http_detail_message(exc.detail)) from exc
         logger.exception("mcp_http_error", operation=operation, status=exc.status_code)
         raise _internal_error() from exc
-    except Exception as exc:
+    except Exception:
         logger.exception("mcp_internal_error", operation=operation)
-        raise _internal_error() from exc
+        raise _internal_error()
 
 
 def _origin_allowed(origin: str | None, allowed_origins: Sequence[str], allow_origin_regex: str | None) -> bool:
@@ -223,7 +232,18 @@ async def _input_schema_for_assistant(service: AssistantService, assistant: Assi
 
 
 async def _fetch_assistants_page(service: AssistantService, *, offset: int, limit: int) -> list[Assistant]:
-    return await service.search_assistants(AssistantSearchRequest(limit=limit, offset=offset))
+    # Oldest-first so a newly created duplicate name does not steal the plain tool name.
+    request = AssistantSearchRequest(
+        limit=limit,
+        offset=offset,
+        sort_by="created_at",
+        sort_order="asc",
+    )
+    return await service.search_assistants(
+        request,
+        sort_column=AssistantORM.created_at,
+        sort_asc=True,
+    )
 
 
 async def _fetch_assistants_up_to(service: AssistantService, *, limit: int) -> list[Assistant]:
@@ -251,6 +271,8 @@ async def _tools_from_assistants(
     tools: list[mcp_types.Tool] = []
     for assistant in assistants:
         name = tool_name_for_assistant(assistant, taken)
+        # Reserve before schema lookup so list/call naming stays aligned when schema fails.
+        taken.add(name)
         schema = await _input_schema_for_assistant(service, assistant)
         if schema is None:
             logger.warning(
@@ -259,7 +281,6 @@ async def _tools_from_assistants(
                 name=assistant.name,
             )
             continue
-        taken.add(name)
         description = assistant.description or f"Run assistant '{assistant.name}'"
         tools.append(
             mcp_types.Tool(
@@ -314,9 +335,13 @@ def _map_wait_body(body: dict[str, Any]) -> mcp_types.CallToolResult:
             content=[mcp_types.TextContent(type="text", text=json.dumps({"error": name, "message": message}))],
             isError=True,
         )
-    if "__interrupt__" in body or "interrupts" in body:
-        interrupts = body.get("__interrupt__", body.get("interrupts", body))
-        text = json.dumps({"message": "Tool paused for human input", "interrupts": interrupts})
+    if "__interrupt__" in body:
+        text = json.dumps(
+            {
+                "message": "Tool paused for human input",
+                "interrupts": body.get("__interrupt__"),
+            }
+        )
         return mcp_types.CallToolResult(
             content=[mcp_types.TextContent(type="text", text=text)],
             isError=True,

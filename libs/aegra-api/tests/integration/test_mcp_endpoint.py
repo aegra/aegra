@@ -11,22 +11,22 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langgraph_sdk import Auth
-from mcp.shared.exceptions import McpError
-from mcp.types import INVALID_PARAMS
-from starlette.responses import StreamingResponse
 
-from aegra_api.adapters import mcp_adapter
-from aegra_api.adapters.mcp_adapter import _guarded, mcp_lifespan, mount_mcp
+from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
 from aegra_api.core import auth_handlers
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
-from aegra_api.models.runs import RunCreate
-from aegra_api.services.authenticated import Authenticated
-from aegra_api.services.run_preparation import _authorize_create_run
+from aegra_api.services.assistant_service import AssistantService
 
 MCP_HEADERS: dict[str, str] = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
+}
+
+_INIT_PARAMS: dict[str, Any] = {
+    "protocolVersion": "2024-11-05",
+    "capabilities": {},
+    "clientInfo": {"name": "test", "version": "0.0.1"},
 }
 
 
@@ -74,6 +74,27 @@ def _assistant(*, assistant_id: str, name: str, team: str = "blue") -> Assistant
     )
 
 
+def _auth_user() -> User:
+    return User(identity="alice", is_authenticated=True, permissions=[])
+
+
+def _session_maker_mock() -> MagicMock:
+    session = MagicMock()
+    session.scalar = AsyncMock(return_value=None)
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=session)
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=session_cm)
+
+
+def _post_mcp(client: TestClient, *, method: str, params: dict[str, Any] | None, req_id: int) -> Any:
+    return client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}},
+        headers=MCP_HEADERS,
+    )
+
+
 def test_unmounted_mcp_returns_404() -> None:
     app = FastAPI()
     with TestClient(app) as client:
@@ -85,7 +106,7 @@ def test_mcp_get_returns_405(mcp_client: TestClient) -> None:
     with patch(
         "aegra_api.adapters.mcp_adapter._authenticate_scope",
         new_callable=AsyncMock,
-        return_value=User(identity="alice", is_authenticated=True, permissions=[]),
+        return_value=_auth_user(),
     ):
         resp = mcp_client.get("/mcp")
     assert resp.status_code == 405
@@ -99,7 +120,7 @@ def test_mcp_bad_origin_returns_403() -> None:
         patch(
             "aegra_api.adapters.mcp_adapter._authenticate_scope",
             new_callable=AsyncMock,
-            return_value=User(identity="alice", is_authenticated=True, permissions=[]),
+            return_value=_auth_user(),
         ),
     ):
         resp = client.post(
@@ -116,20 +137,7 @@ def test_mcp_auth_rejects_unauthenticated(mcp_client: TestClient) -> None:
         new_callable=AsyncMock,
         side_effect=HTTPException(status_code=401, detail="Authentication required"),
     ):
-        resp = mcp_client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "0.0.1"},
-                },
-            },
-            headers=MCP_HEADERS,
-        )
+        resp = _post_mcp(mcp_client, method="initialize", params=_INIT_PARAMS, req_id=1)
     assert resp.status_code == 401
 
 
@@ -137,22 +145,9 @@ def test_mcp_initialize_succeeds_when_authenticated(mcp_client: TestClient) -> N
     with patch(
         "aegra_api.adapters.mcp_adapter._authenticate_scope",
         new_callable=AsyncMock,
-        return_value=User(identity="alice", is_authenticated=True, permissions=[]),
+        return_value=_auth_user(),
     ):
-        resp = mcp_client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "0.0.1"},
-                },
-            },
-            headers=MCP_HEADERS,
-        )
+        resp = _post_mcp(mcp_client, method="initialize", params=_INIT_PARAMS, req_id=1)
     assert resp.status_code == 200, resp.text
     data = _parse_mcp_response(resp)
     assert data.get("jsonrpc") == "2.0"
@@ -167,30 +162,16 @@ def test_mcp_post_does_not_redirect() -> None:
         patch(
             "aegra_api.adapters.mcp_adapter._authenticate_scope",
             new_callable=AsyncMock,
-            return_value=User(identity="alice", is_authenticated=True, permissions=[]),
+            return_value=_auth_user(),
         ),
     ):
-        resp = client.post(
-            "/mcp",
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "0.0.1"},
-                },
-            },
-            headers=MCP_HEADERS,
-        )
+        resp = _post_mcp(client, method="initialize", params=_INIT_PARAMS, req_id=1)
     assert resp.status_code != 307
     assert resp.status_code == 200, resp.text
 
 
-@pytest.mark.asyncio
-async def test_list_tools_search_handler_hides_assistant(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An ``@auth.on.assistants.search`` filter must drop hidden assistants from tools/list."""
+def test_tools_list_search_handler_hides_tool_via_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``@auth.on.assistants.search`` must hide tools over the real HTTP MCP path."""
     auth = Auth()
 
     @auth.on.assistants.search
@@ -199,50 +180,53 @@ async def test_list_tools_search_handler_hides_assistant(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(auth_handlers, "get_auth_instance", lambda: auth)
 
-    user = User(identity="alice", is_authenticated=True, permissions=[])
     visible = _assistant(assistant_id="vis-1", name="Blue Bot", team="blue")
     hidden = _assistant(assistant_id="hid-1", name="Red Bot", team="red")
 
-    service = MagicMock()
-    service.user = user
-
-    async def _search(request: Any) -> list[Assistant]:
-        filters = await service._dispatch("search", request.model_dump())
+    async def search_assistants(
+        self: AssistantService,
+        request: Any,
+        *,
+        sort_column: Any | None = None,
+        sort_asc: bool = False,
+    ) -> list[Assistant]:
+        filters = await self._dispatch("search", request.model_dump())
         rows = [visible, hidden]
         if not filters:
             return rows
         return [a for a in rows if all(a.metadata.get(k) == v for k, v in filters.items())]
 
-    # Real Authenticated._dispatch so the handler above runs.
-    service._dispatch = Authenticated._dispatch.__get__(service, Authenticated)
-    service.resource = "assistants"
-    service.search_assistants = _search
-    service.langgraph_service = MagicMock()
-    service.langgraph_service.get_graph_for_validation = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr(AssistantService, "search_assistants", search_assistants)
 
-    session_cm = MagicMock()
-    session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
-    session_cm.__aexit__ = AsyncMock(return_value=False)
-
+    app = _make_mcp_app()
     with (
-        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=session_cm)),
-        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
-        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
+        TestClient(app) as client,
+        patch(
+            "aegra_api.adapters.mcp_adapter._authenticate_scope",
+            new_callable=AsyncMock,
+            return_value=_auth_user(),
+        ),
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=_session_maker_mock()),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service") as mock_lg,
         patch(
             "aegra_api.adapters.mcp_adapter._extract_graph_schemas",
             return_value={"input_schema": {"type": "object", "properties": {}}},
         ),
     ):
-        result = await mcp_adapter._list_tools_for_user(user, cursor=None)
+        mock_lg.return_value.get_graph_for_validation = AsyncMock(return_value=MagicMock())
+        _post_mcp(client, method="initialize", params=_INIT_PARAMS, req_id=1)
+        resp = _post_mcp(client, method="tools/list", params={}, req_id=2)
 
-    names = [t.name for t in result.tools]
+    assert resp.status_code == 200, resp.text
+    data = _parse_mcp_response(resp)
+    assert "result" in data, data
+    names = [t["name"] for t in data["result"].get("tools", [])]
     assert "Blue_Bot" in names
     assert "Red_Bot" not in names
 
 
-@pytest.mark.asyncio
-async def test_call_tool_handler_deny_maps_to_invalid_params(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A deny on the run auth chain must surface as INVALID_PARAMS, not an internal leak."""
+def test_tools_call_create_run_handler_denies_via_http(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``@auth.on.threads.create_run`` deny must fail tools/call through the HTTP MCP path."""
     auth = Auth()
 
     @auth.on.threads.create_run
@@ -251,28 +235,45 @@ async def test_call_tool_handler_deny_maps_to_invalid_params(monkeypatch: pytest
 
     monkeypatch.setattr(auth_handlers, "get_auth_instance", lambda: auth)
 
-    user = User(identity="alice", is_authenticated=True, permissions=[])
     assistant = _assistant(assistant_id="a1", name="agent")
-    service = MagicMock()
-    service.search_assistants = AsyncMock(return_value=[assistant])
 
-    session_cm = MagicMock()
-    session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
-    session_cm.__aexit__ = AsyncMock(return_value=False)
+    async def search_assistants(
+        self: AssistantService,
+        request: Any,
+        *,
+        sort_column: Any | None = None,
+        sort_asc: bool = False,
+    ) -> list[Assistant]:
+        await self._dispatch("search", request.model_dump())
+        return [assistant]
 
-    async def _denied_wait(*_args: Any, **_kwargs: Any) -> StreamingResponse:
-        await _authorize_create_run(user, "thread-1", RunCreate(assistant_id="a1", input={}))
-        raise AssertionError("create_run deny should have raised")
+    monkeypatch.setattr(AssistantService, "search_assistants", search_assistants)
 
+    app = _make_mcp_app()
     with (
-        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=session_cm)),
+        TestClient(app) as client,
+        patch(
+            "aegra_api.adapters.mcp_adapter._authenticate_scope",
+            new_callable=AsyncMock,
+            return_value=_auth_user(),
+        ),
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=_session_maker_mock()),
         patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
-        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
-        patch("aegra_api.adapters.mcp_adapter.wait_for_run", new_callable=AsyncMock, side_effect=_denied_wait),
         patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        pytest.raises(McpError) as exc,
+        # wait_for_run uses the session maker bound in api.runs
+        patch("aegra_api.api.runs._get_session_maker", return_value=_session_maker_mock()),
     ):
-        await _guarded("tools/call", mcp_adapter._call_tool_for_user(user, "agent", {}))
+        _post_mcp(client, method="initialize", params=_INIT_PARAMS, req_id=1)
+        resp = _post_mcp(
+            client,
+            method="tools/call",
+            params={"name": "agent", "arguments": {}},
+            req_id=3,
+        )
 
-    assert exc.value.error.code == INVALID_PARAMS
-    assert "Forbidden" in exc.value.error.message
+    assert resp.status_code == 200, resp.text
+    data = _parse_mcp_response(resp)
+    assert "error" in data, data
+    # MCP INVALID_PARAMS
+    assert data["error"].get("code") == -32602
+    assert "Forbidden" in str(data["error"].get("message", ""))

@@ -87,6 +87,24 @@ def test_tool_name_collision_adds_assistant_id_suffix() -> None:
     assert name1 != name2
 
 
+def test_tool_name_collision_with_max_length_names_terminates() -> None:
+    """Truncating a 128-char base must leave room for suffix/counter (no hang)."""
+    long_name = "A" * 200
+    first = _assistant(assistant_id="11111111-aaaa-bbbb-cccc-ddddeeee0001", name=long_name)
+    second = _assistant(assistant_id="22222222-aaaa-bbbb-cccc-ddddeeee0002", name=long_name)
+    third = _assistant(assistant_id="33333333-aaaa-bbbb-cccc-ddddeeee0003", name=long_name)
+    taken: set[str] = set()
+    name1 = tool_name_for_assistant(first, taken)
+    taken.add(name1)
+    name2 = tool_name_for_assistant(second, taken)
+    taken.add(name2)
+    name3 = tool_name_for_assistant(third, taken)
+    assert len(name1) <= 128
+    assert len(name2) <= 128
+    assert len(name3) <= 128
+    assert len({name1, name2, name3}) == 3
+
+
 def test_inline_json_schema_resolves_defs_and_ensures_object() -> None:
     schema = {
         "type": "object",
@@ -145,6 +163,10 @@ def test_map_wait_body_success_error_timeout_and_interrupted() -> None:
     interrupt_payload = json.loads(interrupted.content[0].text)
     assert interrupt_payload["message"] == "Tool paused for human input"
     assert interrupt_payload["interrupts"] == [{"id": "1"}]
+
+    # A plain ``interrupts`` key is graph output, not a pause signal.
+    plain = _map_wait_body({"interrupts": [{"id": "1"}]})
+    assert plain.isError is False
 
 
 @pytest.mark.asyncio

@@ -571,21 +571,13 @@ class TestSearchThreads:
         assert isinstance(data, list)
         assert len(data) == 3
 
-    def test_search_threads_rejects_unsupported_select(self: "TestSearchThreads", client: TestClient) -> None:
-        resp = client.post(
-            "/threads/search",
-            json={
-                "status": "interrupted",
-                "limit": 10,
-                "select": ["thread_id", "status", "interrupts"],
-            },
-        )
+    @pytest.mark.parametrize("field", ["config", "context", "user_id"])
+    def test_search_rejects_select_fields_aegra_does_not_return(self, client: TestClient, field: str) -> None:
+        resp = client.post("/threads/search", json={"select": ["thread_id", field]})
+
         assert resp.status_code == 422
-        detail = resp.json()["detail"]
-        assert any(
-            error.get("loc") == ["body", "select"] and "select projection is not supported" in error.get("msg", "")
-            for error in detail
-        )
+        [error] = resp.json()["detail"]
+        assert error["loc"] == ["body", "select", 1]
 
     def test_search_threads_with_status(self, client):
         """Test searching with status filter"""
@@ -1449,8 +1441,9 @@ class TestThreadValuesInResponses:
             async def scalars(self, stmt: Any = None) -> DummyScalarResult:
                 return DummyScalarResult([thread])
 
-            async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> None:
+            async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> Mock:
                 apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
         return make_client(app)
@@ -1587,3 +1580,279 @@ class TestUpdateStateRefreshesThreadValues:
         assert resp.status_code == 200
         assert resp.json()["checkpoint"]["checkpoint_id"] == "new-cp"
         store.assert_not_awaited()
+
+
+def _search_client(threads: list[Any], statements: list[Any]) -> TestClient:
+    app = create_test_app(include_runs=False, include_threads=True)
+
+    class Session(DummySessionBase):
+        async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+            statements.append(stmt)
+            return DummyScalarResult(threads)
+
+    app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+    return make_client(app)
+
+
+def _sql(stmt: Any) -> str:
+    return str(stmt.compile(dialect=postgresql.dialect()))
+
+
+class TestSearchSelectAndExtract:
+    """POST /threads/search with ids, values, select and extract."""
+
+    def test_deepagents_task_check_returns_selected_fields_and_the_last_message(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_cached_thread_row()], statements)
+
+        resp = client.post(
+            "/threads/search",
+            json={
+                "ids": ["cached-thread"],
+                "limit": 1,
+                "select": ["thread_id", "status", "interrupts"],
+                "extract": {"last_message": "values.messages[-1]"},
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == [
+            {
+                "thread_id": "cached-thread",
+                "status": "idle",
+                "interrupts": _CACHED_INTERRUPTS,
+                "extracted": {"last_message": {"type": "ai", "content": "done"}},
+            }
+        ]
+        sql = _sql(statements[0])
+        assert "thread.thread_id IN" in sql
+        assert "thread.user_id =" in sql
+
+    def test_status_only_select_leaves_the_cached_state_unloaded(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_thread_row("thread-1")], statements)
+
+        resp = client.post("/threads/search", json={"ids": ["thread-1"], "select": ["thread_id", "status"]})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "thread-1", "status": "idle"}]
+        sql = _sql(statements[0])
+        assert "values_json" not in sql
+        assert "interrupts_json" not in sql
+
+    def test_extract_from_values_loads_values_but_not_interrupts(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_cached_thread_row()], statements)
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["thread_id"], "extract": {"first": "values.messages[0].content"}},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "cached-thread", "extracted": {"first": "done"}}]
+        sql = _sql(statements[0])
+        assert "values_json" in sql
+        assert "interrupts_json" not in sql
+
+    def test_extract_reads_metadata_and_interrupts_and_nulls_missing_paths(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post(
+            "/threads/search",
+            json={
+                "select": ["thread_id"],
+                "extract": {
+                    "graph": "metadata.graph_id",
+                    "question": "interrupts.task-1[0].value",
+                    "missing": "values.messages[5]",
+                    "wrong_type": "values.messages.content",
+                },
+            },
+        )
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["extracted"] == {
+            "graph": "test-graph",
+            "question": "approve?",
+            "missing": None,
+            "wrong_type": None,
+        }
+
+    def test_extract_on_a_thread_without_cached_values_reads_null(self) -> None:
+        client = _search_client([_thread_row("fresh-thread")], [])
+
+        resp = client.post("/threads/search", json={"extract": {"last": "values.messages[-1]"}})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["extracted"] == {"last": None}
+        assert thread["values"] is None
+
+    def test_extract_without_select_returns_the_full_thread_plus_extracted(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"extract": {"last": "values.messages[-1].content"}})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert set(thread) == {
+            "thread_id",
+            "status",
+            "metadata",
+            "user_id",
+            "created_at",
+            "updated_at",
+            "values",
+            "interrupts",
+            "extracted",
+        }
+        assert thread["values"] == _CACHED_VALUES
+        assert thread["extracted"] == {"last": "done"}
+
+    def test_select_values_returns_the_cached_values(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": ["values", "metadata"]})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"values": _CACHED_VALUES, "metadata": {"graph_id": "test-graph"}}]
+
+    def test_without_select_or_extract_the_response_is_the_full_thread(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"ids": ["cached-thread"]})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert "extracted" not in thread
+        assert thread["user_id"] == "test-user"
+        assert thread["values"] == _CACHED_VALUES
+
+    def test_without_select_a_thread_without_cached_values_keeps_null_values(self) -> None:
+        client = _search_client([_thread_row("fresh-thread")], [])
+
+        resp = client.post("/threads/search", json={})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["values"] is None
+        assert thread["interrupts"] == {}
+        assert "extracted" not in thread
+
+    def test_values_filter_uses_jsonb_containment_on_the_cached_values(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([], statements)
+
+        resp = client.post("/threads/search", json={"values": {"status": "done"}})
+
+        assert resp.status_code == 200
+        assert "thread.values_json @>" in _sql(statements[0])
+
+    def test_empty_select_returns_the_full_thread(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": []})
+
+        assert resp.status_code == 200
+        body = resp.json()[0]
+        assert body["thread_id"] == "cached-thread"
+        assert body["values"]["messages"][-1]["content"] == "done"
+        assert body["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_keys_starting_with_sa_survive_in_values_metadata_and_extracted(self) -> None:
+        thread = _thread_row("sa-thread", metadata={"_sample": "m"})
+        thread.values_json = {"_sample": 1, "nested": {"_sa": 2}}
+        thread.interrupts_json = {}
+        client = _search_client([thread], [])
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["metadata", "values"], "extract": {"sample": "values.nested._sa", "m": "metadata.title"}},
+        )
+
+        assert resp.status_code == 200
+        [body] = resp.json()
+        assert body["metadata"]["_sample"] == "m"
+        assert body["values"] == {"_sample": 1, "nested": {"_sa": 2}}
+        assert set(body["extracted"]) == {"sample", "m"}
+
+    def test_extract_of_a_private_key_reads_null(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": ["thread_id"], "extract": {"a": "values.__class__"}})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "cached-thread", "extracted": {"a": None}}]
+
+    def test_empty_ids_list_filters_nothing(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([], statements)
+
+        resp = client.post("/threads/search", json={"ids": []})
+
+        assert resp.status_code == 200
+        assert "thread.thread_id IN" not in _sql(statements[0])
+
+    def test_select_keeps_sort_and_pagination(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([], statements)
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["thread_id"], "sort_by": "updated_at", "sort_order": "asc", "limit": 5, "offset": 10},
+        )
+
+        assert resp.status_code == 200
+        stmt = statements[0]
+        assert "ORDER BY thread.updated_at ASC, thread.thread_id ASC" in _sql(stmt)
+        assert stmt._limit == 5
+        assert stmt._offset == 10
+
+    def test_auth_handler_sees_the_filters_but_not_select_or_extract(self) -> None:
+        client = _search_client([], [])
+        handled = AsyncMock(return_value=None)
+
+        with patch.object(threads_module, "handle_event", handled):
+            resp = client.post(
+                "/threads/search",
+                json={"ids": ["t-1"], "values": {"a": 1}, "select": ["thread_id"], "extract": {"x": "values.a"}},
+            )
+
+        assert resp.status_code == 200
+        value = handled.await_args.args[1]
+        assert value["ids"] == ["t-1"]
+        assert value["values"] == {"a": 1}
+        assert "select" not in value
+        assert "extract" not in value
+
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ({"select": ["thread_id", "nope"]}, "Input should be"),
+            ({"extract": {f"a{i}": "values.a" for i in range(11)}}, "at most 10 paths"),
+            ({"extract": {"bad-alias": "values.a"}}, "must match"),
+            ({"extract": {"status": "values.a"}}, "is a thread field name"),
+            ({"extract": {"a": "config.configurable.thread_id"}}, "must start with one of"),
+            ({"extract": {"a": "values.messages[-1"}}, "malformed"),
+            ({"values": "done"}, "valid dictionary"),
+        ],
+    )
+    def test_invalid_projection_returns_422_with_the_reason(self, body: dict[str, Any], message: str) -> None:
+        client = _search_client([], [])
+
+        resp = client.post("/threads/search", json=body)
+
+        assert resp.status_code == 422
+        assert message in resp.text
+
+    def test_search_schema_items_require_no_field_and_carry_extracted(self) -> None:
+        schema = _search_client([], []).get("/openapi.json").json()
+
+        ok = schema["paths"]["/threads/search"]["post"]["responses"]["200"]
+        item_ref = ok["content"]["application/json"]["schema"]["items"]["$ref"]
+        item = schema["components"]["schemas"][item_ref.rsplit("/", 1)[-1]]
+        assert "required" not in item
+        assert "extracted" in item["properties"]
+        assert {"thread_id", "user_id"} <= set(schema["components"]["schemas"]["Thread"]["required"])

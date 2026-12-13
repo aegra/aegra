@@ -214,9 +214,15 @@ To change the default for runs that do not set a mode, set `checkpointer.durabil
 
 ## Searching threads
 
-Find threads by status or metadata:
+Find threads by ID, status, metadata or state values:
 
 ```python
+# Search by ID
+threads = await client.threads.search(ids=[thread_id])
+
+# Search by state values (the thread's latest values contain these pairs)
+threads = await client.threads.search(values={"step_count": 3})
+
 # Search by metadata
 threads = await client.threads.search(
     metadata={"user_name": "Alice"},
@@ -236,8 +242,23 @@ threads = await client.threads.search(
 
 `limit` accepts 1 through `MAX_SEARCH_LIMIT` (default 1000, matching LangGraph Platform). Omitted or null `limit` uses `min(20, MAX_SEARCH_LIMIT)`. Values above the cap return 422.
 
-Response projection with `select` is not implemented yet. Sending a non-null
-`select` value returns 422 instead of silently returning the default thread shape.
+### Returning only some fields
+
+`select` names the fields to return, and `extract` reads single paths out of each thread into `extracted`. Together they let you check a thread without moving its whole state over the network:
+
+```python
+[thread] = await client.threads.search(
+    ids=[thread_id],
+    limit=1,
+    select=["thread_id", "status", "interrupts"],
+    extract={"last_message": "values.messages[-1]"},
+)
+# {"thread_id": "...", "status": "idle", "interrupts": {}, "extracted": {"last_message": {...}}}
+```
+
+- `select` takes `thread_id`, `status`, `metadata`, `created_at`, `updated_at`, `values` and `interrupts`. Any other name returns 422. Without `select`, or with an empty list, you get the full thread. An empty `ids` list filters nothing.
+- `extract` maps an alias to a path. A path starts at `values`, `metadata` or `interrupts` and continues with `.key` and `[index]` steps. Negative indexes count from the end. A path that doesn't resolve reads `null`, and so does any key starting with `_`.
+- `extract` takes at most 10 paths. An alias must be a plain identifier and must not be a thread field name. Each of these returns 422.
 
 ## Listing threads
 

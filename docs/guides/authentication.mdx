@@ -253,7 +253,9 @@ Return `False` to block an update.
 Thread responses from search, get and update (and a create with
 `if_exists="do_nothing"`) include the thread's latest state values and
 interrupts. If those values are sensitive, make your `threads.search` handler
-as strict as `threads.read`.
+as strict as `threads.read`. On `POST /threads/search` the handler's `value`
+holds the filters (`ids`, `values`, `metadata`, `status`, paging) but not
+`select` or `extract`, which only shape the response.
 
 An `assistants.read` filter also applies when a run or a cron uses the
 assistant, and a `crons` handler's filter applies to cron search, count and

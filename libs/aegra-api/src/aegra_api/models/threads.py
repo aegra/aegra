@@ -1,7 +1,7 @@
 """Thread-related Pydantic models for Agent Protocol"""
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
@@ -221,6 +221,18 @@ class ThreadState(BaseModel):
     parent_checkpoint_id: str | None = Field(None, description="Parent checkpoint ID (for backward compatibility)")
 
 
+class ThreadHistoryItem(ThreadState):
+    """A history entry may contain only the fields requested by the client."""
+
+    model_config = ConfigDict(json_schema_extra={"required": []})
+
+
+ThreadStateSelectField = (
+    Literal["values", "next", "tasks", "checkpoint", "metadata", "created_at", "parent_checkpoint", "interrupts"]
+    | Annotated[str, Field(pattern=r"^values\.[A-Za-z0-9_-]+$")]
+)
+
+
 class ThreadStateUpdate(BaseModel):
     """Request model for updating thread state"""
 
@@ -244,6 +256,9 @@ class ThreadStateUpdateResponse(BaseModel):
 class ThreadHistoryRequest(BaseModel):
     """Request model for thread history endpoint"""
 
+    select: list[ThreadStateSelectField] | None = Field(
+        None, description="Fields to return per checkpoint. Use values.<key> to select a single state channel."
+    )
     limit: int | None = Field(10, ge=1, le=1000, description="Number of states to return")
     before: dict[str, Any] | str | None = Field(
         None,
@@ -253,3 +268,20 @@ class ThreadHistoryRequest(BaseModel):
     checkpoint: dict[str, Any] | None = Field(None, description="Checkpoint for subgraph filtering")
     subgraphs: bool | None = Field(False, description="Include states from subgraphs")
     checkpoint_ns: str | None = Field(None, description="Checkpoint namespace")
+
+    def project_states(self, states: list[ThreadState]) -> list[dict[str, Any]]:
+        """Serialize just the requested fields of each checkpoint."""
+        fields = set(self.select or [])
+        channels = {field.removeprefix("values.") for field in fields if field.startswith("values.")}
+        filter_channels = bool(channels) and "values" not in fields
+        if filter_channels:
+            fields.add("values")
+
+        result = []
+        for state in states:
+            if filter_channels:
+                # A channel named __all__ is a literal key, but it is a wildcard in Pydantic's nested include.
+                values = {key: state.values[key] for key in channels if key in state.values}
+                state = state.model_copy(update={"values": values})
+            result.append(state.model_dump(mode="json", include=fields or None))
+        return result

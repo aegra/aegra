@@ -1084,4 +1084,5 @@ async def search_threads(
     )
     result = await session.scalars(stmt)
     items = [_project_thread(t, request, state_fields) for t in result.all()]
-    return JSONResponse(jsonable_encoder(items))
+    # sqlalchemy_safe would drop user keys starting with `_sa` from values, metadata and extracted.
+    return JSONResponse(jsonable_encoder(items, sqlalchemy_safe=False))

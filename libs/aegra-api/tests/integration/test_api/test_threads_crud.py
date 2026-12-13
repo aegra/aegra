@@ -1760,6 +1760,23 @@ class TestSearchSelectAndExtract:
         assert body["values"]["messages"][-1]["content"] == "done"
         assert body["interrupts"] == _CACHED_INTERRUPTS
 
+    def test_keys_starting_with_sa_survive_in_values_metadata_and_extracted(self) -> None:
+        thread = _thread_row("sa-thread", metadata={"_sample": "m"})
+        thread.values_json = {"_sample": 1, "nested": {"_sa": 2}}
+        thread.interrupts_json = {}
+        client = _search_client([thread], [])
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["metadata", "values"], "extract": {"sample": "values.nested._sa", "m": "metadata.title"}},
+        )
+
+        assert resp.status_code == 200
+        [body] = resp.json()
+        assert body["metadata"]["_sample"] == "m"
+        assert body["values"] == {"_sample": 1, "nested": {"_sa": 2}}
+        assert set(body["extracted"]) == {"sample", "m"}
+
     def test_extract_of_a_private_key_reads_null(self) -> None:
         client = _search_client([_cached_thread_row()], [])
 

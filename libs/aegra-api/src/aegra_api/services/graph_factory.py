@@ -262,9 +262,7 @@ def is_for_execution(access_context: AccessContext) -> bool:
 class ContextValidationError(ValueError):
     """A context does not satisfy the context type declared by a graph factory.
 
-    Carries Pydantic-shaped ``errors`` (``loc``/``msg``/``type`` entries, ``loc``
-    rooted at ``context``) so the API layer can hand them to the caller as a
-    ``422`` body without re-deriving field locations.
+    ``errors`` are Pydantic-shaped entries rooted at ``context``, ready for a 422 body.
     """
 
     def __init__(self, graph_id: str, context_type: type, errors: list[dict[str, Any]]) -> None:
@@ -334,9 +332,7 @@ def _instantiate_context(context: dict[str, Any], ctx_type: type) -> Any:
 def _context_errors(exc: Exception) -> list[dict[str, Any]]:
     """Render *exc* as Pydantic-shaped error entries rooted at ``context``.
 
-    Anything that is not a ``ValidationError``, such as a dataclass constructor
-    refusing its arguments, collapses to one entry. ``input`` is dropped rather than
-    echoing the submitted values back.
+    Non-``ValidationError`` failures collapse to one entry; ``input`` is dropped so values are not echoed back.
     """
     if isinstance(exc, ValidationError):
         return [
@@ -356,10 +352,8 @@ def coerce_context(context: dict[str, Any] | None, graph_id: str) -> Any:
     If the factory declared ``ServerRuntime[T]``, the raw dict is converted
     to an instance of ``T``.
 
-    Contexts are checked by :func:`validate_context` when the run is created,
-    so a failure here means an unchecked context reached execution. Handing the
-    graph the raw dict instead would run it against something other than the
-    type it declared, so the failure is logged and re-raised.
+    :func:`validate_context` already ran at run creation, so a failure here is a bug: it is
+    logged and re-raised rather than handing the graph a raw dict.
 
     Args:
         context: The raw context dict from the request, or ``None``.

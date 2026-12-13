@@ -129,6 +129,10 @@ class AuthConfig(TypedDict, total=False):
     """
     disable_studio_auth: bool
     """Disable authentication for LangGraph Studio connections"""
+    cron_user: str
+    """Import path, in the format of ``path``, for an async function that returns the user
+    a scheduled cron firing runs as, given the cron owner's identity; None disables the cron.
+    """
 
 
 # LangGraph accepts these in `auth`; Aegra does not implement them, and neither affects who gets in.
@@ -309,6 +313,8 @@ def load_auth_config() -> AuthConfig | None:
         )
     if "path" in auth_config and not isinstance(auth_config["path"], str):
         raise ConfigError("'auth.path' must be a string such as './auth.py:auth'")
+    if "cron_user" in auth_config and not isinstance(auth_config["cron_user"], str):
+        raise ConfigError("'auth.cron_user' must be a string such as './auth.py:cron_user'")
     if ignored := sorted(_UNSUPPORTED_AUTH_KEYS & set(auth_config)):
         logger.warning(f"auth keys {ignored} are not supported by Aegra and have no effect")
 

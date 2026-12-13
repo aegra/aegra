@@ -587,6 +587,7 @@ async def update_thread_state(
             ) as agent:
                 # Update state using aupdate_state method
                 # This creates a new checkpoint with the updated values
+                root_graph = agent
                 agent = agent.with_config(config)
 
                 # Handle values - can be dict or list of dicts
@@ -646,7 +647,8 @@ async def update_thread_state(
                     thread_id,
                     checkpoint_info.get("checkpoint_id"),
                 )
-                await _publish_thread_state(agent, updated_config, thread_id)
+                # Unbound graph: a bound checkpoint_id would survive merge_configs and read the old state.
+                await _publish_thread_state(root_graph, updated_config, thread_id)
 
                 return ThreadStateUpdateResponse(checkpoint=checkpoint_info)
 
@@ -695,13 +697,13 @@ async def join_thread_stream(
     modes = _requested_thread_stream_modes(request)
     cursor = _parse_thread_stream_cursor(last_event_id)
 
-    # threads.read and its filter are applied by the auth enforcer. The thread
-    # must exist and be the caller's: state updates are keyed by thread id
-    # only, so following an id before its owner creates it would leak them.
+    # State updates are keyed by thread id only, so an id the caller doesn't own yet must not be followable.
     maker = _get_session_maker()
     async with maker() as session:
-        owner = await session.scalar(select(ThreadORM.user_id).where(ThreadORM.thread_id == thread_id))
-    if owner is None or owner != user.identity:
+        owned = await session.scalar(
+            select(ThreadORM.thread_id).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
+        )
+    if owned is None:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
 
     stream = ThreadStream(

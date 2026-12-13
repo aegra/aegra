@@ -951,7 +951,7 @@ class TestThreadUpdateState:
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
 
         class Session(DummySessionBase):
-            async def scalar(self, _stmt):
+            async def scalar(self, _stmt: object) -> object:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
@@ -962,15 +962,18 @@ class TestThreadUpdateState:
         client = make_client(app)
 
         mock_agent = AsyncMock()
-        mock_agent.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
         mock_agent.aget_state.return_value = _saved_snapshot()
-        mock_agent.with_config = Mock(return_value=mock_agent)
+        bound = AsyncMock()
+        bound.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        mock_agent.with_config = Mock(return_value=bound)
 
         with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
             mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=mock_agent)
-            resp = client.post("/threads/test-123/state", json={"values": {"foo": "bar"}})
+            resp = client.post("/threads/test-123/state", json={"values": {"foo": "bar"}, "checkpoint_id": "old-cp"})
 
         assert resp.status_code == 200
+        # Read through the unbound graph: the bound one would merge checkpoint old-cp back in.
+        bound.aget_state.assert_not_awaited()
         published.assert_awaited_once()
         thread_id, state = published.await_args.args
         assert thread_id == "test-123"
@@ -986,7 +989,7 @@ class TestThreadUpdateState:
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
 
         class Session(DummySessionBase):
-            async def scalar(self, _stmt):
+            async def scalar(self, _stmt: object) -> object:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)

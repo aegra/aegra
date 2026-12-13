@@ -17,7 +17,7 @@ _USER = "test-user"
 
 
 class _Session:
-    """Test session: scalar() returns the thread's owner id (None for a thread that doesn't exist)."""
+    """Test session for the ownership check: the thread id if the caller owns the thread, else None."""
 
     def __init__(self, owner: str | None) -> None:
         self._owner = owner
@@ -28,8 +28,9 @@ class _Session:
     async def __aexit__(self, *_exc: Any) -> None:
         return None
 
-    async def scalar(self, _stmt: Any) -> Any:
-        return self._owner
+    async def scalar(self, stmt: Any) -> Any:
+        assert "user_id" in str(stmt)  # ownership is checked in SQL, not after the read
+        return "t1" if self._owner == _USER else None
 
 
 class _FakeStream:
@@ -109,8 +110,7 @@ class TestThreadStreamRoute:
         assert response.status_code == 422
 
     def test_thread_not_created_yet_is_404(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # State updates are keyed by thread id only; following an id before its
-        # owner creates it would receive that owner's updates.
+        # State updates are keyed by thread id only, so an id nobody owns yet can't be followed.
         response = _client(monkeypatch, owner=None).get("/threads/t1/stream")
 
         assert response.status_code == 404

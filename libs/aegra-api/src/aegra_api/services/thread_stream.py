@@ -74,9 +74,8 @@ _FALLBACK_ORDINAL_FLOOR = 10**12
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
-# Open thread streams following each thread channel on this process. The
-# channel's broker is dropped when the last one leaves, so the broker registry
-# doesn't keep one entry per thread ever updated.
+# Open streams per thread channel on this process; the channel's broker goes with the last one,
+# so the registry doesn't keep an entry for every thread ever updated.
 _thread_channel_followers: dict[str, int] = {}
 
 
@@ -131,10 +130,8 @@ class ThreadStream:
         try:
             if "state_update" in self._modes:
                 self._start(thread_broker_key(self._thread_id), self._follow_thread_channel())
-            # Without Last-Event-ID, runs in progress stream from now on, as
-            # langgraph-api does; their history is in the thread state. Runs
-            # that start later, or any run after a cursor, are sent from their
-            # first stored event.
+            # Without Last-Event-ID, runs in progress stream from now on as in langgraph-api (their history
+            # is in the thread state); later runs, or any run after a cursor, start from their first event.
             for run in await self._list_runs(None):
                 self._discover(run, joined_live=self._cursor is None)
             poller = asyncio.create_task(self._poll_new_runs())
@@ -232,7 +229,16 @@ class ThreadStream:
             self._send_run_done(run_id, state)
             return
 
+        caught_up = False
         async for event_id, raw in broker.aiter():
+            if not caught_up:
+                caught_up = True
+                # Subscribed by now, so what Redis published between the replay above and the subscription is stored.
+                for stored_id, stored_raw in await broker.replay(None):
+                    if stored_id not in sent:
+                        sent.add(stored_id)
+                        if self._send(run_id, stored_id, stored_raw, state):
+                            return
             if event_id in sent:
                 if _unwrap(raw)[0] == "end":
                     return
@@ -240,8 +246,7 @@ class ThreadStream:
             sent.add(event_id)
             if self._send(run_id, event_id, raw, state):
                 return
-        # The Redis broker subscribes after the replay read above, and stops
-        # without yielding an end published in between; the buffer has it.
+        # Redis stops without yielding an end published before it subscribed; the buffer has it.
         for event_id, raw in await broker.replay(None):
             if event_id not in sent and self._send(run_id, event_id, raw, state):
                 return

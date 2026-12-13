@@ -243,7 +243,35 @@ class _SubscribesTooLate(RunBroker):
         yield
 
 
+class _MissesEventsBeforeSubscribing(RunBroker):
+    """A broker whose live tail delivers only the end, as Redis does after a late subscribe."""
+
+    async def aiter(self) -> AsyncIterator[tuple[str, Any]]:
+        while not any(payload[0] == "end" for _, payload in self._replay_buffer):
+            await asyncio.sleep(0.005)
+        yield self._replay_buffer[-1]
+
+
 class TestRunEnd:
+    async def test_events_published_before_subscribing_are_sent_before_the_end(self, manager: BrokerManager) -> None:
+        broker = _MissesEventsBeforeSubscribing("run-1")
+        manager._brokers["run-1"] = broker
+        await broker.put("run-1_event_1", ("metadata", {"run_id": "run-1", "attempt": 1}))
+        runs = _Runs(("run-1", "running", _T0))
+        reader = _Reader(_stream(runs, ["run_modes"], cursor=0))
+        try:
+            start = await reader.next()
+            await broker.put("run-1_event_2", ("values", {"step": 1}))
+            await broker.put("run-1_event_3", ("end", {"status": "success"}))
+            values = await reader.next()
+            done = await reader.next()
+        finally:
+            await reader.close()
+
+        assert start["event"] == "metadata"
+        assert (values["event"], values["id"]) == ("values", str(_BASE0 + 2 * 16))
+        assert done["data"] == {"status": "run_done", "run_id": "run-1"}
+
     async def test_end_published_between_replay_and_subscribe_is_still_sent(self, manager: BrokerManager) -> None:
         broker = _SubscribesTooLate("run-1")
         manager._brokers["run-1"] = broker

@@ -8,9 +8,6 @@ EXTRACT_ROOTS: tuple[str, ...] = ("values", "metadata", "interrupts")
 
 _ROOT_RE = re.compile(r"[A-Za-z_]\w*")
 _SEGMENT_RE = re.compile(r"\.([^.\[\]]+)|\[(-?\d+)\]")
-# Digits and dashes too: interrupts are keyed by task ids, which are UUIDs.
-_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
-
 PathSegment = str | int
 
 
@@ -30,10 +27,6 @@ def parse_extract_path(path: str) -> tuple[str, list[PathSegment]]:
         key, index = match.groups()
         if index is not None:
             segments.append(int(index))
-        elif key.startswith("_"):
-            raise ValueError(f"extract path {path!r} reads key {key!r}; keys starting with '_' are not allowed")
-        elif not _KEY_RE.fullmatch(key):
-            raise ValueError(f"extract path {path!r} has key {key!r}; keys may hold letters, digits, '_' and '-'")
         else:
             segments.append(key)
         pos = match.end()
@@ -49,6 +42,9 @@ def resolve_extract_path(sources: Mapping[str, Any], path: str) -> Any:
             if not isinstance(current, list) or not -len(current) <= segment < len(current):
                 return None
             current = current[segment]
+        # Keys starting with `_` never resolve; reading them as missing keeps one rule for unreachable keys.
+        elif segment.startswith("_"):
+            return None
         elif isinstance(current, Mapping) and segment in current:
             current = current[segment]
         else:

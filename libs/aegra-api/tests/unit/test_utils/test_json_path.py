@@ -46,15 +46,9 @@ class TestParseExtractPath:
         with pytest.raises(ValueError, match="malformed"):
             parse_extract_path(path)
 
-    @pytest.mark.parametrize("path", ["values._private", "values.__class__", "metadata.a._b", "interrupts._x[0]"])
-    def test_rejects_keys_starting_with_underscore(self, path: str) -> None:
-        with pytest.raises(ValueError, match="keys starting with '_' are not allowed"):
-            parse_extract_path(path)
-
-    @pytest.mark.parametrize("path", ["values.a b", "values.a$b", "values.é"])
-    def test_rejects_keys_with_other_characters(self, path: str) -> None:
-        with pytest.raises(ValueError, match="keys may hold letters, digits"):
-            parse_extract_path(path)
+    @pytest.mark.parametrize(("path", "key"), [("values.a b", "a b"), ("values.a$b", "a$b"), ("values.é", "é")])
+    def test_accepts_keys_with_any_character_but_dot_and_brackets(self, path: str, key: str) -> None:
+        assert parse_extract_path(path) == ("values", [key])
 
 
 class TestResolveExtractPath:
@@ -90,6 +84,16 @@ class TestResolveExtractPath:
     )
     def test_returns_none_when_the_path_does_not_resolve(self, path: str) -> None:
         assert resolve_extract_path(_SOURCES, path) is None
+
+    @pytest.mark.parametrize("path", ["values._private", "values.__class__", "values.nested._deep", "interrupts._x[0]"])
+    def test_keys_starting_with_underscore_never_resolve(self, path: str) -> None:
+        sources = {"values": {"_private": 1, "__class__": 2, "nested": {"_deep": 3}}, "interrupts": {"_x": [4]}}
+
+        assert resolve_extract_path(sources, path) is None
+
+    def test_reads_keys_with_spaces_and_non_ascii(self) -> None:
+        assert resolve_extract_path({"metadata": {"my key": 1, "é": 2}}, "metadata.my key") == 1
+        assert resolve_extract_path({"metadata": {"my key": 1, "é": 2}}, "metadata.é") == 2
 
     def test_returns_none_when_the_root_is_null(self) -> None:
         assert resolve_extract_path({"values": None}, "values.messages[-1]") is None

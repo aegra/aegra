@@ -31,9 +31,11 @@ class TestSelect:
         with pytest.raises(ValidationError, match="Input should be 'thread_id'"):
             ThreadSearchRequest(select=["thread_id", field])
 
-    def test_rejects_an_empty_select(self) -> None:
-        with pytest.raises(ValidationError, match="at least 1 item"):
-            ThreadSearchRequest(select=[])
+    def test_empty_select_returns_every_field(self) -> None:
+        assert ThreadSearchRequest(select=[]).select is None
+
+    def test_empty_ids_filter_nothing(self) -> None:
+        assert ThreadSearchRequest(ids=[]).ids is None
 
     def test_select_fields_are_every_thread_field_but_the_owner(self) -> None:
         assert set(get_args(ThreadSelectField)) == set(Thread.model_fields) - {"user_id"}
@@ -78,9 +80,8 @@ class TestExtract:
         with pytest.raises(ValidationError, match="must start with one of"):
             ThreadSearchRequest(extract={"a": path})
 
-    def test_rejects_private_keys(self) -> None:
-        with pytest.raises(ValidationError, match="keys starting with '_'"):
-            ThreadSearchRequest(extract={"a": "values.__dict__"})
+    def test_accepts_private_keys_which_read_as_null(self) -> None:
+        assert ThreadSearchRequest(extract={"a": "values.__dict__"}).extract == {"a": "values.__dict__"}
 
     def test_rejects_a_non_string_path(self) -> None:
         with pytest.raises(ValidationError):

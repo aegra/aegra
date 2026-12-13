@@ -177,11 +177,10 @@ class ThreadSearchRequest(BaseModel):
     values: dict[str, Any] | None = Field(
         None, description="State values filter: threads whose latest values contain these key-value pairs."
     )
-    ids: list[str] | None = Field(None, description="Only threads with these IDs.")
+    ids: list[str] | None = Field(None, description="Only threads with these IDs. An empty list filters nothing.")
     select: list[ThreadSelectField] | None = Field(
         None,
-        min_length=1,
-        description="Thread fields to return. Omit to return every field.",
+        description="Thread fields to return. Omit, or send an empty list, to return every field.",
     )
     extract: dict[str, str] | None = Field(
         None,
@@ -231,7 +230,12 @@ class ThreadSearchRequest(BaseModel):
     def dedupe_select(
         cls: type["ThreadSearchRequest"], v: list[ThreadSelectField] | None
     ) -> list[ThreadSelectField] | None:
-        return list(dict.fromkeys(v)) if v is not None else None
+        return list(dict.fromkeys(v)) if v else None
+
+    @field_validator("ids")
+    @classmethod
+    def empty_ids_filter_nothing(cls: type["ThreadSearchRequest"], v: list[str] | None) -> list[str] | None:
+        return v or None
 
     @field_validator("extract")
     @classmethod

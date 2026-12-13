@@ -1749,14 +1749,33 @@ class TestSearchSelectAndExtract:
         assert resp.status_code == 200
         assert "thread.values_json @>" in _sql(statements[0])
 
-    def test_empty_ids_list_matches_no_thread(self) -> None:
+    def test_empty_select_returns_the_full_thread(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": []})
+
+        assert resp.status_code == 200
+        body = resp.json()[0]
+        assert body["thread_id"] == "cached-thread"
+        assert body["values"]["messages"][-1]["content"] == "done"
+        assert body["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_extract_of_a_private_key_reads_null(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": ["thread_id"], "extract": {"a": "values.__class__"}})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "cached-thread", "extracted": {"a": None}}]
+
+    def test_empty_ids_list_filters_nothing(self) -> None:
         statements: list[Any] = []
         client = _search_client([], statements)
 
         resp = client.post("/threads/search", json={"ids": []})
 
         assert resp.status_code == 200
-        assert "thread.thread_id IN" in _sql(statements[0])
+        assert "thread.thread_id IN" not in _sql(statements[0])
 
     def test_select_keeps_sort_and_pagination(self) -> None:
         statements: list[Any] = []
@@ -1794,12 +1813,10 @@ class TestSearchSelectAndExtract:
         ("body", "message"),
         [
             ({"select": ["thread_id", "nope"]}, "Input should be"),
-            ({"select": []}, "at least 1 item"),
             ({"extract": {f"a{i}": "values.a" for i in range(11)}}, "at most 10 paths"),
             ({"extract": {"bad-alias": "values.a"}}, "must match"),
             ({"extract": {"status": "values.a"}}, "is a thread field name"),
             ({"extract": {"a": "config.configurable.thread_id"}}, "must start with one of"),
-            ({"extract": {"a": "values._secret"}}, "keys starting with '_'"),
             ({"extract": {"a": "values.messages[-1"}}, "malformed"),
             ({"values": "done"}, "valid dictionary"),
         ],

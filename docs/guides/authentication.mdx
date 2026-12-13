@@ -247,7 +247,7 @@ gives.
 Routes with a thread ID in the URL apply the `threads.update` filter to stored
 thread metadata and return `404` when the thread does not match. To add metadata
 to `PATCH /threads/{id}`, modify `value["metadata"]` in the handler. Bulk run
-cancellation at `POST /runs/cancel` only uses the handler’s allow or deny decision.
+cancellation at `POST /runs/cancel` only uses the handler's allow or deny decision.
 Return `False` to block an update.
 
 Thread responses from search, get and update (and a create with

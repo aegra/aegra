@@ -486,14 +486,16 @@ class CronService:
         # claims. This avoids racing UPDATE ... RETURNING which has no LIMIT.
         select_stmt = (
             select(CronORM.cron_id)
+            .join(AssistantORM, AssistantORM.assistant_id == CronORM.assistant_id)
             .where(
+                AssistantORM.graph_id.in_(self._get_available_graphs().keys()),
                 CronORM.enabled.is_(True),
                 CronORM.next_run_date <= now,
                 (CronORM.claimed_until.is_(None)) | (CronORM.claimed_until <= now),
             )
             .order_by(CronORM.next_run_date.asc())
             .limit(batch)
-            .with_for_update(skip_locked=True)
+            .with_for_update(of=CronORM, skip_locked=True)
         )
         ids_result = await self.session.execute(select_stmt)
         cron_ids = [row[0] for row in ids_result.all()]

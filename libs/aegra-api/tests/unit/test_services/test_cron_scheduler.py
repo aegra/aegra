@@ -12,6 +12,7 @@ import pytest
 from fastapi import HTTPException
 
 from aegra_api.services.cron_scheduler import CronScheduler, _build_run_create
+from aegra_api.services.langgraph_service import get_langgraph_service
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -132,7 +133,7 @@ class TestSchedulerTick:
 
             result = await scheduler._find_due_crons(mock_session, datetime(2025, 6, 1, 12, 0, 0, tzinfo=UTC))
 
-        mock_service_cls.assert_called_once_with(mock_session)
+        mock_service_cls.assert_called_once_with(mock_session, get_langgraph_service())
         mock_service.get_due_crons.assert_awaited_once()
         assert result == due_crons
 

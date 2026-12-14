@@ -433,34 +433,32 @@ class TestRedisRunBroker:
         assert script.await_count == 1
         assert not attempt.lost
 
-    async def test_too_many_stalled_checks_drop_events_without_taking_a_connection(self) -> None:
-        manager = RedisBrokerManager()
+    async def test_concurrent_checks_reserve_capacity_until_cancelled_queries_exit(self) -> None:
         client = MagicMock()
         client.register_script.return_value = AsyncMock(return_value="open")
+        release = asyncio.Event()
+        pool = self._stalled_pool(release)
 
-        async def stalled_check() -> bool:
-            await asyncio.Event().wait()
-            return False
+        async def publish(run_id: str) -> None:
+            await manager.publish(
+                run_id, ("messages", "t"), attempt=RunAttempt(run_id, "worker"), thread_id="thread", user_id="owner"
+            )
 
-        stalled = [asyncio.create_task(stalled_check()) for _ in range(2)]
-        manager._abandoned_checks.update(stalled)
-        pool = MagicMock()
-
-        try:
-            with (
-                patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
-                patch("aegra_api.services.redis_broker.db_manager.lg_pool", pool),
-                patch("aegra_api.services.redis_broker.settings.pool.LANGGRAPH_MAX_POOL_SIZE", 8),
-            ):
-                await manager.publish(
-                    "run", ("messages", "t"), attempt=RunAttempt("run", "worker"), thread_id="thread", user_id="owner"
-                )
-        finally:
-            for task in stalled:
-                task.cancel()
-            await asyncio.gather(*stalled, return_exceptions=True)
-
-        pool.connection.assert_not_called()
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
+            patch("aegra_api.services.redis_broker.db_manager.lg_pool", pool),
+            patch("aegra_api.services.redis_broker.settings.pool.LANGGRAPH_MAX_POOL_SIZE", 8),
+            patch("aegra_api.services.redis_broker._PUBLICATION_TIMEOUT_SECONDS", 0.05),
+        ):
+            manager = RedisBrokerManager()
+            try:
+                await asyncio.gather(*(publish(str(i)) for i in range(8)))
+                assert pool.connection.call_count == 2
+                await publish("later")
+                assert pool.connection.call_count == 2
+            finally:
+                release.set()
+                await asyncio.gather(*manager._abandoned_checks, return_exceptions=True)
 
     async def test_publication_deadline_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         manager = RedisBrokerManager()

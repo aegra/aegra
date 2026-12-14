@@ -1,5 +1,7 @@
 """Best-effort notifications for the actor that committed the terminal run state."""
 
+import asyncio
+
 import structlog
 from redis import RedisError
 
@@ -33,6 +35,7 @@ async def notify_run_completed(run_id: str, status: str, *, error_type: str | No
 # ------------------------------------------------------------------
 
 _DONE_KEY_TTL_SECONDS = 3600
+_DONE_KEY_TIMEOUT_SECONDS = 5.0
 
 
 async def _signal_run_done(run_id: str) -> None:
@@ -49,6 +52,7 @@ async def _signal_run_done(run_id: str) -> None:
         return
     try:
         done_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}done:{run_id}"
-        await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
+        async with asyncio.timeout(_DONE_KEY_TIMEOUT_SECONDS):
+            await client.set(done_key, "1", ex=_DONE_KEY_TTL_SECONDS)
     except (RedisError, OSError) as exc:
         logger.debug("Redis done-key set failed", run_id=run_id, error_type=type(exc).__name__)

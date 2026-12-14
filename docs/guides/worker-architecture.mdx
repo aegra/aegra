@@ -249,7 +249,8 @@ An earlier write can finish before recovery, but a revoked attempt cannot write 
 The reaper skips locked rows, so PostgreSQL limits idle transactions to the lease duration or the database's shorter enabled limit.
 
 Static graphs and factories must support `copy(update=...)` and use the checkpointer Aegra installs on the copy.
-Before executing a node, workers reject graphs that override saver selection and LangGraph versions missing the required hooks.
+Before executing a node, workers reject root graphs that override saver selection and LangGraph versions missing the required hooks.
+Custom nested graphs that select their own saver can bypass the worker checkpointer.
 Recovery can repeat a step, so make external effects such as tool calls and Store writes idempotent.
 
 ### Streams during takeover
@@ -262,8 +263,10 @@ Once the replacement publishes or the stream closes, Redis rejects delayed write
 Publication has a five-second deadline including the wait for a connection from the shared LangGraph pool.
 If Aegra cannot verify the claim, it logs a warning and skips the event in both live delivery and replay.
 A claim check still waiting at the deadline finishes in the background, so a stalled database connection cannot hold the graph.
-While such checks hold a quarter of `LANGGRAPH_MAX_POOL_SIZE`, Aegra skips events without checking, to keep connections for checkpoints.
+To leave connections for checkpoints, Aegra limits concurrent claim checks to a quarter of `LANGGRAPH_MAX_POOL_SIZE` (at least one).
+Waiting for a slot counts toward the publication deadline, and cancelled checks keep their slots until they release their connections.
 If Redis does not confirm the terminal event, Aegra retries it in the background for 10 minutes so readers on other instances still see the end.
+The terminal writer waits up to five seconds to set the Redis completion key.
 If Redis is unavailable, check the persisted run status for completion.
 Stream ordering depends on Redis retaining acknowledged writes across failover.
 
@@ -271,6 +274,7 @@ Stream ordering depends on Redis retaining acknowledged writes across failover.
 
 On SIGTERM (rolling deploy, pod reschedule, node drain) the executor waits up to `WORKER_DRAIN_TIMEOUT` (default 30s) for in-flight runs to finish. Runs still executing when the window closes are **handed back to the queue**, not finalized: the run is reset to `pending` with its lease cleared and re-enqueued, so another instance resumes it from the last checkpoint — the same guarantee the crash path provides. Clients streaming the run stay connected and pick up events from the resuming worker.
 
+- When the drain window closes, the worker cancels outstanding notifications for completed runs without requeuing them.
 - The drain hands back only claims the worker still owns and unclaimed work that remains pending.
   An interruption already committed by a user cancellation stays terminal.
 - If Redis is unreachable during the hand-off, the rows are already `pending` and unclaimed, so a surviving instance's reaper re-enqueues them after `STUCK_PENDING_THRESHOLD_SECONDS`.

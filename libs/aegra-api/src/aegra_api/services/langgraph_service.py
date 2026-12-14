@@ -91,10 +91,19 @@ def _module_name_for(graph_id: str) -> str:
 
 
 def _copy_config_value(value: Any, memo: dict[int, Any]) -> Any:
+    if id(value) in memo:
+        return memo[id(value)]
     if isinstance(value, dict):
-        return {key: _copy_config_value(item, memo) for key, item in value.items()}
+        mapping: dict[Any, Any] = {}
+        memo[id(value)] = mapping
+        for key, item in value.items():
+            mapping[key] = _copy_config_value(item, memo)
+        return mapping
     if isinstance(value, list):
-        return [_copy_config_value(item, memo) for item in value]
+        items: list[Any] = []
+        memo[id(value)] = items
+        items.extend(_copy_config_value(item, memo) for item in value)
+        return items
     if isinstance(value, BaseCallbackManager):
         return copy.deepcopy(value, memo)
     # Runs merge into config containers, not into the objects they hold, and locks or clients cannot be copied.

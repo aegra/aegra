@@ -1292,13 +1292,15 @@ class TestStopRequeuesDrainedRuns:
             await asyncio.Event().wait()
 
         hung_task = asyncio.create_task(_hang())
+        notifying = asyncio.create_task(_hang())
         await asyncio.sleep(0)  # let it start
 
         executor = WorkerExecutor()
         # Mapped at creation, deliberately absent from active_runs: a task
         # cancelled before it runs must still reach the requeue.
         attempt = RunAttempt("run-hung", "worker")
-        executor._job_tasks = {hung_task: attempt}
+        completed = RunAttempt("run-finished", "worker", completed=True)
+        executor._job_tasks = {hung_task: attempt, notifying: completed}
 
         seen_in_flag_set: list[bool] = []
 
@@ -1311,10 +1313,13 @@ class TestStopRequeuesDrainedRuns:
             patch(f"{MODULE}.settings") as mock_settings,
         ):
             mock_settings.worker.WORKER_DRAIN_TIMEOUT = 0.05
-            await executor.stop()
+            async with asyncio.timeout(1):
+                await executor.stop()
 
         mock_requeue.assert_called_once()
         assert hung_task.cancelled()
+        assert notifying.cancelled()
+        assert not completed.draining
         # The flag was set before the cancel reached the task
         assert seen_in_flag_set == [True]
 

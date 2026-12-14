@@ -364,6 +364,20 @@ class TestSignalRunDone:
         assert call_args.args[1] == "1"
 
     @pytest.mark.asyncio
+    async def test_stalled_done_key_does_not_block_completion(self) -> None:
+        async def stalled_set(*args: object, **kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        with (
+            patch("aegra_api.services.run_completion.redis_manager.get_client") as get_client,
+            patch("aegra_api.services.run_completion._DONE_KEY_TIMEOUT_SECONDS", 0.01),
+        ):
+            get_client.return_value.set = AsyncMock(side_effect=stalled_set)
+            async with asyncio.timeout(1):
+                await _signal_run_done("run-1")
+            get_client.return_value.set.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_uses_configured_channel_prefix(self) -> None:
         """Regression: done-key must derive from REDIS_CHANNEL_PREFIX, not a hardcoded string."""
         mock_client = AsyncMock()

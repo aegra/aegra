@@ -148,7 +148,9 @@ class TestFinalizeRun:
         assert finalized is True
         statement = session.execute.await_args.args[0]
         compiled = statement.compile()
-        assert "runs.user_id" in str(compiled)
+        locking_read, update = str(compiled).split("FOR UPDATE")
+        assert "runs.user_id" in locking_read
+        assert "runs.user_id" in update
         assert "user-1" in compiled.params.values()
         mock_set_thread.assert_awaited_once_with(session, ["thread-1"], "idle", user_id="user-1")
         session.commit.assert_awaited_once()

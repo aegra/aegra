@@ -354,6 +354,7 @@ class RedisBrokerManager(BaseBrokerManager):
         self._listener_task: asyncio.Task[None] | None = None
         self._running: bool = False
         self._reseal_tasks: set[asyncio.Task[None]] = set()
+        self._check_slots = asyncio.Semaphore(max(1, settings.pool.LANGGRAPH_MAX_POOL_SIZE // 4))
         self._abandoned_checks: set[asyncio.Task[bool]] = set()
 
     def _make_broker(self, run_id: str) -> RedisRunBroker:
@@ -385,7 +386,8 @@ class RedisBrokerManager(BaseBrokerManager):
                 logger.warning("Cannot verify stream ownership without PostgreSQL", run_id=run_id)
                 return False
             try:
-                async with pool.connection() as conn:
+                # Hold the slot until PostgreSQL releases the connection, even if publication times out.
+                async with self._check_slots, pool.connection() as conn:
                     cursor = await conn.execute(
                         "SELECT 1 FROM runs WHERE run_id=%s AND claimed_by=%s AND thread_id=%s "
                         "AND user_id=%s AND status='running'",
@@ -401,10 +403,6 @@ class RedisBrokerManager(BaseBrokerManager):
             return not attempt.lost and not attempt.draining
 
         async def authorize() -> bool:
-            # Each abandoned check can hold a pool connection; keep most of the pool for checkpoints.
-            if len(self._abandoned_checks) >= max(1, settings.pool.LANGGRAPH_MAX_POOL_SIZE // 4):
-                logger.warning("Stalled ownership checks hold too many connections; dropping event", run_id=run_id)
-                return False
             check = asyncio.create_task(verify())
             try:
                 return await asyncio.shield(check)

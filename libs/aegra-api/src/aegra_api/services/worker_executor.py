@@ -173,9 +173,8 @@ class WorkerExecutor(BaseExecutor):
                 # plain crash would recover (#474).
                 for task in pending:
                     attempt = self._job_tasks[task]
-                    if attempt.completed:
-                        continue
-                    if not attempt.cancelled and not attempt.lost:
+                    # Completed runs can stop sending notifications but must never be requeued.
+                    if not attempt.completed and not attempt.cancelled and not attempt.lost:
                         attempt.draining = True
                         drained.append(attempt)
                     task.cancel()

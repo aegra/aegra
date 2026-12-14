@@ -730,6 +730,16 @@ def test_copy_graph_config_copies_callback_manager_but_shares_its_handlers() -> 
     assert manager.tags == ["a"]
 
 
+def test_copy_graph_config_keeps_cycles_and_shared_containers_in_the_copy() -> None:
+    deps: dict[str, Any] = {}
+    deps["cycle"] = [deps]
+    copied = _copy_graph_config({"configurable": {"a": deps, "b": deps}})
+    assert copied is not None
+    config = copied["configurable"]
+    assert config["a"] is not deps
+    assert config["a"]["cycle"][0] is config["a"] is config["b"]
+
+
 def test_copy_graph_config_isolates_containers_but_shares_values_deepcopy_cannot_copy() -> None:
     lock = threading.Lock()
     config: RunnableConfig = {"metadata": {"team": "a"}, "tags": ["x"], "configurable": {"lock": lock}}

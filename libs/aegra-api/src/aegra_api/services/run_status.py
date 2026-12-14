@@ -42,9 +42,14 @@ def _active_claim(attempt: RunAttempt | None) -> ColumnElement[bool]:
     )
 
 
-def _displaced_claim(run_id: str) -> CTE:
+def _displaced_claim(run_id: str, user_id: str) -> CTE:
     # RETURNING shows the cleared claim; locking the row first reads the claim this update displaces.
-    return select(RunORM.run_id, RunORM.claimed_by).where(RunORM.run_id == run_id).with_for_update().cte("displaced")
+    return (
+        select(RunORM.run_id, RunORM.claimed_by)
+        .where(RunORM.run_id == run_id, RunORM.user_id == user_id)
+        .with_for_update()
+        .cte("displaced")
+    )
 
 
 async def start_run(run_id: str, *, user_id: str, attempt: RunAttempt | None = None) -> bool:
@@ -182,7 +187,7 @@ async def interrupt_unowned_run(
     the broker, and guarded finalization rejects any late worker write.
     """
     now = datetime.now(UTC)
-    displaced = _displaced_claim(run_id)
+    displaced = _displaced_claim(run_id, user_id)
     result = cast(
         CursorResult,
         await session.execute(
@@ -256,7 +261,7 @@ async def finalize_run(
         run_values["error_message"] = error
 
     async with maker() as session:
-        displaced = _displaced_claim(run_id)
+        displaced = _displaced_claim(run_id, user_id)
         result = await session.execute(
             update(RunORM)
             .where(

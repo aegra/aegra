@@ -227,6 +227,7 @@ Configure authentication and authorization.
 |-------|------|---------|-------------|
 | `path` | `string` | — | Import path to your auth handler (`./file.py:variable`) |
 | `disable_studio_auth` | `bool` | `false` | Disable auth for LangGraph Studio connections |
+| `assistant_access` | `string` | `owner` | `owner`: an assistant is read and run by its owner, and the assistants Aegra creates by everyone; handlers can only narrow that. `handler`: whoever your `assistants.read` and `assistants.search` handlers admit. Updates and deletes stay with the owner in both modes. See [sharing assistants](/guides/authentication#sharing-assistants) |
 
 The `path` supports multiple formats:
 - `./auth.py:auth` — Load from a file relative to the config

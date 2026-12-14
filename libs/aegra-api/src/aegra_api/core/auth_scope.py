@@ -1,14 +1,18 @@
-"""Apply a handler's returned filter on routes that reach a thread by id without querying it."""
+"""Scope queries the way auth decides: a handler's filter on threads, and who may read an assistant."""
 
 from __future__ import annotations
 
+from functools import cache
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import Select, select
+from sqlalchemy import ColumnElement, Select, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.config import AssistantAccess, load_auth_config
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_filters import build_metadata_filter
+from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import get_session_maker
 from aegra_api.models.auth import User
@@ -38,3 +42,17 @@ async def ensure_thread_visible(
     )
     if await scalar_in_session(stmt, session) is None:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
+
+
+@cache
+def get_assistant_access() -> AssistantAccess:
+    """The configured ``auth.assistant_access``; read once, since every assistant query consults it."""
+    auth_config = load_auth_config()
+    return auth_config.get("assistant_access", "owner") if auth_config else "owner"
+
+
+def assistant_read_scope(identity: str) -> ColumnElement[bool]:
+    """The owner predicate for assistant reads and run lookups, or none when the auth handler decides."""
+    if get_assistant_access() == "handler":
+        return true()
+    return or_(AssistantORM.user_id == identity, AssistantORM.user_id == SYSTEM_USER_ID)

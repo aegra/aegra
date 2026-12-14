@@ -11,7 +11,9 @@ from fastapi import HTTPException
 from langgraph_sdk import Auth
 from langgraph_sdk.auth.types import AuthContext as LangGraphAuthContext
 
+from aegra_api.config import ConfigError
 from aegra_api.core.auth_middleware import get_auth_instance
+from aegra_api.core.auth_scope import get_assistant_access
 from aegra_api.models.auth import User
 
 
@@ -208,6 +210,26 @@ def _get_handler(
         return handler
 
     return None
+
+
+def check_assistant_access() -> None:
+    """Refuse ``assistant_access: handler`` unless handlers decide assistants.read and assistants.search.
+
+    Without them every assistant, with its config, would be readable and runnable by every caller.
+
+    Raises:
+        ConfigError: No auth module is loaded, or no handler resolves for one of the two actions.
+    """
+    if get_assistant_access() != "handler":
+        return
+    auth = get_auth_instance()
+    if auth is None:
+        raise ConfigError("'auth.assistant_access' is 'handler' but no auth module is loaded; set 'auth.path'")
+    missing = [
+        f"assistants.{action}" for action in ("read", "search") if _get_handler(auth, "assistants", action) is None
+    ]
+    if missing:
+        raise ConfigError(f"'auth.assistant_access' is 'handler' but no handler covers {', '.join(missing)}")
 
 
 def build_auth_context(

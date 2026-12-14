@@ -26,9 +26,9 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_deps import get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
+from aegra_api.core.auth_scope import assistant_read_scope
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
 from aegra_api.core.orm import get_session
@@ -273,7 +273,7 @@ class AssistantService(Authenticated):
         raise HTTPException(409, f"Assistant '{assistant_id}' already exists")
 
     async def list_assistants(self) -> list[Assistant]:
-        """List user's assistants and system assistants.
+        """List the assistants the caller may read (see ``auth.assistant_access``).
 
         Listing dispatches the ``search`` action. A handler may scope results
         via a metadata containment filter. Unlike ``search_assistants``, this
@@ -282,9 +282,7 @@ class AssistantService(Authenticated):
         value: dict[str, Any] = {}
         filters = await self._dispatch("search", value)
 
-        stmt = select(AssistantORM).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
-        )
+        stmt = select(AssistantORM).where(assistant_read_scope(self.user.identity))
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
             stmt = stmt.where(auth_filter)
@@ -302,9 +300,7 @@ class AssistantService(Authenticated):
         value = request.model_dump()
         filters = await self._dispatch("search", value)
 
-        stmt = select(AssistantORM).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
-        )
+        stmt = select(AssistantORM).where(assistant_read_scope(self.user.identity))
 
         if request.name:
             stmt = stmt.where(AssistantORM.name.ilike(f"%{_escape_like(request.name)}%", escape="\\"))
@@ -340,10 +336,8 @@ class AssistantService(Authenticated):
         value = request.model_dump()
         filters = await self._dispatch("search", value)
 
-        # Include both user's assistants and system assistants (like search_assistants does)
-        stmt = select(func.count()).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
-        )
+        # Same scope as search_assistants, so the count matches what search returns
+        stmt = select(func.count()).select_from(AssistantORM).where(assistant_read_scope(self.user.identity))
 
         if request.name:
             stmt = stmt.where(AssistantORM.name.ilike(f"%{_escape_like(request.name)}%", escape="\\"))
@@ -375,7 +369,7 @@ class AssistantService(Authenticated):
 
         stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
+            assistant_read_scope(self.user.identity),
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
@@ -574,7 +568,7 @@ class AssistantService(Authenticated):
 
         stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
+            assistant_read_scope(self.user.identity),
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:

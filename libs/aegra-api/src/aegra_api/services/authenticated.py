@@ -3,7 +3,8 @@
 Putting dispatch on the service (not the route) means an endpoint cannot reach
 the database without authorizing first. `handle_event` is default-allow when no
 handler matches; the SQL-layer `user_id == user.identity` filter is the tenant
-boundary (GHSA-m98r-6667-4wq7).
+boundary (GHSA-m98r-6667-4wq7), except for assistant reads under
+`auth.assistant_access: "handler"`, where the handler is.
 """
 
 from __future__ import annotations

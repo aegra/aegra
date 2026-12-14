@@ -9,8 +9,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 import aegra_api.main as main_module
+from aegra_api import config as config_module
 from aegra_api.config import ConfigError
-from aegra_api.core import auth_middleware
+from aegra_api.core import auth_middleware, auth_scope
 from aegra_api.observability.base import get_observability_manager
 from aegra_api.services import run_preparation, webhook_policy
 
@@ -263,6 +264,36 @@ async def test_lifespan_fails_before_any_db_work_on_invalid_durability_default(
             mock_db_manager.initialize.assert_not_called()
     finally:
         run_preparation.get_default_durability.cache_clear()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_lifespan_refuses_handler_assistant_access_without_an_auth_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no handler to decide, handler mode would open every assistant to every caller, so the boot stops."""
+    importlib.reload(main_module)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(json.dumps({"graphs": {}, "auth": {"assistant_access": "handler"}}))
+    monkeypatch.setattr(config_module.settings.app, "AEGRA_CONFIG", None)
+    auth_middleware.get_auth_backend.cache_clear()
+    auth_scope.get_assistant_access.cache_clear()
+    try:
+        with (
+            patch("aegra_api.main.run_migrations_async", new_callable=AsyncMock) as mock_migrations,
+            patch("aegra_api.main.db_manager") as mock_db_manager,
+        ):
+            mock_db_manager.initialize = AsyncMock()
+
+            with pytest.raises(ConfigError, match="auth.assistant_access"):
+                async with main_module.lifespan(MagicMock()):
+                    pass
+
+            mock_migrations.assert_not_called()
+            mock_db_manager.initialize.assert_not_called()
+    finally:
+        auth_middleware.get_auth_backend.cache_clear()
+        auth_scope.get_assistant_access.cache_clear()
 
 
 def _recording(events: list[str], label: str, error: Exception | None = None) -> AsyncMock:

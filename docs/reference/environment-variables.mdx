@@ -195,11 +195,12 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `WORKER_QUEUE_KEY` | `aegra:jobs` | Redis job queue shared by replicas. Use a distinct key for each [independent deployment](/guides/worker-architecture#sharing-data-across-deployments). |
 | `WORKER_COUNT` | `3` | Number of worker loops per instance |
 | `N_JOBS_PER_WORKER` | `10` | Maximum concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Maximum execution time per run (seconds) |
 | `BG_JOB_MAX_RETRIES` | `3` | Maximum retry attempts before a crashed run is permanently failed |
-| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
+| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | Minimum age in seconds since run creation before the reaper can re-enqueue a pending run missing from the job queue |
 | `LEASE_DURATION_SECONDS` | `30` | Lease TTL before a crashed run is reclaimed |
 | `HEARTBEAT_INTERVAL_SECONDS` | `10` | How often workers extend their lease |
 | `REAPER_INTERVAL_SECONDS` | `15` | How often the reaper scans for expired leases |

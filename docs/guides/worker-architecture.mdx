@@ -88,7 +88,26 @@ flowchart TD
     style Backends fill:#1b2d1e,stroke:#27ae60,stroke-dasharray:5 5,color:#e0e0e0
 ```
 
-Each instance runs multiple worker loops (default 3), and each worker loop handles up to `N_JOBS_PER_WORKER` concurrent runs (default 10) via an asyncio semaphore. Total capacity per instance is `WORKER_COUNT` x `N_JOBS_PER_WORKER` — 30 concurrent runs by default. A job enqueued by Instance A can be picked up by Instance B — any worker can execute any run.
+Each instance runs multiple worker loops (default 3), and each worker loop handles up to `N_JOBS_PER_WORKER` concurrent runs (default 10) via an asyncio semaphore. Total capacity per instance is `WORKER_COUNT` x `N_JOBS_PER_WORKER` — 30 concurrent runs by default. A job enqueued by Instance A can be picked up by Instance B — replicas register the same graphs and share a queue.
+
+## Sharing data across deployments
+
+Independent deployments can share PostgreSQL tables and the same Redis database. Give each deployment its own worker queue and register each graph ID in only one deployment. For example, set `REDIS_BROKER_ENABLED=true` on both deployments and configure their replicas alike.
+
+| Deployment | Graph IDs in `aegra.json` | `WORKER_QUEUE_KEY` | `REDIS_CHANNEL_PREFIX` |
+|:-----------|:--------------------------|:-------------------|:-----------------------|
+| Billing | `invoice`, `refund` | `billing:jobs` | `aegra:run:` |
+| Research | `search` | `research:jobs` | `aegra:run:` |
+
+Submit new work to an API serving its graph. With a shared channel prefix, authorized clients can reconnect to retained run events or request cancellation through either API. Cancellation remains best effort. Replicas of a single deployment can keep the defaults.
+
+Workers use the saved `execution_params.graph_id` to claim, recover and hand off runs, including when polling PostgreSQL during Redis outages. Editing an assistant cannot redirect an existing run. If the saved ID is missing, null or a non-string value, the run fails. If the ID is a string, the run waits until a deployment registers that exact ID.
+
+During a rolling deployment, an older replica may dequeue a run for a newly added graph. It logs a warning and discards the queue entry. A replica serving the graph can restore a missing entry on its first reaper sweep after the run is `STUCK_PENDING_THRESHOLD_SECONDS` old (default 120 seconds from creation). Sweeps run every `REAPER_INTERVAL_SECONDS` (default 15 seconds). Recovery can take longer if replicas are unavailable or busy.
+
+- **Upgrade together.** Coordinate migrations and upgrade every instance before relying on graph filtering. Older versions can still claim another deployment’s runs and crons.
+- **Move a graph.** Stop serving it on the original deployment before registering the same ID on the destination. Pending runs, expired leases and schedules follow the ID. Keep the existing assistants and crons.
+- **Retire a graph.** Disable its crons and drain or cancel outstanding runs first. Reusing the ID for unrelated code can send it old work. Monitor pending runs, expired leases and overdue crons. They can wait indefinitely without an owner, and Aegra has no dedicated alert for this condition.
 
 ## Job lifecycle
 
@@ -312,9 +331,11 @@ All worker settings are configured via environment variables. See the [environme
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. Use `redis+sentinel://host:26379/<master>` for a Sentinel-managed HA Redis ([reference](/reference/environment-variables#sentinel)) |
 | `WORKER_COUNT` | `3` | Worker loops per instance |
 | `N_JOBS_PER_WORKER` | `10` | Concurrent runs per worker loop |
+| `WORKER_QUEUE_KEY` | `aegra:jobs` | Redis job queue shared by replicas of one deployment |
+| `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Shared prefix for events, replay and cancellation |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |
 | `BG_JOB_MAX_RETRIES` | `3` | Max retry attempts before a crashed run is permanently failed |
-| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
+| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | Minimum age in seconds since run creation before the reaper can re-enqueue a pending run missing from the job queue |
 | `LEASE_DURATION_SECONDS` | `30` | Lease TTL before reaper reclaims |
 | `HEARTBEAT_INTERVAL_SECONDS` | `10` | Lease extension frequency |
 | `REAPER_INTERVAL_SECONDS` | `15` | Expired lease scan frequency |

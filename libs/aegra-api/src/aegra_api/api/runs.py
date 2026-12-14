@@ -89,6 +89,21 @@ async def _request_run_interruption(
         await streaming_service.cancel_run(run_orm.run_id)
 
 
+async def _ensure_thread_usable(
+    session: AsyncSession, thread_id: str, request: RunCreate, user: User
+) -> ThreadORM | None:
+    """404 for another user's thread, and for a missing one when the run sets if_not_exists='reject'.
+
+    Returns the thread, or None when it is missing and ``_prepare_run`` will create it.
+    """
+    thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
+    if thread is None and request.if_not_exists != "reject":
+        return None
+    if thread is None or thread.user_id != user.identity:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    return thread
+
+
 @router.post("/threads/{thread_id}/runs", response_model=Run, responses={**NOT_FOUND, **CONFLICT})
 async def create_run(
     thread_id: str,
@@ -103,11 +118,9 @@ async def create_run(
     endpoint to follow progress. Provide either `input` or `command` (for
     human-in-the-loop resumption) but not both.
     """
-    existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-    if existing_thread and existing_thread.user_id != user.identity:
-        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=existing_thread is not None)
+    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
     _run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -136,13 +149,9 @@ async def create_and_stream_run(
     """
     maker = _get_session_maker()
     async with maker() as session:
-        existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-        if existing_thread and existing_thread.user_id != user.identity:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-        await _apply_create_run_auth(
-            user, thread_id, request, session=session, thread_exists=existing_thread is not None
-        )
+        await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
         run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -383,13 +392,9 @@ async def wait_for_run(
 
     # Session block: all pre-execution DB work (validate, create run, submit)
     async with maker() as session:
-        existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-        if existing_thread and existing_thread.user_id != user.identity:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-        await _apply_create_run_auth(
-            user, thread_id, request, session=session, thread_exists=existing_thread is not None
-        )
+        await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
         run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 

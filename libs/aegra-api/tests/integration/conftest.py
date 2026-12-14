@@ -21,12 +21,12 @@ async def db_maker(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[async_sessi
             conn = await engine.connect()
         except (OperationalError, OSError) as exc:
             pytest.skip(f"PostgreSQL test database is unavailable: {exc}")
-
-        async with aclosing(conn):
-            if not await conn.scalar(text("SELECT to_regclass('public.runs')")):
-                pytest.skip("Run Alembic migrations before this DB test")
-            maker = async_sessionmaker(conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
-            monkeypatch.setattr(orm, "async_session_maker", maker)
-            yield maker
+        else:
+            async with aclosing(conn):
+                if not await conn.scalar(text("SELECT to_regclass('public.runs')")):
+                    pytest.skip("Run Alembic migrations before this DB test")
+                maker = async_sessionmaker(conn, expire_on_commit=False, join_transaction_mode="create_savepoint")
+                monkeypatch.setattr(orm, "async_session_maker", maker)
+                yield maker
     finally:
         await engine.dispose()

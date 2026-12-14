@@ -2,12 +2,14 @@
 
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, mock_open, patch
 
 import pytest
 from langchain_core.callbacks import BaseCallbackHandler, CallbackManager
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.pregel import Pregel
@@ -726,6 +728,21 @@ def test_copy_graph_config_copies_callback_manager_but_shares_its_handlers() -> 
     assert copied_manager.inheritable_handlers[0] is inheritable
     copied_manager.add_tags(["b"])
     assert manager.tags == ["a"]
+
+
+def test_copy_graph_config_isolates_containers_but_shares_values_deepcopy_cannot_copy() -> None:
+    lock = threading.Lock()
+    config: RunnableConfig = {"metadata": {"team": "a"}, "tags": ["x"], "configurable": {"lock": lock}}
+
+    copied = _copy_graph_config(config)
+
+    assert copied is not None
+    assert copied["configurable"]["lock"] is lock
+    assert copied == config
+    copied["metadata"]["run_id"] = "run-1"
+    copied["tags"].append("y")
+    assert config["metadata"] == {"team": "a"}
+    assert config["tags"] == ["x"]
 
 
 class TestSetupDependencies:

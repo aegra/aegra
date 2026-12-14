@@ -628,6 +628,17 @@ class TestWorkerSettingsLeaseValidation:
         ws = WorkerSettings(_env_file=None)
         assert ws.LEASE_DURATION_SECONDS == 21
 
+    @pytest.mark.parametrize(("lease", "heartbeat"), [("0", "-1"), ("-5", "-10"), ("30", "0")])
+    def test_rejects_non_positive_lease_timing(
+        self, monkeypatch: pytest.MonkeyPatch, lease: str, heartbeat: str
+    ) -> None:
+        # These pass the ratio check, but an acquired lease would already be expired.
+        self._clear_worker_env(monkeypatch)
+        monkeypatch.setenv("LEASE_DURATION_SECONDS", lease)
+        monkeypatch.setenv("HEARTBEAT_INTERVAL_SECONDS", heartbeat)
+        with pytest.raises(ValueError, match="greater than 0"):
+            WorkerSettings(_env_file=None)
+
     def test_rejects_blocking_socket_timeout_not_outlasting_blpop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Read timeout == BLPOP block is the race that loses popped jobs."""
         self._clear_worker_env(monkeypatch)

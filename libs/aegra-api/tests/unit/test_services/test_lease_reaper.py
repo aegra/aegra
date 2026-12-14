@@ -65,8 +65,8 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 0}, "assistant-1", None),
-            ("run-2", "thread-2", "user-2", {"_retry_count": 1}, "assistant-1", None),
+            ("run-1", "thread-1", "user-1", {"_retry_count": 0}, "assistant-1", None, "claim-1"),
+            ("run-2", "thread-2", "user-2", {"_retry_count": 1}, "assistant-1", None, "claim-1"),
         ]
         updated_run_1 = MagicMock()
         updated_run_1.scalar_one_or_none.return_value = "run-1"
@@ -125,7 +125,7 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 1}, "assistant-1", None),
+            ("run-1", "thread-1", "user-1", {"_retry_count": 1}, "assistant-1", None, "claim-1"),
         ]
         unchanged = MagicMock()
         unchanged.scalar_one_or_none.return_value = None
@@ -534,12 +534,22 @@ class TestRecoverCrashedRunsWebhook:
 
     async def test_exhausted_run_reports_an_error(self) -> None:
         mock_report = await self._recover(
-            [("run-1", "thread-1", "user-1", _params_with_webhook(retry_count=1), "assistant-1", _CREATED_AT)]
+            [
+                (
+                    "run-1",
+                    "thread-1",
+                    "user-1",
+                    _params_with_webhook(retry_count=1),
+                    "assistant-1",
+                    _CREATED_AT,
+                    "claim-1",
+                )
+            ]
         )
 
         mock_report.assert_called_once()
         job, outcome = mock_report.call_args.args
-        assert mock_report.call_args.kwargs == {"run_id": "run-1"}
+        assert mock_report.call_args.kwargs == {"run_id": "run-1", "claim_id": "claim-1"}
         assert job.identity.run_id == "run-1"
         assert job.identity.thread_id == "thread-1"
         assert job.identity.assistant_id == "assistant-1"
@@ -553,14 +563,34 @@ class TestRecoverCrashedRunsWebhook:
 
     async def test_retried_run_is_not_reported(self) -> None:
         mock_report = await self._recover(
-            [("run-1", "thread-1", "user-1", _params_with_webhook(retry_count=0), "assistant-1", _CREATED_AT)]
+            [
+                (
+                    "run-1",
+                    "thread-1",
+                    "user-1",
+                    _params_with_webhook(retry_count=0),
+                    "assistant-1",
+                    _CREATED_AT,
+                    "claim-1",
+                )
+            ]
         )
 
         mock_report.assert_not_called()
 
     async def test_exhausted_run_without_webhook_is_not_reported(self) -> None:
         mock_report = await self._recover(
-            [("run-1", "thread-1", "user-1", _params_with_webhook(retry_count=1, webhook=None), "a-1", _CREATED_AT)]
+            [
+                (
+                    "run-1",
+                    "thread-1",
+                    "user-1",
+                    _params_with_webhook(retry_count=1, webhook=None),
+                    "a-1",
+                    _CREATED_AT,
+                    "claim-1",
+                )
+            ]
         )
 
         mock_report.assert_not_called()
@@ -568,6 +598,8 @@ class TestRecoverCrashedRunsWebhook:
     async def test_unreadable_params_skip_the_webhook_without_failing_recovery(self) -> None:
         params = {"behavior": {"webhook": "https://hooks.example.com/runs"}, "_retry_count": 1}
 
-        mock_report = await self._recover([("run-1", "thread-1", "user-1", params, "assistant-1", _CREATED_AT)])
+        mock_report = await self._recover(
+            [("run-1", "thread-1", "user-1", params, "assistant-1", _CREATED_AT, "claim-1")]
+        )
 
         mock_report.assert_not_called()

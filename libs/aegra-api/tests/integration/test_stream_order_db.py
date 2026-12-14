@@ -5,6 +5,7 @@ import json
 import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -176,10 +177,16 @@ async def test_authorized_token_cannot_follow_replacement(
     checked = asyncio.Event()
     release = asyncio.Event()
     fetch = psycopg.AsyncCursor.fetchone
+    # The ownership check runs in its own task, which inherits this context from the delayed publish.
+    holding = ContextVar("holding", default=False)
+
+    async def publish_held() -> None:
+        holding.set(True)
+        await stream.token(original, "old")
 
     async def hold_result(cursor: psycopg.AsyncCursor) -> Any:
         result = await fetch(cursor)
-        if asyncio.current_task() is delayed:
+        if holding.get():
             checked.set()
             await release.wait()
         elif first == "original" and checked.is_set():
@@ -193,7 +200,7 @@ async def test_authorized_token_cannot_follow_replacement(
         if warm:
             await stream.token(original, "early")
         monkeypatch.setattr(psycopg.AsyncCursor, "fetchone", hold_result)
-        delayed = asyncio.create_task(stream.token(original, "old"))
+        delayed = asyncio.create_task(publish_held())
         await checked.wait()
         await stream.revoke()
         if first in ("original", "replacement"):

@@ -12,7 +12,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import structlog
-from sqlalchemy import ColumnElement, CursorResult, and_, exists, or_, select, update
+from sqlalchemy import CTE, ColumnElement, CursorResult, and_, exists, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,6 +40,11 @@ def _active_claim(attempt: RunAttempt | None) -> ColumnElement[bool]:
         RunORM.status == "running",
         RunORM.claimed_by == attempt.claim_id,
     )
+
+
+def _displaced_claim(run_id: str) -> CTE:
+    # RETURNING shows the cleared claim; locking the row first reads the claim this update displaces.
+    return select(RunORM.run_id, RunORM.claimed_by).where(RunORM.run_id == run_id).with_for_update().cte("displaced")
 
 
 async def start_run(run_id: str, *, user_id: str, attempt: RunAttempt | None = None) -> bool:
@@ -177,12 +182,13 @@ async def interrupt_unowned_run(
     the broker, and guarded finalization rejects any late worker write.
     """
     now = datetime.now(UTC)
+    displaced = _displaced_claim(run_id)
     result = cast(
         CursorResult,
         await session.execute(
             update(RunORM)
             .where(
-                RunORM.run_id == run_id,
+                RunORM.run_id == displaced.c.run_id,
                 RunORM.thread_id == thread_id,
                 RunORM.user_id == user_id,
                 RunORM.status.in_(ACTIVE_RUN_STATES),
@@ -197,15 +203,16 @@ async def interrupt_unowned_run(
                 lease_expires_at=None,
                 updated_at=now,
             )
-            .returning(RunORM.run_id)
+            .returning(RunORM.run_id, displaced.c.claimed_by)
         ),
     )
-    if result.scalar_one_or_none() is None:
+    row = result.one_or_none()
+    if row is None:
         return False
 
     await set_thread_status_if_no_active_runs(session, [thread_id], "idle", user_id=user_id)
     await session.commit()
-    report_run(webhook_job, RunOutcome(status="interrupted"), run_id=run_id)
+    report_run(webhook_job, RunOutcome(status="interrupted"), run_id=run_id, claim_id=row.claimed_by)
     logger.info("Interrupted unowned run", run_id=run_id, thread_id=thread_id)
     return True
 
@@ -249,18 +256,20 @@ async def finalize_run(
         run_values["error_message"] = error
 
     async with maker() as session:
+        displaced = _displaced_claim(run_id)
         result = await session.execute(
             update(RunORM)
             .where(
-                RunORM.run_id == run_id,
+                RunORM.run_id == displaced.c.run_id,
                 RunORM.user_id == user_id,
                 RunORM.thread_id == thread_id,
                 _active_claim(attempt),
             )
             .values(**run_values)
-            .returning(RunORM.run_id)
+            .returning(RunORM.run_id, displaced.c.claimed_by)
         )
-        if result.scalar_one_or_none() is None:
+        row = result.one_or_none()
+        if row is None:
             await session.rollback()
             if attempt is not None:
                 attempt.lose_claim()
@@ -282,7 +291,8 @@ async def finalize_run(
             await finish_before_cancel(asyncio.create_task(session.commit()))
             attempt.completed = True
         webhook_error = {"error": error_type, "message": error} if error is not None else None
-        report_run(webhook_job, RunOutcome(status=validated_run, error=webhook_error), run_id=run_id, attempt=attempt)
+        outcome = RunOutcome(status=validated_run, error=webhook_error)
+        report_run(webhook_job, outcome, run_id=run_id, claim_id=row.claimed_by)
 
     logger.info("Finalized run", run_id=run_id, status=validated_run, thread_status=validated_thread)
     return True

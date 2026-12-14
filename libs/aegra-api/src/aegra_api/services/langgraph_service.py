@@ -90,17 +90,27 @@ def _module_name_for(graph_id: str) -> str:
     return f"aegra_graphs.{safe_id}"
 
 
+def _copy_config_value(value: Any, memo: dict[int, Any]) -> Any:
+    if isinstance(value, dict):
+        return {key: _copy_config_value(item, memo) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_config_value(item, memo) for item in value]
+    if isinstance(value, BaseCallbackManager):
+        return copy.deepcopy(value, memo)
+    # Runs merge into config containers, not into the objects they hold, and locks or clients cannot be copied.
+    return value
+
+
 def _copy_graph_config(config: RunnableConfig | None) -> RunnableConfig | None:
-    """Deep-copy a graph's config but keep its callback handlers shared."""
+    """Copy a graph's config containers and callback managers, sharing every other value."""
     if not config:
         return config
     callbacks = config.get("callbacks")
-    if isinstance(callbacks, BaseCallbackManager):
-        handlers = [*callbacks.handlers, *callbacks.inheritable_handlers]
-    else:
-        handlers = callbacks if isinstance(callbacks, list) else [] if callbacks is None else [callbacks]
+    handlers = (
+        [*callbacks.handlers, *callbacks.inheritable_handlers] if isinstance(callbacks, BaseCallbackManager) else []
+    )
     # Handlers like Langfuse's hold clients deepcopy cannot rebuild; pre-seeding the memo reuses them as-is.
-    return copy.deepcopy(config, memo={id(handler): handler for handler in handlers})
+    return cast(RunnableConfig, _copy_config_value(config, {id(handler): handler for handler in handlers}))
 
 
 def _bind_persistence(

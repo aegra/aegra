@@ -126,7 +126,39 @@ class TestRedisRunBroker:
         client.register_script.return_value = AsyncMock(side_effect=RedisConnectionError("offline"))
         with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client):
             await manager.finish("run", "success")
-        assert manager.get_or_create_broker("run").is_finished()
+            assert manager.get_or_create_broker("run").is_finished()
+            assert len(manager._reseal_tasks) == 1
+            await manager.stop()
+        assert not manager._reseal_tasks
+
+    async def test_unconfirmed_seal_is_retried_until_redis_accepts_it(self) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock()
+        offline = RedisConnectionError("offline")
+        script = AsyncMock(side_effect=[offline, offline, offline, 1])
+        client.register_script.return_value = script
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
+            patch("aegra_api.services.redis_broker._backoff_delay", return_value=0),
+        ):
+            await manager.finish("run", "success", error={"error": "E", "message": "m"})
+            async with asyncio.timeout(1):
+                await asyncio.gather(*manager._reseal_tasks)
+
+        assert script.await_count == 4
+        args = script.await_args.kwargs["args"]
+        assert args[1].startswith("!")
+        assert [json.loads(message)[0] for message in args[6:]] == ["error", "end"]
+        assert not manager._reseal_tasks
+
+    @pytest.mark.parametrize("result", [1, -1], ids=["sealed now", "already sealed"])
+    async def test_confirmed_seal_needs_no_retry(self, result: int) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock()
+        client.register_script.return_value = AsyncMock(return_value=result)
+        with patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client):
+            await manager.finish("run", "success")
+        assert not manager._reseal_tasks
 
     @pytest.mark.asyncio
     async def test_replay_dedups_adjacent_duplicate_event(self) -> None:
@@ -353,6 +385,83 @@ class TestRedisRunBroker:
         assert events == [("evt-1", ("values", {"a": 1})), ("evt-end", ("end", {"status": "success"}))]
         assert broker.is_finished()
 
+    @staticmethod
+    def _stalled_pool(release: asyncio.Event) -> MagicMock:
+        """A pool whose query outlives cancellation until *release*, then authorizes as if the cancel never came.
+
+        psycopg waits out a server cancel with no deadline, and psycopg_pool can swallow a cancel at checkout.
+        """
+        authorized = MagicMock()
+        authorized.fetchone = AsyncMock(return_value=(1,))
+
+        async def execute(*_args: object) -> MagicMock:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()
+            return authorized
+
+        conn = MagicMock()
+        conn.execute = execute
+        pool = MagicMock()
+        pool.connection.return_value.__aenter__ = AsyncMock(return_value=conn)
+        pool.connection.return_value.__aexit__ = AsyncMock(return_value=False)
+        return pool
+
+    async def test_ownership_check_outliving_the_deadline_cannot_hold_the_graph_or_authorize_a_commit(self) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock()
+        script = AsyncMock(return_value="open")
+        client.register_script.return_value = script
+        release = asyncio.Event()
+        attempt = RunAttempt("run", "worker")
+
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
+            patch("aegra_api.services.redis_broker.db_manager.lg_pool", self._stalled_pool(release)),
+            patch("aegra_api.services.redis_broker._PUBLICATION_TIMEOUT_SECONDS", 0.05),
+        ):
+            async with asyncio.timeout(1):
+                await manager.publish("run", ("messages", "t"), attempt=attempt, thread_id="thread", user_id="owner")
+            assert len(manager._abandoned_checks) == 1
+            release.set()
+            async with asyncio.timeout(1):
+                while manager._abandoned_checks:
+                    await asyncio.sleep(0)
+
+        # Only the revision read ran; the late authorization committed nothing.
+        assert script.await_count == 1
+        assert not attempt.lost
+
+    async def test_too_many_stalled_checks_drop_events_without_taking_a_connection(self) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock()
+        client.register_script.return_value = AsyncMock(return_value="open")
+
+        async def stalled_check() -> bool:
+            await asyncio.Event().wait()
+            return False
+
+        stalled = [asyncio.create_task(stalled_check()) for _ in range(2)]
+        manager._abandoned_checks.update(stalled)
+        pool = MagicMock()
+
+        try:
+            with (
+                patch("aegra_api.services.redis_broker.redis_manager.get_client", return_value=client),
+                patch("aegra_api.services.redis_broker.db_manager.lg_pool", pool),
+                patch("aegra_api.services.redis_broker.settings.pool.LANGGRAPH_MAX_POOL_SIZE", 8),
+            ):
+                await manager.publish(
+                    "run", ("messages", "t"), attempt=RunAttempt("run", "worker"), thread_id="thread", user_id="owner"
+                )
+        finally:
+            for task in stalled:
+                task.cancel()
+            await asyncio.gather(*stalled, return_exceptions=True)
+
+        pool.connection.assert_not_called()
+
     async def test_publication_deadline_bounds_blocked_completion(self, monkeypatch: pytest.MonkeyPatch) -> None:
         manager = RedisBrokerManager()
         redis = RedisManager()
@@ -370,6 +479,7 @@ class TestRedisRunBroker:
             async with asyncio.timeout(1):
                 await manager.finish("run", "success")
         finally:
+            await manager.stop()
             await redis.close()
         assert manager.get_or_create_broker("run").is_finished()
 

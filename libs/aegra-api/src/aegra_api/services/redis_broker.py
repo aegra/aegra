@@ -48,6 +48,8 @@ _BACKOFF_FACTOR = 2.0
 
 _PUT_MAX_ATTEMPTS = 3
 _PUBLICATION_TIMEOUT_SECONDS = 5.0
+# Readers on other instances wait for the seal, so keep retrying while its replay buffer could still exist.
+_RESEAL_WINDOW_SECONDS = REPLAY_RETENTION_SECONDS
 _SUBSCRIBE_ACK_TIMEOUT_SECONDS = 5.0
 
 # Initialization is a separate call before authorization. Include Redis time so
@@ -157,10 +159,21 @@ class RedisRunBroker(BaseRunBroker):
         authorize: Callable[[], Awaitable[bool]] | None,
         attempt: RunAttempt | None = None,
         resumable: bool = True,
-    ) -> None:
-        terminal = authorize is None
+    ) -> bool:
+        """Return whether Redis confirmed the events, or for a terminal write that the stream is sealed."""
         if self._finished:
-            return
+            return True
+        return await self._write(payloads, authorize=authorize, attempt=attempt, resumable=resumable)
+
+    async def _write(
+        self,
+        payloads: list[tuple[str, Any]],
+        *,
+        authorize: Callable[[], Awaitable[bool]] | None,
+        attempt: RunAttempt | None = None,
+        resumable: bool = True,
+    ) -> bool:
+        terminal = authorize is None
         script = redis_manager.get_client().register_script(_APPEND)
         keys = [self._revision_key, self._cache_key, self._counter_key]
         messages = [_serialize_payload(payload) for payload in payloads]
@@ -177,7 +190,7 @@ class RedisRunBroker(BaseRunBroker):
                             current = await script(keys=keys, args=[_REPLAY_TTL_SECONDS, uuid4().hex])
                         stage = "claim_check"
                         if current.startswith("!") or not await authorize():
-                            return
+                            return False
                         stage = "redis"
                     token = ("!" if terminal else "") + uuid4().hex
                     args: list[str | int] = [
@@ -195,12 +208,14 @@ class RedisRunBroker(BaseRunBroker):
                         continue
                     if result == 1 and attempt is not None:
                         attempt.stream_revision = f"{token}/{current.partition('/')[0]}"
-                    return
+                    # A terminal write is refused only when the stream is already sealed.
+                    return result == 1 or terminal
             logger.warning("Stream event dropped after revision conflicts", run_id=self.run_id)
         except TimeoutError:
             logger.warning("Stream publication timed out", run_id=self.run_id, stage=stage)
         except RedisError:
             logger.warning("Stream write failed", run_id=self.run_id, exc_info=True)
+        return False
 
     async def aiter(self) -> AsyncIterator[tuple[str, Any]]:
         attempt = 0
@@ -338,6 +353,8 @@ class RedisBrokerManager(BaseBrokerManager):
         self._cancel_channel = f"{self._channel_prefix}cancel"
         self._listener_task: asyncio.Task[None] | None = None
         self._running: bool = False
+        self._reseal_tasks: set[asyncio.Task[None]] = set()
+        self._abandoned_checks: set[asyncio.Task[bool]] = set()
 
     def _make_broker(self, run_id: str) -> RedisRunBroker:
         """Create a RedisRunBroker for a run_id."""
@@ -362,7 +379,7 @@ class RedisBrokerManager(BaseBrokerManager):
             logger.warning("Ignoring reserved terminal event from graph", run_id=run_id)
             return
 
-        async def authorize() -> bool:
+        async def verify() -> bool:
             pool = db_manager.lg_pool
             if pool is None:
                 logger.warning("Cannot verify stream ownership without PostgreSQL", run_id=run_id)
@@ -383,17 +400,55 @@ class RedisBrokerManager(BaseBrokerManager):
                 return False
             return not attempt.lost and not attempt.draining
 
+        async def authorize() -> bool:
+            # Each abandoned check can hold a pool connection; keep most of the pool for checkpoints.
+            if len(self._abandoned_checks) >= max(1, settings.pool.LANGGRAPH_MAX_POOL_SIZE // 4):
+                logger.warning("Stalled ownership checks hold too many connections; dropping event", run_id=run_id)
+                return False
+            check = asyncio.create_task(verify())
+            try:
+                return await asyncio.shield(check)
+            except asyncio.CancelledError:
+                # After a cancel psycopg waits on the socket with no deadline; let that wait off the graph task.
+                check.cancel()
+                self._abandoned_checks.add(check)
+                check.add_done_callback(self._release_check)
+                raise
+
         await self.get_or_create_broker(run_id)._append(
             [payload], authorize=authorize, attempt=attempt, resumable=resumable
         )
+
+    def _release_check(self, check: asyncio.Task[bool]) -> None:
+        self._abandoned_checks.discard(check)
+        if not check.cancelled() and (error := check.exception()) is not None:
+            logger.warning("Abandoned ownership check failed", error_type=type(error).__name__)
 
     async def finish(self, run_id: str, status: str, *, error: dict[str, str] | None = None) -> None:
         broker = self.get_or_create_broker(run_id)
         events = [("end", {"status": status})]
         if error is not None:
             events.insert(0, ("error", error))
-        await broker._append(events, authorize=None)
+        sealed = await broker._append(events, authorize=None)
         broker.mark_finished()
+        if not sealed:
+            logger.warning("Stream seal unconfirmed; retrying in the background", run_id=run_id)
+            task = asyncio.create_task(self._reseal(broker, events))
+            self._reseal_tasks.add(task)
+            task.add_done_callback(self._reseal_tasks.discard)
+
+    @staticmethod
+    async def _reseal(broker: RedisRunBroker, events: list[tuple[str, Any]]) -> None:
+        loop = asyncio.get_running_loop()
+        give_up_at = loop.time() + _RESEAL_WINDOW_SECONDS
+        retry = 0
+        while loop.time() < give_up_at:
+            await asyncio.sleep(_backoff_delay(retry))
+            retry += 1
+            if await broker._write(events, authorize=None):
+                logger.info("Stream sealed after retrying", run_id=broker.run_id, retries=retry)
+                return
+        logger.error("Stream left unsealed; readers on other instances may not see the end", run_id=broker.run_id)
 
     def get_or_create_broker(self, run_id: str) -> RedisRunBroker:
         if run_id not in self._brokers:
@@ -424,8 +479,11 @@ class RedisBrokerManager(BaseBrokerManager):
         logger.info("Redis broker manager started", cancel_channel=self._cancel_channel)
 
     async def stop(self) -> None:
-        """Stop the cancel command listener."""
+        """Stop the cancel command listener and any seal retries."""
         self._running = False
+        for task in list(self._reseal_tasks):
+            task.cancel()
+        await asyncio.gather(*self._reseal_tasks, return_exceptions=True)
         if self._listener_task and not self._listener_task.done():
             self._listener_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):

@@ -261,6 +261,9 @@ Once the replacement publishes or the stream closes, Redis rejects delayed write
 
 Publication has a five-second deadline including the wait for a connection from the shared LangGraph pool.
 If Aegra cannot verify the claim, it logs a warning and skips the event in both live delivery and replay.
+A claim check still waiting at the deadline finishes in the background, so a stalled database connection cannot hold the graph.
+While such checks hold a quarter of `LANGGRAPH_MAX_POOL_SIZE`, Aegra skips events without checking, to keep connections for checkpoints.
+If Redis does not confirm the terminal event, Aegra retries it in the background for 10 minutes so readers on other instances still see the end.
 If Redis is unavailable, check the persisted run status for completion.
 Stream ordering depends on Redis retaining acknowledged writes across failover.
 

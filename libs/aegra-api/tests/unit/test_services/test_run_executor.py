@@ -786,7 +786,8 @@ async def _finalize_that_wins(
     run_id: str, _thread_id: str, *, status: str, webhook_job: RunJob, **_kwargs: Any
 ) -> bool:
     """A finalize whose update wins: like finalize_run, it reports the run."""
-    report_run(webhook_job, RunOutcome(status=status), run_id=run_id, attempt=_kwargs.get("attempt"))
+    attempt = _kwargs.get("attempt")
+    report_run(webhook_job, RunOutcome(status=status), run_id=run_id, claim_id=attempt.claim_id if attempt else None)
     return True
 
 

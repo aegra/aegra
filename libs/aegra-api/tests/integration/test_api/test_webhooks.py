@@ -183,7 +183,8 @@ class TestCancelledRunWebhook:
 
             async def execute(self, _stmt: Any) -> MagicMock:
                 # The guarded interrupt UPDATE matches the run only when no live worker owns it.
-                return MagicMock(**{"scalar_one_or_none.return_value": "test-run-123" if reconciled else None})
+                row = MagicMock(run_id="test-run-123", claimed_by=None) if reconciled else None
+                return MagicMock(**{"one_or_none.return_value": row})
 
         override_session_dependency(app, Session)
         client = make_client(app)

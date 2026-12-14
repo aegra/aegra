@@ -377,8 +377,8 @@ class WorkerSettings(EnvBase):
     # Safety margin = LEASE / HEARTBEAT = 30/10 = 3 missed heartbeats
     # before expiry (industry standard — matches Kubernetes liveness probes).
     # Worst-case recovery: ~30s lease expiry + ~20s reaper interval = ~50s.
-    LEASE_DURATION_SECONDS: int = 30
-    HEARTBEAT_INTERVAL_SECONDS: int = 10
+    LEASE_DURATION_SECONDS: int = Field(default=30, gt=0)
+    HEARTBEAT_INTERVAL_SECONDS: int = Field(default=10, gt=0)
     REAPER_INTERVAL_SECONDS: int = 15
     STUCK_PENDING_THRESHOLD_SECONDS: int = 120
     POSTGRES_POLL_INTERVAL_SECONDS: int = 5

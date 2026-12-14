@@ -1,7 +1,8 @@
 """Unit tests for worker_executor service."""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -201,27 +202,47 @@ class TestAcquireAndLoad:
 
 
 class TestHeartbeatLoop:
-    async def test_blocked_first_renewal_stops_at_the_deadline_left_by_slow_acquisition(self) -> None:
+    async def test_blocked_first_renewal_stops_at_the_deadline_left_by_slow_acquisition(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         session = AsyncMock()
+        renewing = asyncio.Event()
 
         async def blocked(statement: object) -> None:
+            renewing.set()
             await asyncio.Event().wait()
 
         session.execute.side_effect = blocked
         attempt = RunAttempt("run", "worker")
         attempt.job_task = asyncio.create_task(asyncio.sleep(60))
+        loop = asyncio.get_running_loop()
+        watchdogs: list[float] = []
+        schedule = loop.call_at
+
+        def record(when: float, callback: Callable[..., object], *args: object, **kwargs: Any) -> asyncio.TimerHandle:
+            if callback == attempt.lose_claim:
+                watchdogs.append(when)
+            return schedule(when, callback, *args, **kwargs)
+
+        monkeypatch.setattr(loop, "call_at", record)
         with (
             patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
             patch(f"{MODULE}.settings") as config,
         ):
-            config.worker.HEARTBEAT_INTERVAL_SECONDS = 0.2
-            config.worker.LEASE_DURATION_SECONDS = 0.6
-            attempt.lease_deadline = asyncio.get_running_loop().time() + 0.05
+            config.worker.HEARTBEAT_INTERVAL_SECONDS = 10
+            config.worker.LEASE_DURATION_SECONDS = 30
+            # Acquisition left 15s of a 30s lease, so the first renewal is already due.
+            attempt.lease_deadline = loop.time() + 15
             heartbeat = asyncio.create_task(_heartbeat_loop(attempt))
             try:
-                done, _ = await asyncio.wait({attempt.job_task}, timeout=0.15)
-                assert done == {attempt.job_task}
-                assert attempt.lost and attempt.job_task.cancelled()
+                async with asyncio.timeout(1):
+                    await renewing.wait()
+                assert watchdogs == [attempt.lease_deadline]
+                assert not attempt.lost
+                # Calling the watchdog callback stands in for waiting out the rest of the lease.
+                attempt.lose_claim()
+                await asyncio.gather(attempt.job_task, return_exceptions=True)
+                assert attempt.job_task.cancelled()
                 session.execute.assert_awaited_once()
             finally:
                 heartbeat.cancel()
@@ -743,6 +764,62 @@ class TestExecuteAndRelease:
         # Cleaned up after execution
         assert attempt not in active_attempts.values()
         # Semaphore was released
+        assert not semaphore.locked()
+
+    @pytest.mark.asyncio
+    async def test_stalled_completion_signals_after_commit_do_not_hold_the_slot(self) -> None:
+        attempt = RunAttempt("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+        semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+        executor = WorkerExecutor()
+        signal_cancelled = False
+
+        async def committed_then_stalled(current: RunAttempt) -> None:
+            nonlocal signal_cancelled
+            current.completed = True
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                signal_cancelled = True
+                raise
+
+        executor._execute_with_lease = AsyncMock(side_effect=committed_then_stalled)  # type: ignore[method-assign]
+
+        with (
+            patch(f"{MODULE}.settings") as mock_settings,
+            patch(f"{MODULE}._POST_COMMIT_TIMEOUT_SECONDS", 0.01),
+            patch(f"{MODULE}.finalize_run", new_callable=AsyncMock) as mock_finalize,
+        ):
+            mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
+            async with asyncio.timeout(1):
+                await executor._execute_and_release(attempt, semaphore)
+
+        assert signal_cancelled is True
+        assert attempt.timed_out is False
+        mock_finalize.assert_not_awaited()
+        assert not semaphore.locked()
+
+    @pytest.mark.asyncio
+    async def test_completion_signals_finishing_within_their_deadline_are_awaited(self) -> None:
+        attempt = RunAttempt("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+        semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+        executor = WorkerExecutor()
+        finished = False
+
+        async def committed_then_slow(current: RunAttempt) -> None:
+            nonlocal finished
+            current.completed = True
+            await asyncio.sleep(0.05)
+            finished = True
+
+        executor._execute_with_lease = AsyncMock(side_effect=committed_then_slow)  # type: ignore[method-assign]
+
+        with patch(f"{MODULE}.settings") as mock_settings:
+            mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
+            await executor._execute_and_release(attempt, semaphore)
+
+        assert finished is True
         assert not semaphore.locked()
 
     @pytest.mark.asyncio

@@ -143,8 +143,8 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Maximum execution time per run (seconds) |
 | `BG_JOB_MAX_RETRIES` | `3` | Maximum retry attempts before a crashed run is permanently failed |
 | `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
-| `LEASE_DURATION_SECONDS` | `30` | Lease duration before a run is eligible for recovery |
-| `HEARTBEAT_INTERVAL_SECONDS` | `10` | How often workers extend their lease |
+| `LEASE_DURATION_SECONDS` | `30` | Lease duration before a run is eligible for recovery. Must be positive and more than twice `HEARTBEAT_INTERVAL_SECONDS` |
+| `HEARTBEAT_INTERVAL_SECONDS` | `10` | How often workers extend their lease. Must be positive |
 | `REAPER_INTERVAL_SECONDS` | `15` | How often the reaper scans for expired leases |
 | `POSTGRES_POLL_INTERVAL_SECONDS` | `5` | Fallback poll interval when Redis is unavailable |
 | `BLPOP_TIMEOUT_SECONDS` | `5` | Server-side block time of each job-queue `BLPOP`. Must be positive (`0` would block forever) |

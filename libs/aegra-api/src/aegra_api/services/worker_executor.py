@@ -43,6 +43,7 @@ logger = structlog.getLogger(__name__)
 
 # Terminal run states (kept local to avoid circular import with run_waiters -> executor)
 _TERMINAL_STATUSES = frozenset({"success", "error", "interrupted"})
+_POST_COMMIT_TIMEOUT_SECONDS = 30.0
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -270,8 +271,17 @@ class WorkerExecutor(BaseExecutor):
                 {execution_task},
                 timeout=settings.worker.BG_JOB_TIMEOUT_SECS,
             )
-            if execution_task in done or attempt.completed:
+            if execution_task not in done and attempt.completed:
+                # The status is committed; only completion signals remain, and Redis has no socket timeout.
+                done, _ = await asyncio.wait({execution_task}, timeout=_POST_COMMIT_TIMEOUT_SECONDS)
+            if execution_task in done:
                 await execution_task
+            elif attempt.completed:
+                logger.warning(
+                    "Completion signals exceeded their deadline, cancelling", worker=worker_name, run_id=run_id
+                )
+                execution_task.cancel()
+                await asyncio.gather(execution_task, return_exceptions=True)
             else:
                 logger.error(
                     "Job exceeded timeout, killing",

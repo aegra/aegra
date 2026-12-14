@@ -39,6 +39,23 @@ jobs:
       contents: read
       pull-requests: write
 
+    # Database integration tests (tests/integration/*_db.py) skip without DATABASE_URL.
+    # No server runs here, so no lease reaper competes with them for rows.
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: aegra
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -71,6 +88,7 @@ jobs:
           POSTGRES_HOST: "localhost"
           POSTGRES_PORT: "5432"
           POSTGRES_DB: "aegra"
+          DATABASE_URL: "postgresql://user:password@localhost:5432/aegra"
         run: uv run --package aegra-api pytest libs/aegra-api/tests/unit libs/aegra-api/tests/integration --cov=libs/aegra-api/src --cov-report=xml --cov-report=term
 
       - name: Upload coverage to Codecov

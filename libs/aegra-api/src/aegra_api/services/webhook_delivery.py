@@ -322,13 +322,14 @@ def job_for_run(run: RunORM) -> RunJob | None:
 _reports_for_executor: dict[str, RunOutcome] = {}
 
 
-def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str, attempt: RunAttempt | None = None) -> None:
+def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str, claim_id: str | None = None) -> None:
     """Report a run whose terminal status the caller's conditional update has just committed.
 
     Only one such update wins per run, so this is the run's only report. A run still executing in
     this process is sent by its executor instead, which adds the values it streamed and its start time.
+    ``claim_id`` is the worker claim the update displaced; workers register executions under it.
     """
-    key = attempt.claim_id if attempt else run_id
+    key = claim_id or run_id
     if key in executing_runs:
         _reports_for_executor[key] = outcome
         return

@@ -46,6 +46,11 @@ def _make_mock_session_maker(session: AsyncMock) -> MagicMock:
     return maker
 
 
+def _won_row(claim_id: str | None = "claim-1") -> MagicMock:
+    """The row a winning terminal UPDATE returns, with the claim it displaced."""
+    return MagicMock(run_id="run-1", claimed_by=claim_id)
+
+
 class TestStartRun:
     @pytest.mark.asyncio
     async def test_starts_active_run(self) -> None:
@@ -121,7 +126,7 @@ class TestFinalizeRun:
     async def test_finalizes_only_an_active_run(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -152,7 +157,7 @@ class TestFinalizeRun:
     async def test_serializes_output_and_records_error_when_provided(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -183,7 +188,7 @@ class TestFinalizeRun:
     async def test_omits_output_serialization_when_not_provided(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -211,7 +216,7 @@ class TestFinalizeRun:
         attempt = RunAttempt("run-1", "worker") if reassigned else None
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = None
+        result.one_or_none.return_value = None
         session.execute = AsyncMock(return_value=result)
 
         with (
@@ -243,7 +248,7 @@ def _session_whose_update(*, wins: bool, events: list[str]) -> AsyncMock:
     """A session whose conditional UPDATE matches the run when *wins*, recording each commit in *events*."""
     session = _make_mock_session()
     result = MagicMock()
-    result.scalar_one_or_none.return_value = "run-1" if wins else None
+    result.one_or_none.return_value = _won_row() if wins else None
     session.execute = AsyncMock(return_value=result)
     session.commit = AsyncMock(side_effect=lambda: events.append("commit"))
     return session
@@ -290,7 +295,7 @@ class TestFinalizeRunReport:
         assert events == ["commit", "report"]
         reported_job, outcome = mock_report.call_args.args
         assert reported_job is job
-        assert mock_report.call_args.kwargs == {"run_id": "run-1", "attempt": None}
+        assert mock_report.call_args.kwargs == {"run_id": "run-1", "claim_id": "claim-1"}
         assert outcome.status == kwargs["status"]
         assert outcome.error == expected_error
         assert outcome.values is None
@@ -371,7 +376,7 @@ class TestFinalizeRunThreadValues:
     def _session(*, cache_write_fails: bool) -> AsyncMock:
         session = _make_mock_session()
         won = MagicMock()
-        won.scalar_one_or_none.return_value = "run-1"
+        won.one_or_none.return_value = _won_row()
         cache_error = DBAPIError("UPDATE", {}, Exception("invalid json"))
         session.execute = AsyncMock(side_effect=[won, cache_error if cache_write_fails else MagicMock()])
         session.begin_nested = MagicMock(side_effect=lambda: _savepoint())
@@ -480,7 +485,7 @@ class TestInterruptUnownedRun:
     async def test_reconciles_run_and_thread_in_one_transaction(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = "run-1"
+        result.one_or_none.return_value = _won_row()
         session.execute = AsyncMock(return_value=result)
 
         with patch(
@@ -504,7 +509,7 @@ class TestInterruptUnownedRun:
     async def test_does_not_commit_when_live_owner_wins_race(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
-        result.scalar_one_or_none.return_value = None
+        result.one_or_none.return_value = None
         session.execute = AsyncMock(return_value=result)
 
         with patch(
@@ -534,7 +539,7 @@ class TestInterruptUnownedRun:
         assert events == ["commit", "report"]
         reported_job, outcome = mock_report.call_args.args
         assert reported_job is job
-        assert mock_report.call_args.kwargs == {"run_id": "run-1"}
+        assert mock_report.call_args.kwargs == {"run_id": "run-1", "claim_id": "claim-1"}
         assert outcome.status == "interrupted"
         assert outcome.error is None
 

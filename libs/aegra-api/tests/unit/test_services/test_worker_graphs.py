@@ -1,5 +1,6 @@
 """The production path must fail before executing an unprotected graph."""
 
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Self
@@ -117,3 +118,20 @@ async def test_unsafe_worker_graph_never_runs_a_node(
             await loaded.ainvoke({"value": "input"}, config=RunnableConfig(configurable=config["configurable"]))
     assert calls == []
     assert graph.checkpointer is None
+
+
+async def test_worker_graph_keeps_dependencies_deepcopy_cannot_copy(service: LangGraphService) -> None:
+    lock = threading.Lock()
+    builder = StateGraph(State)
+    builder.add_node("noop", lambda state: state)
+    builder.add_edge(START, "noop")
+    service._base_graph_cache["test"] = builder.compile().with_config(
+        metadata={"team": "a"}, configurable={"client_lock": lock}
+    )
+
+    async with service.get_graph("test", user=User(identity="owner"), attempt=RunAttempt("run", "worker")) as graph:
+        assert graph.config is not None
+        assert graph.config["configurable"]["client_lock"] is lock
+        graph.config["metadata"]["run_id"] = "run"
+
+    assert service._base_graph_cache["test"].config["metadata"] == {"team": "a"}

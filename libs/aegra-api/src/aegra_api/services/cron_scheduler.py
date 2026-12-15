@@ -76,6 +76,7 @@ def run_create_from_payload(assistant_id: str, payload: Mapping[str, Any]) -> Ru
         multitask_strategy=strategy,
         durability=payload.get("durability"),
         checkpoint_during=payload.get("checkpoint_during"),
+        stream_resumable=payload.get("stream_resumable"),
         webhook=payload.get("webhook"),
         # Cron metadata_dict is stored on the cron record for search/filter, not
         # forwarded onto fired runs. Re-wire here if run-level tagging is needed.

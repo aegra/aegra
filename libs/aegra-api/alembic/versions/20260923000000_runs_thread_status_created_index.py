@@ -1,7 +1,7 @@
 """runs: composite index for multitask per-thread admission and dispatch
 
 Revision ID: d2e3f4a5b6c7
-Revises: a3f7c1d9e2b4
+Revises: c5e9a2f1d7b3
 Create Date: 2026-09-23 00:00:00.000000
 
 Adds a composite index on runs(thread_id, status, created_at) so the
@@ -14,7 +14,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "d2e3f4a5b6c7"
-down_revision = "a3f7c1d9e2b4"
+down_revision = "c5e9a2f1d7b3"
 branch_labels = None
 depends_on = None
 

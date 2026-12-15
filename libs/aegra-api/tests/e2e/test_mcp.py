@@ -144,3 +144,16 @@ async def test_mcp_endpoint_rejects_invalid_jsonrpc() -> None:
         resp = await client.post("/mcp", json={"invalid": "payload"}, headers=MCP_HEADERS)
 
     assert resp.status_code in {200, 400}, f"Unexpected status: {resp.status_code}: {resp.text}"
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_mcp_rejects_a_remote_origin_without_cors_config() -> None:
+    """The default aegra.json has no cors block, so only loopback origins may call /mcp."""
+    ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    async with httpx.AsyncClient(base_url=_server_url(), timeout=10.0) as client:
+        remote = await client.post("/mcp", json=ping, headers={"Origin": "https://evil.example", **MCP_HEADERS})
+        loopback = await client.post("/mcp", json=ping, headers={"Origin": "http://localhost:6274", **MCP_HEADERS})
+
+    assert remote.status_code == 403, remote.text
+    assert loopback.status_code == 200, loopback.text

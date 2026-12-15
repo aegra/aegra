@@ -131,6 +131,29 @@ def test_mcp_bad_origin_returns_403() -> None:
     assert resp.status_code == 403
 
 
+@pytest.mark.parametrize(("origin", "expected"), [("https://evil.example", 403), ("http://localhost:6274", 200)])
+def test_mcp_without_cors_config_accepts_only_loopback_origins(
+    monkeypatch: pytest.MonkeyPatch, origin: str, expected: int
+) -> None:
+    monkeypatch.setattr("aegra_api.adapters.mcp_adapter.load_http_config", lambda: None)
+    app = FastAPI(lifespan=_lifespan)
+    mount_mcp(app)
+    with (
+        TestClient(app) as client,
+        patch(
+            "aegra_api.adapters.mcp_adapter._authenticate_scope",
+            new_callable=AsyncMock,
+            return_value=_auth_user(),
+        ),
+    ):
+        resp = client.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": _INIT_PARAMS},
+            headers={"Origin": origin, **MCP_HEADERS},
+        )
+    assert resp.status_code == expected, resp.text
+
+
 def test_mcp_auth_rejects_unauthenticated(mcp_client: TestClient) -> None:
     with patch(
         "aegra_api.adapters.mcp_adapter._authenticate_scope",

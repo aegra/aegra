@@ -128,10 +128,28 @@ def test_cors_origin_settings_regex_only_does_not_fallback_to_star() -> None:
     assert regex == r"https://.*\\.example"
 
 
-def test_cors_origin_settings_default_star_without_cors() -> None:
+def test_cors_origin_settings_allows_no_extra_origin_without_cors() -> None:
     origins, regex = cors_origin_settings(None)
-    assert origins == ["*"]
+    assert origins == []
     assert regex is None
+
+
+def test_cors_origin_settings_ignores_the_implicit_wildcard_of_a_cors_block() -> None:
+    origins, regex = cors_origin_settings({"allow_credentials": True})
+    assert origins == []
+    assert regex is None
+
+
+def test_cors_origin_settings_keeps_an_explicit_wildcard() -> None:
+    origins, _regex = cors_origin_settings({"allow_origins": ["*"]})
+    assert origins == ["*"]
+
+
+def test_default_config_rejects_a_remote_origin_and_allows_loopback() -> None:
+    origins, regex = cors_origin_settings(None)
+    assert _origin_allowed("https://evil.example", origins, regex) is False
+    assert _origin_allowed("http://localhost:6274", origins, regex) is True
+    assert _origin_allowed(None, origins, regex) is True
 
 
 def test_origin_allowed_for_missing_cors_star_and_loopback() -> None:

@@ -71,7 +71,7 @@ aegra/
 │
 ├── examples/                         # Example agents and configs
 ├── docs/                             # Documentation
-├── aegra.json                        # Project configuration (graphs, auth, http, mcp, store)
+├── aegra.json                        # Project configuration (graphs, auth, http, store)
 └── docker-compose.yml                # Local development setup
 ```
 

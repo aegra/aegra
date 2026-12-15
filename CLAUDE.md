@@ -48,6 +48,7 @@ aegra/
 │   ├── aegra-api/                    # Core API package
 │   │   ├── src/aegra_api/            # Main application code
 │   │   │   ├── api/                  # Agent Protocol endpoints
+│   │   │   ├── adapters/             # Protocol adapters (MCP)
 │   │   │   ├── services/             # Business logic layer
 │   │   │   ├── core/                 # Infrastructure (database, auth, orm, health, migrations)
 │   │   │   ├── models/               # Pydantic request/response schemas
@@ -70,7 +71,7 @@ aegra/
 │
 ├── examples/                         # Example agents and configs
 ├── docs/                             # Documentation
-├── aegra.json                        # Project configuration (graphs, auth, http, store)
+├── aegra.json                        # Project configuration (graphs, auth, http, mcp, store)
 └── docker-compose.yml                # Local development setup
 ```
 
@@ -262,6 +263,11 @@ Aegra is a drop-in replacement for LangSmith Deployments, so every request field
 - **Match public names and defaults.** Config keys, env vars and enum values follow the public LangGraph Platform docs where one exists, so users can move between deployments without changing payloads.
 
 ## Architecture
+
+### Protocol Adapters
+The `adapters/` directory contains protocol bridge implementations that expose Aegra agents via additional protocols:
+
+- **MCP adapter** — Implements [Model Context Protocol](https://modelcontextprotocol.io/) at `POST /mcp` using the official `mcp` SDK (streamable HTTP, stateless JSON). Exposes each assistant the caller can see as an MCP tool (via assistant search + the same run path as `POST /runs/wait`). Enabled by default; disable via `aegra.json` (`http.disable_mcp`). Uses the same auth stack as the Agent Protocol endpoints.
 
 ### Database Architecture
 The system uses two connection pools:

@@ -61,6 +61,9 @@ dependencies = [
 
     # Cron expression parsing
     "croniter>=6.0.0",
+
+    # Protocol adapters (official MCP SDK; streamable HTTP)
+    "mcp>=1.30.0,<2.0.0",
 ]
 
 [project.urls]

@@ -406,8 +406,12 @@ class TestRunsEndpoints:
                 mock_session, run_id, thread_id, user_id=mock_user.identity, webhook_job=None
             )
             mock_interrupt.assert_called_once_with(run_id)
-            mock_session.execute.assert_not_awaited()
-            mock_session.commit.assert_not_awaited()
+            # A live worker owns it: the only write is the stop stamp, so a lost pub/sub message or a
+            # task ignoring it still ends the run (heartbeat, reaper, timeout sweep).
+            stamp = mock_session.execute.await_args.args[0]
+            mock_session.execute.assert_awaited_once()
+            assert "_interrupt_requested_at" in str(stamp.compile(compile_kwargs={"literal_binds": True}))
+            mock_session.commit.assert_awaited_once()
             assert result.run_id == run_id
 
     @pytest.mark.asyncio

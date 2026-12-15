@@ -192,8 +192,8 @@ The reaper resets the run to `pending` and re-enqueues it.
 The new worker resumes from the last checkpoint.
 A run created with `durability="exit"` writes no checkpoints until it ends, so it starts over from the thread's state before the run (see [checkpoint durability](/guides/threads-and-state#checkpoint-durability)).
 Once retries are exhausted, the reaper marks the run `error` and clears ownership, then in a second transaction marks the thread `error` if no other run is active and the thread is still `busy` from that run.
-A run that a double-text had already pre-empted (see [double-texting](/guides/double-texting)) is never retried: the reaper ends it `interrupted` without charging a retry.
-It ends a pre-empted run the same way when its task ignores the cancel past `MULTITASK_PREEMPT_TIMEOUT_SECONDS`.
+A run already told to stop, by a double-text (see [double-texting](/guides/double-texting)) or a cancel, is never retried: the reaper ends it `interrupted` without charging a retry.
+It ends such a run the same way when its task ignores the stop past `MULTITASK_PREEMPT_TIMEOUT_SECONDS`.
 
 The reaper also re-enqueues `pending` runs older than `STUCK_PENDING_THRESHOLD_SECONDS`, but only when they are missing from the job queue. A run still in the queue is waiting for a free worker and is left alone.
 
@@ -229,6 +229,8 @@ sequenceDiagram
 ```
 
 The reaper runs on every instance (default every 15 seconds). This is safe — the atomic lease acquisition prevents duplicate execution.
+
+An expired lease does not prove the worker died: it may only have stalled. Such a late worker can no longer start or end the run once another worker holds it, so it cannot overwrite that worker's result or free the thread for the next queued run. It also leaves the run's stream to that worker, and does not hand the run back to the queue at shutdown. Its next heartbeat finds the lease gone and cancels its copy. Checkpoint writes it makes before then are not fenced.
 
 ## Graceful shutdown
 

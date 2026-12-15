@@ -22,10 +22,17 @@ from aegra_api.services.base_executor import BaseExecutor
 from aegra_api.services.run_executor import _has_own_checkpoints, _resolve_rollback_base, _rollback_fork_base
 from aegra_api.services.run_preparation import (
     _apply_multitask_strategy,
+    _is_state_op,
     _validate_resume_command,
     update_thread_metadata,
 )
-from aegra_api.services.run_status import drop_queued_runs, finalize_run, interrupt_unowned_run, start_run
+from aegra_api.services.run_status import (
+    RUNS_ON_PAUSE_KEY,
+    drop_queued_runs,
+    finalize_run,
+    interrupt_unowned_run,
+    start_run,
+)
 from aegra_api.settings import settings
 
 _USER = User(identity="test-user")
@@ -68,7 +75,7 @@ class TestApplyMultitaskStrategy:
     async def test_no_active_run_runs_immediately(self) -> None:
         session = _session_with_active([])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "enqueue", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(session, "thread-1", "enqueue", _USER)
 
         assert should_run is True
         assert cancel_ids == []
@@ -88,7 +95,7 @@ class TestApplyMultitaskStrategy:
     async def test_enqueue_with_active_queues(self) -> None:
         session = _session_with_active([_fake_run()])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "enqueue", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(session, "thread-1", "enqueue", _USER)
 
         assert should_run is False
         assert cancel_ids == []
@@ -100,7 +107,9 @@ class TestApplyMultitaskStrategy:
         active = _fake_run(status="running", live=True)
         session = _session_with_active([active])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
+            session, "thread-1", "interrupt", _USER
+        )
 
         assert should_run is False  # parked until the executing run's task has exited
         assert cancel_ids == ["run-1"]  # caller cancels post-commit to avoid deadlock
@@ -116,7 +125,9 @@ class TestApplyMultitaskStrategy:
         active = _fake_run(status="running")
         session = _session_with_active([active])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
+            session, "thread-1", "interrupt", _USER
+        )
 
         assert should_run is True
         assert cancel_ids == ["run-1"]  # still signalled, to close any attached stream
@@ -128,7 +139,7 @@ class TestApplyMultitaskStrategy:
         active = _fake_run(status="running", live=True)
         session = _session_with_active([active])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
 
         assert should_run is False  # parked: the fork waits for the target's task to stop writing
         assert cancel_ids == ["run-1"]
@@ -142,7 +153,7 @@ class TestApplyMultitaskStrategy:
         # turn is left alone even when it ended interrupted or errored.
         session = _session_with_active([])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
 
         assert should_run is True
         assert cancel_ids == []
@@ -156,7 +167,9 @@ class TestApplyMultitaskStrategy:
         queued = _fake_run(run_id="queued-1", status="queued")
         session = _session_with_active([queued])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
+            session, "thread-1", "interrupt", _USER
+        )
 
         assert should_run is True
         assert cancel_ids == ["queued-1"]
@@ -168,7 +181,9 @@ class TestApplyMultitaskStrategy:
         queued = _fake_run(run_id="q1", status="queued")
         session = _session_with_active([running, queued])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
+            session, "thread-1", "interrupt", _USER
+        )
 
         assert should_run is False  # r1 is executing: wait for it
         assert cancel_ids == ["r1", "q1"]  # r1's task is stopped; q1 only has a stream to close
@@ -182,19 +197,16 @@ class TestApplyMultitaskStrategy:
         live = _fake_run(run_id="r1", status="running", live=True)
         queued = _fake_run(run_id="q1", status="queued")
         session = _session_with_active([live, queued])
-        ended: list[Any] = []
+        admission = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
 
-        await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER, ended=ended)
-
-        assert [run.run_id for run in ended] == ["q1"]
+        assert [run.run_id for run in admission.ended] == ["q1"]
 
         never_started = _fake_run(run_id="p1", status="pending")
-        ended = []
-        await _apply_multitask_strategy(
-            _session_with_active([never_started]), "thread-1", "interrupt", _USER, ended=ended
+        admission = await _apply_multitask_strategy(
+            _session_with_active([never_started]), "thread-1", "interrupt", _USER
         )
 
-        assert [run.run_id for run in ended] == ["p1"]
+        assert [run.run_id for run in admission.ended] == ["p1"]
 
     @pytest.mark.asyncio
     async def test_rollback_targets_running_not_queued(self) -> None:
@@ -202,7 +214,9 @@ class TestApplyMultitaskStrategy:
         queued = _fake_run(run_id="q1", status="queued")
         session = _session_with_active([running, queued])
 
-        _should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
+        _should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
+            session, "thread-1", "rollback", _USER
+        )
 
         assert cancel_ids == ["r1", "q1"]
         assert target == "r1"  # revert the run that executed, never a queued one
@@ -215,7 +229,9 @@ class TestApplyMultitaskStrategy:
         pending = _fake_run(run_id="p1", status="pending")
         session = _session_with_active([pending])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
+            session, "thread-1", "interrupt", _USER
+        )
 
         assert should_run is True
         assert cancel_ids == ["p1"]  # nothing to stop, but a client streaming it must be released
@@ -229,7 +245,7 @@ class TestApplyMultitaskStrategy:
         pending = _fake_run(run_id="p1", status="pending")
         session = _session_with_active([running, pending])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(session, "thread-1", "rollback", _USER)
 
         assert should_run is False
         assert cancel_ids == ["r1", "p1"]  # p1 cannot start (its start CAS fails); its stream is closed
@@ -243,7 +259,7 @@ class TestApplyMultitaskStrategy:
         queued = _fake_run(run_id="q1", status="queued")
         session = _session_with_active([queued])
 
-        should_run, cancel_ids, target = await _apply_multitask_strategy(
+        should_run, cancel_ids, target, _ended = await _apply_multitask_strategy(
             session, "thread-1", "enqueue", _USER, is_resume=True
         )
 
@@ -383,7 +399,7 @@ class TestPreemptionWhileCancellationInProgress:
         runs = [original]
         session = _session_with_mutable_runs(runs)
 
-        should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", strategy, _USER)
+        should_run, cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", strategy, _USER)
         assert should_run is False
         assert cancel_ids == ["run-a"]
         runs.append(_fake_run("run-b", "queued"))
@@ -391,7 +407,7 @@ class TestPreemptionWhileCancellationInProgress:
         task.cancel()
         await asyncio.wait_for(cancelling.wait(), timeout=1)
 
-        should_run, _, _ = await _apply_multitask_strategy(session, "thread-1", strategy, _USER)
+        should_run, _, _, _ended = await _apply_multitask_strategy(session, "thread-1", strategy, _USER)
 
         assert not task.done()
         assert should_run is False, "Run C must wait while pre-empted run A is still exiting"
@@ -413,7 +429,7 @@ class TestPreemptionWhileCancellationInProgress:
         fake_job = MagicMock()
         fake_job.identity.run_id = "run-b"
 
-        should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", strategy, _USER)
+        should_run, cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", strategy, _USER)
         assert should_run is False
         assert cancel_ids == ["run-a"]
         runs.append(replacement)
@@ -466,17 +482,16 @@ class TestDispatchNextForThread:
         assert ex.submitted == []
         assert queued.status == "queued"
 
-    @pytest.mark.parametrize("strategy", ["interrupt", "rollback"])
     @pytest.mark.asyncio
-    async def test_preemption_replacement_is_promoted_onto_a_pause_under_reject(
-        self, strategy: str, monkeypatch: pytest.MonkeyPatch
+    async def test_run_flagged_by_the_gate_is_promoted_onto_a_pause_under_reject(
+        self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # The run it pre-empted paused before its cancel landed: the replacement was admitted before
-        # that pause, so it is not held back by it (else it would stay parked until a resume or cancel).
+        # The gate flags a parked update/goto and a pre-emption's replacement; either still starts once
+        # the run ahead of it pauses (else it would stay parked until a resume or cancel).
         monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
         ex = _RecordingExecutor()
         replacement = _fake_run(run_id="replacement", status="queued")
-        replacement.multitask_strategy = strategy
+        replacement.execution_params = {RUNS_ON_PAUSE_KEY: True}
         session = AsyncMock()
         session.execute = AsyncMock()
         session.commit = AsyncMock()
@@ -510,7 +525,7 @@ class TestDispatchNextForThread:
     @pytest.mark.asyncio
     async def test_corrupt_queued_row_is_failed_and_the_next_one_promoted(self) -> None:
         # A row whose execution_params cannot be rebuilt (KeyError, not just ValueError) is
-        # marked error and the run parked behind it is promoted in the same dispatch.
+        # ended as error and the run parked behind it is promoted in the same dispatch.
         ex = _RecordingExecutor()
         corrupt = _fake_run(run_id="bad", status="queued")
         good = _fake_run(run_id="good", status="queued")
@@ -527,11 +542,23 @@ class TestDispatchNextForThread:
         with (
             patch("aegra_api.services.base_executor._get_session_maker", return_value=_make_session_maker(session)),
             patch("aegra_api.services.base_executor.RunJob.from_run_orm", side_effect=[KeyError("graph_id"), fake_job]),
+            patch("aegra_api.services.base_executor.end_runs", new_callable=AsyncMock) as end_runs,
+            patch("aegra_api.services.base_executor.report_ended") as report,
+            patch(
+                "aegra_api.services.base_executor.streaming_service.signal_run_error", new_callable=AsyncMock
+            ) as signal_error,
         ):
             await ex.dispatch_next_for_thread("thread-1")
 
-        assert corrupt.status == "error"
-        assert "graph_id" in corrupt.error_message
+        # Ended through end_runs (guarded write, then reported and its stream closed), then the next run goes.
+        ended_where = str(end_runs.await_args.args[2].compile(compile_kwargs={"literal_binds": True}))
+        assert "'bad'" in ended_where
+        outcome = end_runs.await_args.args[1]
+        assert outcome.status == "error" and "graph_id" in outcome.error["message"]
+        report.assert_called_once_with(end_runs.return_value, outcome)
+        signal_error.assert_awaited_once()
+        assert signal_error.await_args.args[0] == "bad"
+        assert "graph_id" not in signal_error.await_args.args[1]  # no exception detail on the stream
         assert good.status == "pending"
         assert ex.submitted == [fake_job]
 
@@ -829,7 +856,8 @@ def _collapse_settle(monkeypatch: pytest.MonkeyPatch, status: str | None) -> Non
 
 
 class TestValidateResumeCommand:
-    """Admission-time guard tying a run's input mode to the thread's interrupt state."""
+    """Pre-lock command checks: shape, and that a resume targets a paused thread. Whether other input may
+    start on a paused thread is the gate's call (TestGatePausedThreadUnderLock)."""
 
     @pytest.mark.asyncio
     async def test_fresh_input_on_paused_thread_admitted_by_default(self) -> None:
@@ -839,17 +867,12 @@ class TestValidateResumeCommand:
         await _validate_resume_command(session, "thread-1", None, _USER)  # no raise
 
     @pytest.mark.asyncio
-    async def test_fresh_input_on_paused_thread_rejected_409_under_reject(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Opt-in for approval flows: a stray message must not consume the pending interrupt.
+    async def test_fresh_input_is_left_to_the_gate_under_reject(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The pause is only final under the gate's thread lock, so the policy is enforced there alone.
         monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
         session = _session_with_thread("interrupted")
-
-        with pytest.raises(HTTPException) as exc:
-            await _validate_resume_command(session, "thread-1", None, _USER)
-
-        assert exc.value.status_code == 409
+        await _validate_resume_command(session, "thread-1", None, _USER)  # no raise
+        session.scalar.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_fresh_input_on_idle_thread_allowed(self) -> None:
@@ -891,17 +914,10 @@ class TestValidateResumeCommand:
         await _validate_resume_command(session, "thread-1", {"resume": None}, _USER)  # no raise
 
     @pytest.mark.parametrize("command", [{"update": {}}, {"goto": []}])
-    @pytest.mark.asyncio
-    async def test_empty_container_command_on_paused_thread_rejected_under_reject(
-        self, command: dict[str, object], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_empty_container_command_is_not_a_state_op(self, command: dict[str, object]) -> None:
         # Empty update/goto produce no LangGraph writes and would crash a paused thread to
-        # 'error'; truthiness classification routes them to the 409 gate, keeping the pause.
-        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
-        session = _session_with_thread("interrupted")
-        with pytest.raises(HTTPException) as exc:
-            await _validate_resume_command(session, "thread-1", command, _USER)
-        assert exc.value.status_code == 409
+        # 'error'; truthiness classification leaves them to the gate's 409, keeping the pause.
+        assert _is_state_op(command) is False
 
     @pytest.mark.asyncio
     async def test_truthy_update_command_still_allowed(self) -> None:
@@ -1086,8 +1102,7 @@ class TestInterruptUnownedRunDispatch:
 
 
 class TestGatePausedThreadUnderLock:
-    """The pre-lock pause check in _validate_resume_command can race the active run pausing;
-    under the admission lock the policy must hold again."""
+    """The paused-thread policy is enforced under the admission lock, where the pause is final."""
 
     @staticmethod
     def _paused_session() -> AsyncMock:
@@ -1102,13 +1117,13 @@ class TestGatePausedThreadUnderLock:
             await _apply_multitask_strategy(self._paused_session(), "thread-1", "enqueue", _USER)
         assert exc.value.status_code == 409
 
-    @pytest.mark.parametrize("kwargs", [{"is_resume": True}, {"may_run_on_pause": True}])
+    @pytest.mark.parametrize("kwargs", [{"is_resume": True, "may_run_on_pause": True}, {"may_run_on_pause": True}])
     @pytest.mark.asyncio
     async def test_resume_and_state_ops_still_admitted_under_reject(
         self, kwargs: dict[str, bool], monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
-        should_run, _, _ = await _apply_multitask_strategy(
+        should_run, _, _, _ended = await _apply_multitask_strategy(
             self._paused_session(), "thread-1", "enqueue", _USER, **kwargs
         )
         assert should_run is True
@@ -1116,7 +1131,7 @@ class TestGatePausedThreadUnderLock:
     @pytest.mark.asyncio
     async def test_fresh_input_admitted_by_default(self) -> None:
         assert settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "admit"
-        should_run, _, _ = await _apply_multitask_strategy(self._paused_session(), "thread-1", "enqueue", _USER)
+        should_run, _, _, _ended = await _apply_multitask_strategy(self._paused_session(), "thread-1", "enqueue", _USER)
         assert should_run is True
 
 
@@ -1129,7 +1144,7 @@ class TestGatePreemptionOccupancy:
         active.execution_params = {"execution": {"command": None}}
         session = _session_with_active([active])
 
-        should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
 
         assert should_run is False  # parked until run-1's task exits
         assert cancel_ids == ["run-1"]  # the stop request goes through the broker
@@ -1146,7 +1161,7 @@ class TestGatePreemptionOccupancy:
         active.lease_expires_at = expired
         session = _session_with_active([active])
 
-        should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
 
         # An expired lease does not prove the worker stopped: a late one stops on the stamp, a dead
         # one's run is ended by the reaper, and only then does the parked run start.
@@ -1163,7 +1178,7 @@ class TestGatePreemptionOccupancy:
         monkeypatch.setitem(active_runs, "run-1", MagicMock())
         session = _session_with_active([active])
 
-        should_run, _cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, _cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
 
         assert should_run is False
         assert active.status == "running"
@@ -1192,7 +1207,7 @@ class TestGateResumeInFlightProtection:
         resume.execution_params = {"execution": {"command": {"resume": "answer"}}}
         session = _session_with_active([resume])
 
-        should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", "enqueue", _USER)
+        should_run, cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", "enqueue", _USER)
 
         assert should_run is False
         assert cancel_ids == []
@@ -1203,7 +1218,7 @@ class TestGateResumeInFlightProtection:
         plain.execution_params = {"execution": {"command": None}}
         session = _session_with_active([plain])
 
-        should_run, cancel_ids, _ = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
+        should_run, cancel_ids, _, _ended = await _apply_multitask_strategy(session, "thread-1", "interrupt", _USER)
 
         assert should_run is False  # admitted (no 409); parked until run-1 exits
         assert cancel_ids == ["run-1"]

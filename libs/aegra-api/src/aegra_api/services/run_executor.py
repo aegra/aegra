@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from sqlalchemy.exc import SQLAlchemyError
 
 from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
@@ -22,7 +23,13 @@ from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
-from aegra_api.services.run_status import dispatch_next_queued_run, finalize_run, get_run_status, start_run
+from aegra_api.services.run_status import (
+    dispatch_next_queued_run,
+    finalize_run,
+    get_run_status,
+    is_run_finished,
+    start_run,
+)
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService, ThreadValues
 from aegra_api.services.webhook_delivery import finish_executing
@@ -44,11 +51,13 @@ _TIMEOUT_ERROR = "Job exceeded maximum execution time"
 _TIMEOUT_SAFE_MESSAGE = "TimeoutError: execution failed"
 
 
-async def execute_run(job: RunJob) -> None:
+async def execute_run(job: RunJob, *, owner: str | None = None) -> None:
     """Execute a graph run, stream events to the broker, and update DB.
 
     Handles the full lifecycle: status transitions, event streaming,
-    interrupt detection, cancellation, and error signaling.
+    interrupt detection, cancellation, and error signaling. ``owner`` is the
+    worker holding the run's claim (None in dev mode): the run starts and ends
+    only while no other worker holds it.
     """
     run_id = job.identity.run_id
     thread_id = job.identity.thread_id
@@ -61,11 +70,11 @@ async def execute_run(job: RunJob) -> None:
     executing_runs.add(run_id)
 
     try:
-        if not await start_run(run_id, user_id=user_id):
+        if not await start_run(run_id, user_id=user_id, owner=owner):
             # Ended or pre-empted before it started. A pre-empted run is still active and only this task
             # ends it; for an ended one the finalize is a no-op. Either way it promotes a parked replacement.
             logger.info("Run ended or pre-empted before execution started", run_id=run_id)
-            await _finalize(
+            finalized = await _finalize(
                 run_id,
                 thread_id,
                 user_id=user_id,
@@ -73,7 +82,11 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="idle",
                 output={},
                 webhook_job=job,
+                owner=owner,
             )
+            if not finalized and await _held_elsewhere(run_id, owner):
+                resumes_elsewhere = True
+                return
             await _best_effort_signal(streaming_service.signal_run_cancelled, run_id)
             return
         started_at = datetime.now(UTC)
@@ -89,6 +102,7 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="interrupted",
                 output=final_output.data,
                 webhook_job=job,
+                owner=owner,
                 thread_values=result.thread_values,
             )
         else:
@@ -100,6 +114,7 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="idle",
                 output=final_output.data,
                 webhook_job=job,
+                owner=owner,
                 thread_values=result.thread_values,
             )
 
@@ -126,6 +141,7 @@ async def execute_run(job: RunJob) -> None:
                 error=_TIMEOUT_ERROR,
                 error_type="TimeoutError",
                 webhook_job=job,
+                owner=owner,
                 thread_values=result.thread_values,
             )
             if finalized:
@@ -144,6 +160,7 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="idle",
                 output={},
                 webhook_job=job,
+                owner=owner,
                 thread_values=result.thread_values,
             )
             if finalized:
@@ -163,6 +180,7 @@ async def execute_run(job: RunJob) -> None:
             error_type=type(exc).__name__,
             webhook_job=job,
             thread_values=result.thread_values,
+            owner=owner,
         )
         if finalized:
             await _best_effort_signal(streaming_service.signal_run_error, run_id, safe_message, type(exc).__name__)
@@ -176,6 +194,9 @@ async def execute_run(job: RunJob) -> None:
         _timeout_cancellations.discard(run_id)
         active_runs.pop(run_id, None)
         finish_executing(job, values=result.state, run_started_at=started_at)
+        # A run refused before it started was checked where it was refused.
+        if not resumes_elsewhere and not finalized and started_at is not None:
+            resumes_elsewhere = await _held_elsewhere(run_id, owner)
         if not resumes_elsewhere:
             await streaming_service.cleanup_run(run_id)
             await _signal_run_done(run_id)
@@ -190,10 +211,50 @@ async def execute_run(job: RunJob) -> None:
 _pending_finalizes: set[asyncio.Task[bool]] = set()
 
 
-async def _finalize(run_id: str, thread_id: str, *, user_id: str, **values: Any) -> bool:
+async def _held_elsewhere(run_id: str, owner: str | None) -> bool:
+    """After a worker's start or finalize was refused: true while the run is still open, so another
+    worker took it over after this one's lease lapsed. Its stream is then that worker's to signal
+    and clean up."""
+    if owner is None:
+        return False
+    try:
+        return not await is_run_finished(run_id)
+    except (SQLAlchemyError, OSError):
+        logger.warning("Could not read run status after a refused write", run_id=run_id)
+        return False
+
+
+async def _finalize(
+    run_id: str,
+    thread_id: str,
+    *,
+    user_id: str,
+    status: str,
+    thread_status: str,
+    webhook_job: RunJob | None,
+    output: Any = None,
+    error: str | None = None,
+    error_type: str = "Error",
+    thread_values: ThreadValues | None = None,
+    owner: str | None = None,
+) -> bool:
     """``finalize_run`` shielded from task cancellation: a stop request landing mid-finalize must
     not abort the write, since once the task has exited nothing else terminalizes the row."""
-    pending = asyncio.ensure_future(finalize_run(run_id, thread_id, user_id=user_id, **values))
+    pending = asyncio.ensure_future(
+        finalize_run(
+            run_id,
+            thread_id,
+            user_id=user_id,
+            status=status,
+            thread_status=thread_status,
+            webhook_job=webhook_job,
+            output=output,
+            error=error,
+            error_type=error_type,
+            thread_values=thread_values,
+            owner=owner,
+        )
+    )
     _pending_finalizes.add(pending)
     pending.add_done_callback(_pending_finalizes.discard)
     return await asyncio.shield(pending)

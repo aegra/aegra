@@ -21,6 +21,7 @@ from aegra_api.services.run_status import (
     end_preempted_runs,
     end_runs,
     finalize_overdue_preemptions,
+    interrupt_requested_expr,
     is_run_finished,
     settle_ended_runs,
 )
@@ -42,6 +43,7 @@ class LocalExecutor(BaseExecutor):
     # RECOVER_ORPHANED_RUNS_ON_STARTUP: with two instances up, the other one's runs look orphaned too.
     _started_at: datetime | None = None
     _orphans_recovered: bool = True
+    _sweep_task: asyncio.Task[None] | None = None
 
     async def submit(self, job: RunJob) -> None:
         # Deferred import: run_executor imports services that reference
@@ -111,18 +113,13 @@ class LocalExecutor(BaseExecutor):
         try:
             if not self._orphans_recovered:
                 self._orphans_recovered = await self._recover_orphans()
-            for run_id in await self._finalize_overdue_preemptions():
+            for run_id in await finalize_overdue_preemptions():
                 task = active_runs.get(run_id)
                 if task is not None and not task.done():
                     task.cancel()
             await self.recover_stranded_queues()
         except Exception:
             logger.exception("Recovery sweep failed")
-
-    @staticmethod
-    async def _finalize_overdue_preemptions() -> list[str]:
-        async with _get_session_maker()() as session:
-            return await finalize_overdue_preemptions(session)
 
     async def _recover_orphans(self) -> bool:
         """End the previous process's runs (last written before this one started, no task here) as their
@@ -135,7 +132,7 @@ class LocalExecutor(BaseExecutor):
         try:
             async with _get_session_maker()() as session:
                 preempted = await end_preempted_runs(session, *orphaned)
-                errored = await end_runs(session, errored_outcome, *orphaned)
+                errored = await end_runs(session, errored_outcome, interrupt_requested_expr().is_(None), *orphaned)
                 await session.commit()
                 if preempted or errored:
                     logger.warning("Ended runs orphaned by the previous process", count=len(preempted) + len(errored))
@@ -150,11 +147,11 @@ class LocalExecutor(BaseExecutor):
         # No new promotions past this point, and any in-flight one has submitted
         # before we start cancelling — so it is drained below, not orphaned.
         await self._begin_shutdown()
-        sweep_task = getattr(self, "_sweep_task", None)
-        if sweep_task is not None:
-            sweep_task.cancel()
+        if self._sweep_task is not None:
+            self._sweep_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await sweep_task
+                await self._sweep_task
+            self._sweep_task = None
         tasks_to_cancel = [task for task in active_runs.values() if not task.done()]
         for task in tasks_to_cancel:
             task.cancel()

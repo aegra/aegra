@@ -7,7 +7,7 @@ resume-command validation, and config/context merging logic.
 import asyncio
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from uuid import uuid4
 
 import structlog
@@ -38,6 +38,7 @@ from aegra_api.services.run_status import (
     ACTIVE_RUN_STATES,
     OPEN_RUN_STATES,
     QUEUED_RUN_STATE,
+    RUNS_ON_PAUSE_KEY,
     EndedRun,
     ended_run_of,
     mark_interrupt_requested,
@@ -68,8 +69,8 @@ _RESUME_SETTLE_INTERVAL_SECONDS = 0.1
 async def _validate_resume_command(
     session: AsyncSession, thread_id: str, command: dict[str, Any] | None, user: User
 ) -> None:
-    """Validate input against the thread's pause state: ``resume`` needs a paused thread; plain input on
-    a paused thread would consume the pending interrupt."""
+    """Validate a command: its shape, and that a ``resume`` targets a paused thread. Whether other input
+    may start on a paused thread is decided by the admission gate, under the thread lock."""
     if command is not None:
         # Reject a malformed command shape up front (e.g. {'goto': [0]}) so it can't bypass the
         # gate and crash to 'error' mid-run — which on a paused thread would corrupt the HITL pause.
@@ -77,44 +78,27 @@ async def _validate_resume_command(
             map_command_to_langgraph(command)
         except (TypeError, KeyError, ValueError, AttributeError) as exc:
             raise HTTPException(status_code=422, detail=f"Invalid command: {exc}") from exc
-    resume_shaped = _is_resume(command)
-    if not resume_shaped and _is_state_op(command):
-        # A deliberate update/goto manipulates state directly and is allowed on a paused thread;
-        # safe only while LangGraph ignores unknown goto targets instead of raising mid-run.
+    if not _is_resume(command):
         return
 
     thread_stmt = select(ThreadORM).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
     thread = await session.scalar(thread_stmt)
-    if resume_shaped:
-        if not thread:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
-        status = thread.status
-        if status != "interrupted":
-            # Not interrupted on the request session's snapshot — poll fresh sessions in
-            # case finalize_run's commit is still in flight.
-            maker = _get_session_maker()
-            for _ in range(_RESUME_SETTLE_ATTEMPTS):
-                await asyncio.sleep(_RESUME_SETTLE_INTERVAL_SECONDS)
-                async with maker() as fresh:
-                    fresh_thread = await fresh.scalar(thread_stmt)
-                if fresh_thread is not None and fresh_thread.status == "interrupted":
-                    status = "interrupted"
-                    break
-        if status != "interrupted":
-            raise HTTPException(400, "Cannot resume: thread is not in interrupted state")
-        return
-    if (
-        thread is not None
-        and thread.status == "interrupted"
-        and settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject"
-    ):
-        # Under `admit` the run goes through: LangGraph restarts from __start__ and drops the
-        # pending interrupt; message vs resume then serialize under the admission lock.
-        raise HTTPException(
-            409,
-            "Thread is paused on a human-in-the-loop interrupt; resume it with "
-            "command={'resume': ...} instead of starting a new run",
-        )
+    if not thread:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    status = thread.status
+    if status != "interrupted":
+        # Not interrupted on the request session's snapshot — poll fresh sessions in
+        # case finalize_run's commit is still in flight.
+        maker = _get_session_maker()
+        for _ in range(_RESUME_SETTLE_ATTEMPTS):
+            await asyncio.sleep(_RESUME_SETTLE_INTERVAL_SECONDS)
+            async with maker() as fresh:
+                fresh_thread = await fresh.scalar(thread_stmt)
+            if fresh_thread is not None and fresh_thread.status == "interrupted":
+                status = "interrupted"
+                break
+    if status != "interrupted":
+        raise HTTPException(400, "Cannot resume: thread is not in interrupted state")
 
 
 _THREAD_NAME_MAX_LENGTH = 100
@@ -291,6 +275,15 @@ def _is_resume_run(run: RunORM) -> bool:
     return isinstance(command, dict) and _is_resume(command)
 
 
+class Admission(NamedTuple):
+    """The gate's decision for a new run."""
+
+    should_run: bool  # start now; otherwise park it as ``queued``
+    cancel_ids: list[str]  # pre-empted runs: stop their task (if any) and close their stream after commit
+    rollback_target: str | None  # the pre-empted run a rollback forks from
+    ended: list[EndedRun]  # runs the gate made terminal itself: report them after commit
+
+
 async def _apply_multitask_strategy(
     session: AsyncSession,
     thread_id: str,
@@ -299,19 +292,18 @@ async def _apply_multitask_strategy(
     *,
     is_resume: bool = False,
     may_run_on_pause: bool = False,
-    ended: list[EndedRun] | None = None,
-) -> tuple[bool, list[str], str | None]:
+) -> Admission:
     """Resolve a new run against the thread's in-flight runs under thread-then-run ``FOR UPDATE``
-    locks (matching finalize_run); returns ``(should_run, cancel_ids, rollback_target_run_id)``.
-    Runs it makes terminal itself are appended to ``ended`` for the caller to report after commit."""
+    locks (matching finalize_run). ``may_run_on_pause``: a resume or an update/goto command, which may
+    start on a thread paused on a human-in-the-loop interrupt under the ``reject`` policy."""
     await session.execute(
         select(ThreadORM.thread_id)
         .where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
         .with_for_update()
     )
-    if not (is_resume or may_run_on_pause) and settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject":
-        # The pre-lock check in _validate_resume_command can race the active run pausing;
-        # under the lock the pause is final, so the policy must hold here too.
+    if not may_run_on_pause and settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject":
+        # Fresh input would consume the pending interrupt. Under ``admit`` it goes through: LangGraph
+        # restarts from __start__ and drops the interrupt. Under the lock the pause is final.
         thread_status = await session.scalar(
             select(ThreadORM.status).where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user.identity)
         )
@@ -338,20 +330,19 @@ async def _apply_multitask_strategy(
         # behind running/pending ones, which under the lock also rejects a second concurrent resume.
         if any(run.status in ACTIVE_RUN_STATES for run in active):
             raise HTTPException(status_code=409, detail=f"Thread '{thread_id}' already has an active run")
-        return True, [], None
+        return Admission(True, [], None, [])
     if not active:
-        return True, [], None
+        return Admission(True, [], None, [])
 
     if strategy == "reject":
         raise HTTPException(status_code=409, detail=f"Thread '{thread_id}' already has an active run")
     if strategy == "enqueue":
-        return False, [], None
+        return Admission(False, [], None, [])
 
     # interrupt / rollback: abandon the active run and everything queued behind it. The new run
     # starts now unless a pre-empted run is still executing, then as soon as it exits.
-    # cancel_ids lists every pre-empted run: the caller stops its task (if any) and closes
-    # its stream after commit.
     cancel_ids: list[str] = []
+    ended: list[EndedRun] = []
     rollback_target: str | None = None
     wait_for_running = False
     now = datetime.now(UTC)
@@ -359,7 +350,7 @@ async def _apply_multitask_strategy(
         cancel_ids.append(run.run_id)
         if run.status == QUEUED_RUN_STATE:
             # Parked behind the active run: drop it so it does not execute after the new run.
-            _end_locked_run(run, now, ended)
+            ended.append(_end_locked_run(run, now))
             continue
         if _is_resume_run(run):
             # Cancelling an in-flight resume and running fresh input would land the new
@@ -373,28 +364,25 @@ async def _apply_multitask_strategy(
         if strategy == "rollback" and rollback_target is None:
             rollback_target = run.run_id
         if run.status == "running" and may_still_execute(run):
-            # Its row stays ``running`` until its task has exited (own finalize writes ``interrupted``);
-            # the stamp outlives a lost pub/sub cancel: heartbeat, reaper, drain and sweep honour it.
-            # A claim whose lease expired waits too: a late worker stops on the stamp, a dead one's
-            # run is ended by the reaper, and either then promotes the run parked below.
+            # It keeps the thread until its task exits and finalizes it; the stamp backs up the cancel.
+            # An expired claim counts too: the worker may be late, not dead (the reaper ends a dead one).
             mark_interrupt_requested(run, now=now)
             wait_for_running = True
             continue
         # Never started (its start CAS fails once this commits) or no task and no worker claim:
         # nothing can still write for it, so it is interrupted here and nobody waits for it.
-        _end_locked_run(run, now, ended)
-    return not wait_for_running, cancel_ids, rollback_target
+        ended.append(_end_locked_run(run, now))
+    return Admission(not wait_for_running, cancel_ids, rollback_target, ended)
 
 
-def _end_locked_run(run: RunORM, now: datetime, ended: list[EndedRun] | None) -> None:
+def _end_locked_run(run: RunORM, now: datetime) -> EndedRun:
     """The gate's terminal write, on a row it holds ``FOR UPDATE``: the run ends ``interrupted`` with
-    any claim dropped (as ``end_runs`` writes it), and is reported once the gate commits."""
+    any claim dropped (as ``end_runs`` writes it), to be reported once the gate commits."""
     run.status = "interrupted"
     run.claimed_by = None
     run.lease_expires_at = None
     run.updated_at = now
-    if ended is not None:
-        ended.append(ended_run_of(run))
+    return ended_run_of(run)
 
 
 _DURABILITY_ADAPTER: TypeAdapter[Durability] = TypeAdapter(Durability)
@@ -554,17 +542,12 @@ async def _prepare_run(
     # interrupt/rollback the active run. None defaults to enqueue.
     strategy = request.multitask_strategy or MULTITASK_DEFAULT
     is_resume = _is_resume(request.command)
-    ended_by_gate: list[EndedRun] = []
-    should_run, cancel_ids, rollback_target = await _apply_multitask_strategy(
-        session,
-        thread_id,
-        strategy,
-        user,
-        is_resume=is_resume,
-        may_run_on_pause=is_resume or _is_state_op(request.command),
-        ended=ended_by_gate,
+    may_run_on_pause = is_resume or _is_state_op(request.command)
+    admission = await _apply_multitask_strategy(
+        session, thread_id, strategy, user, is_resume=is_resume, may_run_on_pause=may_run_on_pause
     )
-    run_status = initial_status if should_run else "queued"
+    should_run, cancel_ids, rollback_target = admission.should_run, admission.cancel_ids, admission.rollback_target
+    run_status = initial_status if should_run else QUEUED_RUN_STATE
     if should_run:
         # A parked run leaves the thread status alone: it is busy with the run ahead of it, or
         # paused on an interrupt that a queued run must not look like it has cleared.
@@ -625,6 +608,10 @@ async def _prepare_run(
         "thread_id": thread_id,
         "graph_id": assistant.graph_id,
     }
+    if not should_run and (may_run_on_pause or strategy in ("interrupt", "rollback")):
+        # A pre-emption's replacement was admitted before the run it pre-empted could pause, so it
+        # still starts if that run pauses; an update/goto may start on a pause anyway.
+        exec_params[RUNS_ON_PAUSE_KEY] = True
 
     run_orm = RunORM(
         run_id=run_id,
@@ -644,13 +631,12 @@ async def _prepare_run(
     session.add(run_orm)
     await session.commit()
     # This commit ended the runs the gate interrupted itself (parked, never started, executor gone).
-    report_ended(ended_by_gate, RunOutcome(status="interrupted"))
+    report_ended(admission.ended, RunOutcome(status="interrupted"))
 
     run = Run.model_validate(run_orm)
 
-    # Cancel after commit: a live run's finalize takes the thread lock too, writes ``interrupted``
-    # and dispatches the run parked just below. A run that never gets a task has nobody else to
-    # end its stream, so every pre-empted run's stream is closed here.
+    # After commit, since a live run's finalize needs the thread lock. Every pre-empted run's stream is
+    # closed here: one that never gets a task has nobody else to close it.
     for cancelled_id in cancel_ids:
         await streaming_service.cancel_run(cancelled_id)
         try:

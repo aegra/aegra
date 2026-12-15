@@ -16,7 +16,7 @@ from pydantic import (
 from pydantic.config import JsonDict
 
 from aegra_api.models.enums import MULTITASK_DEFAULT, MultitaskStrategy
-from aegra_api.utils.status_compat import validate_run_status
+from aegra_api.utils.status_compat import public_run_status, validate_run_status
 
 logger = structlog.getLogger(__name__)
 
@@ -303,11 +303,7 @@ class Run(BaseModel):
         """Validate status conforms to API specification."""
         if not isinstance(v, str):
             raise ValueError(f"Status must be a string, got {type(v)}")
-        # 'queued' is internal (double-texting park state); the LangGraph SDK's closed
-        # RunStatus vocabulary has no such value, so the wire reports it as 'pending'.
-        if v == "queued":
-            return "pending"
-        return validate_run_status(v)
+        return validate_run_status(public_run_status(v))
 
 
 def _drop_required(schema: JsonDict) -> None:

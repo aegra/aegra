@@ -28,34 +28,11 @@ def _make_session_maker(session: AsyncMock) -> MagicMock:
     return maker
 
 
-# Captured before the autouse stub below replaces it, so the wrapper itself can be tested.
-_REAL_OVERDUE_SWEEP = LeaseReaper._finalize_overdue_preemptions
-
-
 @pytest.fixture(autouse=True)
 def _no_overdue_preemptions(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_reap also sweeps pre-empted runs past their timeout; that path has its own tests in
+    """_reap also sweeps stopped runs past their timeout; that path has its own tests in
     test_run_status, keep it off the mocked sessions here."""
-    monkeypatch.setattr(LeaseReaper, "_finalize_overdue_preemptions", AsyncMock(return_value=[]))
-
-
-class TestOverdueSweepWrapper:
-    @pytest.mark.asyncio
-    async def test_runs_the_shared_sweep_on_a_fresh_session(self) -> None:
-        session = AsyncMock()
-        maker = _make_session_maker(session)
-
-        with (
-            patch("aegra_api.services.lease_reaper._get_session_maker", return_value=maker),
-            patch(
-                "aegra_api.services.lease_reaper.finalize_overdue_preemptions",
-                new_callable=AsyncMock,
-                return_value=["run-1"],
-            ) as sweep,
-        ):
-            assert await _REAL_OVERDUE_SWEEP() == ["run-1"]
-
-        sweep.assert_awaited_once_with(session)
+    monkeypatch.setattr(lease_reaper_module, "finalize_overdue_preemptions", AsyncMock(return_value=[]))
 
 
 class TestFindRecoverable:
@@ -391,7 +368,7 @@ class TestReap:
         before = _recovered_count("preempt_timeout")
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], [])),
-            patch.object(LeaseReaper, "_finalize_overdue_preemptions", side_effect=_sweep),
+            patch.object(lease_reaper_module, "finalize_overdue_preemptions", side_effect=_sweep),
             patch.object(lease_reaper_module.executor, "recover_stranded_queues", side_effect=_scan),
         ):
             await reaper._reap()

@@ -34,6 +34,31 @@ async def _wait_terminal(client: httpx.AsyncClient, thread_id: str, run_id: str,
     raise AssertionError(f"run {run_id} did not settle within {timeout}s")
 
 
+async def _wait_running(client: httpx.AsyncClient, thread_id: str, run_id: str, timeout: float = 15.0) -> None:
+    """Poll until the run is executing, instead of sleeping a fixed time that a loaded CI box can outrun."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while asyncio.get_running_loop().time() < deadline:
+        resp = await client.get(f"/threads/{thread_id}/runs/{run_id}")
+        resp.raise_for_status()
+        if resp.json().get("status") == "running":
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"run {run_id} did not start within {timeout}s")
+
+
+async def _turns(client: httpx.AsyncClient, thread_id: str) -> list[str]:
+    """The thread's messages as ``"<type>:<marker>"``, in order (an AI echo carries the marker it answered)."""
+    resp = await client.get(f"/threads/{thread_id}/state")
+    resp.raise_for_status()
+    turns = []
+    for message in resp.json()["values"]["messages"]:
+        content = json.loads(message["content"])
+        if message["type"] == "ai":
+            content = json.loads(content["echo"])
+        turns.append(f"{message['type']}:{content.get('_m')}")
+    return turns
+
+
 async def _setup(client: httpx.AsyncClient) -> tuple[str, str]:
     a = await client.post("/assistants", json={"graph_id": GRAPH, "if_exists": "do_nothing"})
     a.raise_for_status()
@@ -55,16 +80,18 @@ async def test_default_strategy_enqueues_e2e() -> None:
     """A run created with no strategy queues behind the active run (default=enqueue)."""
     async with httpx.AsyncClient(base_url=_base_url(), timeout=60) as client:
         aid, tid = await _setup(client)
-        a = await client.post(f"/threads/{tid}/runs", json=_body(aid, "enqueue"))
+        a = await client.post(f"/threads/{tid}/runs", json=_slow_marker_body(aid, "A"))
         a.raise_for_status()
-        await asyncio.sleep(1.0)
-        b = await client.post(f"/threads/{tid}/runs", json=_body(aid, None))
+        await _wait_running(client, tid, a.json()["run_id"])
+        b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "B"))
         b.raise_for_status()
 
         # Internal 'queued' is reported as 'pending' on the wire (SDK vocabulary).
         assert b.json()["status"] == "pending"
         assert await _wait_terminal(client, tid, a.json()["run_id"]) == "success"
         assert await _wait_terminal(client, tid, b.json()["run_id"]) == "success"
+        # B started from A's final state: run concurrently, B's input would land inside A's turn.
+        assert await _turns(client, tid) == ["human:A", "ai:A", "human:B", "ai:B"]
 
 
 @pytest.mark.e2e
@@ -74,7 +101,7 @@ async def test_reject_returns_409_e2e() -> None:
         aid, tid = await _setup(client)
         a = await client.post(f"/threads/{tid}/runs", json=_body(aid, "enqueue"))
         a.raise_for_status()
-        await asyncio.sleep(1.0)
+        await _wait_running(client, tid, a.json()["run_id"])
 
         b = await client.post(f"/threads/{tid}/runs", json=_body(aid, "reject"))
 
@@ -88,11 +115,11 @@ async def test_enqueue_runs_after_active_e2e() -> None:
     """The queued run only leaves 'queued' after the active run finishes."""
     async with httpx.AsyncClient(base_url=_base_url(), timeout=60) as client:
         aid, tid = await _setup(client)
-        a = await client.post(f"/threads/{tid}/runs", json=_body(aid, "enqueue"))
+        a = await client.post(f"/threads/{tid}/runs", json=_slow_marker_body(aid, "A", "enqueue"))
         a.raise_for_status()
         rid_a = a.json()["run_id"]
-        await asyncio.sleep(1.0)
-        b = await client.post(f"/threads/{tid}/runs", json=_body(aid, "enqueue"))
+        await _wait_running(client, tid, rid_a)
+        b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "B", "enqueue"))
         b.raise_for_status()
         rid_b = b.json()["run_id"]
 
@@ -104,6 +131,7 @@ async def test_enqueue_runs_after_active_e2e() -> None:
 
         assert await _wait_terminal(client, tid, rid_a) == "success"
         assert await _wait_terminal(client, tid, rid_b) == "success"
+        assert await _turns(client, tid) == ["human:A", "ai:A", "human:B", "ai:B"]
 
 
 @pytest.mark.e2e
@@ -115,7 +143,7 @@ async def test_interrupt_drops_queued_double_text_e2e() -> None:
         a = await client.post(f"/threads/{tid}/runs", json=_slow_marker_body(aid, "ACTIVE-A"))
         a.raise_for_status()
         rid_a = a.json()["run_id"]
-        await asyncio.sleep(1.0)  # A is running
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "QUEUED-B", "enqueue"))
         b.raise_for_status()
         rid_b = b.json()["run_id"]
@@ -140,7 +168,7 @@ async def test_interrupt_cancels_active_e2e() -> None:
         a = await client.post(f"/threads/{tid}/runs", json=_body(aid, "enqueue"))
         a.raise_for_status()
         rid_a = a.json()["run_id"]
-        await asyncio.sleep(1.0)
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_body(aid, "interrupt"))
         b.raise_for_status()
 
@@ -161,7 +189,7 @@ async def test_rollback_cancels_active_e2e() -> None:
         a = await client.post(f"/threads/{tid}/runs", json=_body(aid, "enqueue"))
         a.raise_for_status()
         rid_a = a.json()["run_id"]
-        await asyncio.sleep(1.0)
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_body(aid, "rollback"))
         b.raise_for_status()
 
@@ -233,7 +261,8 @@ async def test_rollback_reverts_active_run_e2e() -> None:
 
         a = await client.post(f"/threads/{tid}/runs", json=_slow_marker_body(aid, "ACTIVE-A"))
         a.raise_for_status()
-        await asyncio.sleep(1.0)  # A is running
+
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "NEW", "rollback"))
         b.raise_for_status()
 
@@ -278,7 +307,7 @@ async def test_queued_run_promoted_onto_hitl_pause_by_default_e2e() -> None:
         # A runs a busy window, then pauses on interrupt(); B enqueues while A is still running.
         a = await client.post(f"/threads/{tid}/runs", json=_interrupt_marker_body(aid, "PAUSED", delay=2.0))
         a.raise_for_status()
-        await asyncio.sleep(0.8)  # A is running (busy), not yet paused
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "QUEUED-B", "enqueue"))
         b.raise_for_status()
         rid_b = b.json()["run_id"]
@@ -325,7 +354,7 @@ async def test_two_queued_runs_promote_fifo_e2e() -> None:
         aid, tid = await _setup(client)
         a = await client.post(f"/threads/{tid}/runs", json=_slow_marker_body(aid, "HEAD"))
         a.raise_for_status()
-        await asyncio.sleep(1.0)  # HEAD is running
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "FIRST", "enqueue"))
         b.raise_for_status()
         await asyncio.sleep(0.3)  # order the two queued runs by created_at
@@ -352,7 +381,7 @@ async def test_cancel_endpoint_resets_thread_and_promotes_queue_e2e() -> None:
         a = await client.post(f"/threads/{tid}/runs", json=_slow_marker_body(aid, "CANCELLED"))
         a.raise_for_status()
         rid_a = a.json()["run_id"]
-        await asyncio.sleep(1.0)  # A is running
+        await _wait_running(client, tid, a.json()["run_id"])
         b = await client.post(f"/threads/{tid}/runs", json=_marker_body(aid, "QUEUED", "enqueue"))
         b.raise_for_status()
 

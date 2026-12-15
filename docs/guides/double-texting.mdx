@@ -60,8 +60,9 @@ A thread paused on a LangGraph `interrupt()` has status `interrupted`.
   is discarded.
 - With `MULTITASK_PAUSED_THREAD_POLICY=reject`, fresh input is refused with `409 Conflict`
   until a `command={"resume": ...}` run answers the pause, and queued runs wait for it too.
-  The exception is the replacement of an `interrupt`/`rollback` run whose stopped run paused
-  before it could stop: it was admitted before the pause, so it still starts.
+  Two kinds of run still start on the pause: a `command` with `update` or `goto`, which edits
+  the state on purpose, and the replacement of an `interrupt`/`rollback` run whose stopped run
+  paused before it could stop, since it was admitted before the pause.
 - A resume skips ahead of queued runs, since it is the only run that can answer the pause.
 - While a resume is executing, `interrupt` and `rollback` are refused with `409 Conflict`.
 
@@ -70,6 +71,9 @@ A thread paused on a LangGraph `interrupt()` has status `interrupted`.
 - Cancelling a queued run (`POST .../cancel`, `POST /runs/cancel` with `status=pending` or
   `all`, a client disconnect, or a forced delete) removes it from the queue. It ends
   `interrupted` and the runs behind it keep their order.
+- Cancelling a run that is executing works like `interrupt`: the run keeps the thread until
+  its task has stopped, with the same fallbacks if the cancel message is lost and the same
+  timeout if the task ignores it.
 - Deleting a thread drops its queued runs before cancelling the active one.
 - A forced delete of a run that is still executing waits for it to stop, and answers `409`
   if it has not stopped in time.
@@ -87,8 +91,8 @@ be executing them; cancel them to free their threads, or set
 ## Limits
 
 - **A run that ignores cancellation.** After `MULTITASK_PREEMPT_TIMEOUT_SECONDS` (default
-  60) the stopped run is marked `interrupted` and the next run starts, even if its task is
-  still executing. For as long as that task keeps running, two runs write to the thread.
+  60) a stopped run (pre-empted or cancelled) is marked `interrupted` and the next run starts,
+  even if its task is still executing. For as long as that task keeps running, two runs write to the thread.
 - **A worker that is late, not dead.** An expired lease does not prove the worker stopped.
   A cancel ends such a run on the spot, so a run created right after it can start before
   the late worker notices. Its final status write is rejected, but its checkpoint writes in

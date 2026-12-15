@@ -9,7 +9,9 @@ from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 
 import structlog
+from redis import RedisError
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
@@ -17,12 +19,15 @@ from aegra_api.core.orm import _get_session_maker
 from aegra_api.models.run_job import RunJob
 from aegra_api.services.run_status import (
     ACTIVE_RUN_STATES,
-    PREEMPTING_STRATEGIES,
     QUEUED_RUN_STATE,
+    end_runs,
+    may_start_on_thread,
+    report_ended,
     set_thread_status,
     stranded_queues_stmt,
 )
-from aegra_api.settings import settings
+from aegra_api.services.streaming_service import streaming_service
+from aegra_api.services.webhook_delivery import RunOutcome
 
 logger = structlog.getLogger(__name__)
 
@@ -106,26 +111,14 @@ class BaseExecutor(ABC):
                 )
                 if run_orm is None:
                     return
-                if (
-                    thread.status == "interrupted"
-                    and settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject"
-                    and run_orm.multitask_strategy not in PREEMPTING_STRATEGIES
-                ):
-                    # Paused on a human-in-the-loop interrupt(): fresh input would consume it. A pre-emption's
-                    # replacement still goes: it was admitted before the run it pre-empted paused.
+                if not may_start_on_thread(thread.status, run_orm.execution_params):
                     return
                 try:
                     job = RunJob.from_run_orm(run_orm)
                 except (ValueError, KeyError, TypeError) as exc:
-                    # A corrupt/legacy row can never run: fail it so the sweeps stop tripping over it,
-                    # and try the run parked behind it.
-                    run_orm.status = "error"
-                    run_orm.error_message = f"Queued run cannot be dispatched: {exc!r}"
-                    run_orm.updated_at = datetime.now(UTC)
-                    await session.commit()
-                    logger.error(
-                        "Queued run cannot be dispatched, marked error", run_id=run_orm.run_id, error=repr(exc)
-                    )
+                    # A corrupt/legacy row can never run: end it so the sweeps stop tripping over it,
+                    # then try the run parked behind it.
+                    await self._fail_undispatchable(session, run_orm.run_id, exc)
                     continue
                 run_orm.status = "pending"
                 # updated_at, so the stuck-pending reaper measures time since promotion, not since queueing.
@@ -135,6 +128,23 @@ class BaseExecutor(ABC):
             logger.info("Dispatched queued run", run_id=job.identity.run_id, thread_id=thread_id)
             await self.submit(job)
             return
+
+    @staticmethod
+    async def _fail_undispatchable(session: AsyncSession, run_id: str, exc: Exception) -> None:
+        """End a parked run whose stored job cannot be rebuilt as ``error``: commit, report it and close
+        the stream a client may hold on it, as for any run ended outside an executor."""
+        message = f"Queued run cannot be dispatched: {exc!r}"
+        outcome = RunOutcome(status="error", error={"error": type(exc).__name__, "message": message})
+        ended = await end_runs(session, outcome, RunORM.run_id == run_id)
+        await session.commit()
+        report_ended(ended, outcome)
+        logger.error("Queued run cannot be dispatched, marked error", run_id=run_id, error=repr(exc))
+        try:
+            # The stream gets no exception detail, as for a run that fails while executing.
+            error_type = type(exc).__name__
+            await streaming_service.signal_run_error(run_id, f"{error_type}: execution failed", error_type)
+        except (RedisError, OSError):
+            logger.exception("Failed to close an undispatchable run's stream", run_id=run_id)
 
     async def recover_stranded_queues(self) -> list[str]:
         """Promote the queue of every thread whose dispatch was lost (a queued run, nothing occupying

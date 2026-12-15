@@ -689,6 +689,7 @@ class TestExecuteAndRelease:
             error="Job exceeded maximum execution time",
             error_type="TimeoutError",
             webhook_job=mock_load.return_value,
+            owner="worker-0",
         )
         mock_release.assert_awaited_once_with(run_id, "worker-0")
         assert timeout_marker_seen is True
@@ -762,6 +763,7 @@ class TestExecuteAndRelease:
             thread_status="idle",
             output={},
             webhook_job=mock_load.return_value,
+            owner="worker-0",
         )
         assert run_id not in explicit_run_cancellations
         assert run_id not in active_runs
@@ -871,6 +873,7 @@ class TestExecuteAndRelease:
             thread_status="idle",
             output={},
             webhook_job=mock_load.return_value,
+            owner="worker-0",
         )
         assert run_id not in explicit_run_cancellations
         assert run_id not in active_runs
@@ -888,7 +891,7 @@ class TestExecuteWithLease:
 
         job_task_was_cancelled = False
 
-        async def long_running_job(job: object) -> None:
+        async def long_running_job(job: object, *, owner: str | None = None) -> None:
             nonlocal job_task_was_cancelled
             try:
                 await asyncio.sleep(9999)
@@ -917,6 +920,25 @@ class TestExecuteWithLease:
             await task  # Completes normally (CancelledError is handled internally)
 
         assert job_task_was_cancelled, "job_task must be cancelled when _execute_with_lease is cancelled"
+
+    @pytest.mark.asyncio
+    async def test_runs_the_job_as_the_worker_that_claimed_it(self) -> None:
+        # The claim's owner goes with the job, so a late worker's start and finalize are refused
+        # once the reaper has handed the run to another worker.
+        mock_loaded = MagicMock(spec=_LoadedRun)
+        mock_loaded.job = _make_run_job()
+        mock_loaded.trace = {}
+
+        with (
+            patch(f"{MODULE}._acquire_and_load", new_callable=AsyncMock, return_value=mock_loaded),
+            patch(f"{MODULE}._restore_trace_context"),
+            patch(f"{MODULE}.execute_run", new_callable=AsyncMock) as mock_execute,
+            patch(f"{MODULE}._heartbeat_loop", new_callable=AsyncMock),
+            patch(f"{MODULE}._release_lease", new_callable=AsyncMock),
+        ):
+            await WorkerExecutor()._execute_with_lease("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+
+        mock_execute.assert_awaited_once_with(mock_loaded.job, owner="worker-0")
 
 
 class TestDequeue:
@@ -1014,7 +1036,7 @@ class TestRequeueDrainedRuns:
             mock_redis.get_client.return_value = mock_client
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
-            await _requeue_drained_runs(["run-1", "run-2"])
+            await _requeue_drained_runs(["run-1", "run-2"], ["host-1-worker-0"])
 
         session.commit.assert_awaited_once()
         stmt = session.execute.await_args.args[0]
@@ -1022,6 +1044,8 @@ class TestRequeueDrainedRuns:
         assert "UPDATE runs SET" in sql
         assert "runs.status IN" in sql
         assert "RETURNING runs.run_id" in sql
+        # A run another worker took over after a lapsed lease is not this instance's to requeue.
+        assert "(runs.claimed_by IS NULL OR runs.claimed_by IN (__[POSTCOMPILE_claimed_by_1]))" in sql
         assert mock_client.rpush.await_count == 2
         pushed = [call.args for call in mock_client.rpush.await_args_list]
         assert pushed == [("aegra:jobs", "run-1"), ("aegra:jobs", "run-2")]
@@ -1048,7 +1072,7 @@ class TestRequeueDrainedRuns:
             mock_redis.get_client.return_value = mock_client
             mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
 
-            await _requeue_drained_runs(["run-1"])
+            await _requeue_drained_runs(["run-1"], ["host-1-worker-0"])
 
         session.commit.assert_awaited_once()
         mock_warning.assert_called_once()
@@ -1066,7 +1090,7 @@ class TestRequeueDrainedRuns:
             patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
             patch(f"{MODULE}.redis_manager") as mock_redis,
         ):
-            await _requeue_drained_runs(["run-1"])
+            await _requeue_drained_runs(["run-1"], ["host-1-worker-0"])
 
         mock_redis.get_client.assert_not_called()
 
@@ -1090,7 +1114,7 @@ class TestRequeueDrainedRuns:
             patch("aegra_api.services.run_status.job_for_webhook", return_value=MagicMock(name="job")),
             patch("aegra_api.services.run_status.report_run") as mock_report,
         ):
-            await _requeue_drained_runs(["run-1"])
+            await _requeue_drained_runs(["run-1"], ["host-1-worker-0"])
 
         interrupt_sql = str(session.execute.await_args_list[0].args[0].compile(compile_kwargs={"literal_binds": True}))
         assert "'interrupted'" in interrupt_sql and "_interrupt_requested_at" in interrupt_sql
@@ -1129,7 +1153,7 @@ class TestStopRequeuesDrainedRuns:
 
         seen_in_flag_set: list[bool] = []
 
-        async def _fake_requeue(run_ids: list[str]) -> None:
+        async def _fake_requeue(run_ids: list[str], owners: list[str]) -> None:
             seen_in_flag_set.append("run-hung" in _shutdown_cancellations)
             assert run_ids == ["run-hung"]
 
@@ -1172,7 +1196,7 @@ class TestStopRequeuesDrainedRuns:
                 mock_settings.worker.WORKER_DRAIN_TIMEOUT = 0.05
                 await executor.stop()
 
-            mock_requeue.assert_awaited_once_with(["run-hung"])
+            mock_requeue.assert_awaited_once_with(["run-hung"], [])
             assert "run-user-cancel" not in _shutdown_cancellations
         finally:
             explicit_run_cancellations.discard("run-user-cancel")
@@ -1213,7 +1237,7 @@ class TestStopRequeuesDrainedRuns:
         events: list[str] = []
         loop_task.add_done_callback(lambda _t: events.append("loops-stopped"))
 
-        async def _fake_requeue(run_ids: list[str]) -> None:
+        async def _fake_requeue(run_ids: list[str], owners: list[str]) -> None:
             events.append("requeue")
 
         executor = WorkerExecutor()

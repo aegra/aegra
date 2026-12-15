@@ -89,7 +89,7 @@ class LeaseReaper:
                 pushed = await self._reenqueue(lost)
                 REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(len(pushed))
 
-        overdue = await self._finalize_overdue_preemptions()
+        overdue = await finalize_overdue_preemptions()
         if overdue:
             REAPER_RECOVERED_RUNS.labels(outcome="preempt_timeout").inc(len(overdue))
 
@@ -106,12 +106,6 @@ class LeaseReaper:
             stranded_dispatched=len(stranded_queued),
             preempted_timed_out=len(overdue),
         )
-
-    @staticmethod
-    async def _finalize_overdue_preemptions() -> list[str]:
-        maker = _get_session_maker()
-        async with maker() as session:
-            return await finalize_overdue_preemptions(session)
 
     @staticmethod
     async def _find_recoverable() -> tuple[list[str], list[str]]:

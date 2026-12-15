@@ -718,7 +718,7 @@ class Settings:
             raise ValueError(
                 f"MULTITASK_PREEMPT_TIMEOUT_SECONDS ({self.multitask.MULTITASK_PREEMPT_TIMEOUT_SECONDS}) must be "
                 f"greater than HEARTBEAT_INTERVAL_SECONDS ({self.worker.HEARTBEAT_INTERVAL_SECONDS}): the owning "
-                "worker needs a heartbeat to deliver the cancel before a pre-empted run is cut loose."
+                "worker needs a heartbeat to deliver the cancel before a stopped run is cut loose."
             )
         self.cron = CronSettings()
         self.thread_ttl = ThreadTTLSettings()

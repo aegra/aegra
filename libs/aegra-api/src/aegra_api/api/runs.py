@@ -28,7 +28,6 @@ from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
 from aegra_api.models.runs import RunListItem, RunSelectField
-from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.services.run_status import (
     ACTIVE_RUN_STATES,
@@ -37,12 +36,13 @@ from aegra_api.services.run_status import (
     dispatch_next_queued_run,
     drop_queued_runs,
     interrupt_unowned_run,
+    stamp_interrupt_requested,
 )
 from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
-from aegra_api.utils.status_compat import validate_run_status
+from aegra_api.utils.status_compat import public_run_status, validate_run_status
 
 router = APIRouter(tags=["Thread Runs"], dependencies=auth_dependency)
 
@@ -87,7 +87,7 @@ _SELECT_SOURCE_COLUMNS = {"multitask_strategy": "execution_params"}
 def _selected_value(row: RunORM, name: str) -> Any:
     """A ``select`` field as the Run model reports it: a parked run is ``pending`` on the wire."""
     value = getattr(row, name)
-    return "pending" if name == "status" and value == QUEUED_RUN_STATE else value
+    return public_run_status(value) if name == "status" else value
 
 
 async def _wait_for_run_to_settle(session: AsyncSession, run_id: str, thread_id: str, user_id: str) -> bool:
@@ -106,12 +106,17 @@ async def _request_run_interruption(
     action: RunCancellationAction,
 ) -> None:
     """Interrupt a run without overwriting a terminal or live-owned one: a parked (``queued``) run
-    is dropped in place, and one promoted since the caller's read is cancelled as the active run."""
+    is dropped in place, and one promoted since the caller's read is cancelled as the active run.
+    A run whose task may still be executing is stamped and asked to stop; it ends itself, or the
+    pre-emption timeout ends it."""
     if run_orm.status in TERMINAL_STATES:
         return
 
     if run_orm.status == QUEUED_RUN_STATE:
         if await drop_queued_runs(session, run_orm.thread_id, user_id=run_orm.user_id, run_id=run_orm.run_id):
+            # Usually a no-op (the run ahead still holds the thread). If that run already ended, the
+            # dropped one was the head a lost dispatch left parked, and the run behind it goes now.
+            await dispatch_next_queued_run(run_orm.thread_id)
             return
         # Promoted meanwhile: fall through and cancel it like any active run.
         promoted = await _reread_run(session, run_orm.run_id, run_orm.thread_id, run_orm.user_id)
@@ -121,11 +126,8 @@ async def _request_run_interruption(
 
     if run_orm.run_id in executing_runs:
         # Its graph executes in this process: the task writes ``interrupted`` (and sends the webhook)
-        # once it has stopped, which keeps the thread occupied until then. Only ask it to stop here.
-        if action == "interrupt":
-            await streaming_service.interrupt_run(run_orm.run_id)
-        else:
-            await streaming_service.cancel_run(run_orm.run_id)
+        # once it has stopped, which keeps the thread occupied until then.
+        await _ask_to_stop(session, run_orm, action)
         return
 
     claimed_by = run_orm.claimed_by
@@ -160,6 +162,15 @@ async def _request_run_interruption(
     if current is None or current.status in TERMINAL_STATES:
         return
 
+    # A live worker owns it: the worker ends it once its task has stopped.
+    await _ask_to_stop(session, run_orm, action)
+
+
+async def _ask_to_stop(session: AsyncSession, run_orm: RunORM, action: RunCancellationAction) -> None:
+    """Stop a run whose task may still be executing. The stamp keeps the stop from resting on the
+    pub/sub message alone: the heartbeat, the reaper and the drain honour it, and a task that ignores
+    it is ended after MULTITASK_PREEMPT_TIMEOUT_SECONDS, as for a pre-empted run."""
+    await stamp_interrupt_requested(session, run_orm.run_id, user_id=run_orm.user_id)
     if action == "interrupt":
         await streaming_service.interrupt_run(run_orm.run_id)
     else:
@@ -238,26 +249,19 @@ async def create_and_stream_run(
     cancel_on_disconnect = (request.on_disconnect or "cancel").lower() == "cancel"
 
     async def _cancel_on_client_close(_msg: MutableMapping[str, Any]) -> None:
-        # A parked (queued) run has no task for the broker to cancel, so drop it in the database;
-        # kept separate from the broker step so a failure in one cannot skip the other.
+        # The same path as POST .../cancel: the run may be parked, promoted a moment ago, executing
+        # here, or owned by a worker, and each needs a different stop.
         try:
             # sse-starlette's anyio cancel punches through asyncio.shield (#530): shield the
             # checkout so a disconnect mid-query cannot leak the pooled connection.
             with anyio.CancelScope(shield=True):
-                async with _get_session_maker()() as drop_session:
-                    dropped = await drop_queued_runs(drop_session, thread_id, user_id=user.identity, run_id=run_id)
-        except SQLAlchemyError:
-            dropped = []
-            logger.exception("Failed to drop queued run on client disconnect", run_id=run_id)
-        if dropped:
-            return
-        try:
-            await broker_manager.request_cancel(run_id, "cancel")
-        except (RedisError, OSError):
-            # Swallow infra/transport failures so sse-starlette's task group
-            # tears down cleanly. Programmer errors (TypeError, AttributeError,
-            # ...) propagate. The lease reaper picks up unreachable runs.
-            # OSError covers ConnectionError/TimeoutError (3.11+ subclasses).
+                async with _get_session_maker()() as cancel_session:
+                    run_orm = await _reread_run(cancel_session, run_id, thread_id, user.identity)
+                    if run_orm is not None:
+                        await _request_run_interruption(cancel_session, run_orm, "cancel")
+        except (SQLAlchemyError, RedisError, OSError):
+            # Swallow infra/transport failures so sse-starlette's task group tears down cleanly.
+            # Programmer errors propagate. The recovery sweeps pick up unreachable runs.
             logger.exception("Failed to cancel run on client disconnect", run_id=run_id)
 
     close_handler = _cancel_on_client_close if cancel_on_disconnect else None
@@ -727,12 +731,11 @@ async def delete_run(
             detail="Run is active. Retry with force=1 to cancel and delete.",
         )
 
-    # Force: cancel first. A queued run is dropped in place, a live one is asked to stop
-    # (see _request_run_interruption).
+    # Force: cancel first (see _request_run_interruption), and delete the row only once the run is
+    # terminal: whoever ended it has then sent its webhook and freed the thread, and a worker never
+    # finds the row of a run it is still executing gone.
     if force and run_orm.status in OPEN_RUN_STATES:
         logger.info(f"[delete_run] force-cancelling active run run_id={run_id}")
-        # The row is deleted only once the run is terminal, so whoever ended it has already sent
-        # its webhook; a worker never finds the row of a run it is still executing gone.
         await _request_run_interruption(session, run_orm, "cancel")
         # Best-effort: wait for the local task to settle, bounded like the row poll below so a task
         # that ignores its cancel cannot hold the request forever.
@@ -759,8 +762,6 @@ async def delete_run(
                 detail="Run is still executing; cancellation was requested but has not completed. "
                 "Retry the delete once the run has stopped.",
             )
-        # Terminal now: whoever ended it (its own finalize, or the cancel above) has already freed
-        # the thread and promoted its queue, so only the row itself is left.
 
     # Delete the record
     await session.execute(

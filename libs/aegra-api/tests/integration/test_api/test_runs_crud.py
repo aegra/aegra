@@ -2,7 +2,7 @@
 
 from datetime import UTC, datetime, timedelta
 from typing import Any, get_args
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
@@ -13,6 +13,7 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import runs as runs_models
 from aegra_api.models.runs import RunSelectField
+from aegra_api.services.run_status import RUNS_ON_PAUSE_KEY
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import DummyScalarResult, DummySessionBase
 from tests.fixtures.session_fixtures import BasicSession, override_session_dependency
@@ -337,9 +338,6 @@ class TestCancelRun:
         run = _run_row(status="running")
 
         class Session(DummySessionBase):
-            def expire_all(self) -> None:
-                pass
-
             async def scalar(self, _stmt):
                 return run
 
@@ -490,20 +488,56 @@ class TestCancelDispatchDecision:
 
     def test_local_task_defers_dispatch_to_its_exit(self, mock_dispatch: AsyncMock) -> None:
         # Dev mode: the graph is executing right here. The row is left to its task (its exit
-        # writes interrupted, reports the run and promotes the queue); this request only asks it to stop.
+        # writes interrupted, reports the run and promotes the queue); this request asks it to stop
+        # and stamps the row, so a task that ignores the cancel is ended by the timeout sweep.
         client = self._client_with(_run_row(status="running"))
         with (
             patch("aegra_api.api.runs.streaming_service") as mock_streaming,
             patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as reconcile,
+            patch("aegra_api.api.runs.stamp_interrupt_requested", new_callable=AsyncMock) as stamp,
             patch("aegra_api.api.runs.active_runs", {"test-run-123": MagicMock()}),
             patch("aegra_api.api.runs.executing_runs", {"test-run-123"}),
         ):
             mock_streaming.cancel_run = AsyncMock()
             mock_streaming.signal_run_cancelled = AsyncMock()
             assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        stamp.assert_awaited_once_with(ANY, "test-run-123", user_id="test-user")
         mock_streaming.cancel_run.assert_awaited_once_with("test-run-123")
         reconcile.assert_not_awaited()
         mock_dispatch.assert_not_awaited()
+
+    def test_queued_run_promoted_meanwhile_and_not_yet_executing_is_ended_in_the_database(
+        self, mock_dispatch: AsyncMock
+    ) -> None:
+        # Read as queued, promoted before the drop: its dev task may not have started, and a task
+        # cancelled before it starts never runs its body to end the row, so the row is ended here.
+        queued = _run_row(status="queued")
+        promoted = _run_row(status="pending")
+        app = create_test_app(include_runs=True, include_threads=False)
+        reads = [queued]
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                # The endpoint's read finds it queued; every re-read after the missed drop finds it promoted.
+                return reads.pop() if reads else promoted
+
+            async def commit(self) -> None:
+                pass
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True) as reconcile,
+            patch("aegra_api.api.runs.active_runs", {"test-run-123": MagicMock()}),
+            patch("aegra_api.api.runs.executing_runs", set()),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        reconcile.assert_awaited_once()
+        mock_dispatch.assert_awaited_once_with("test-thread-123")
 
     def test_task_not_yet_executing_is_reconciled_and_dispatched(self, mock_dispatch: AsyncMock) -> None:
         # Listed in active_runs but not executing yet (a worker lists it before taking the lease, a dev
@@ -781,7 +815,9 @@ class TestDeleteRun:
         mock_streaming.cancel_run.assert_not_awaited()  # queued run has no task to cancel
         mock_reconcile.assert_not_awaited()
         assert any("DELETE FROM runs" in stmt for stmt in executed)  # row actually removed
-        mock_dispatch.assert_not_awaited()  # a parked run never held the thread, so it frees nothing
+        # Usually a no-op; if the run ahead already ended, the dropped run was the queue's head and the
+        # run behind it would otherwise wait for the recovery sweep.
+        mock_dispatch.assert_awaited_once_with("test-thread-123")
 
     def test_delete_run_force_queued_run_promoted_meanwhile_is_cancelled_not_deleted(self) -> None:
         """A run read as queued but promoted before the drop is cancelled like an active run and,
@@ -798,9 +834,6 @@ class TestDeleteRun:
                 if reads["n"] >= 2:
                     run.status = "running"  # the concurrent dispatcher promoted it meanwhile
                 return run
-
-            def expire_all(self) -> None:
-                pass
 
             async def execute(self, _stmt: Any) -> None:
                 executed.append(str(_stmt))
@@ -847,9 +880,6 @@ class TestDeleteRun:
                     run.status = "interrupted"  # the worker's finalize landed on the 2nd poll
                 return run
 
-            def expire_all(self) -> None:
-                pass
-
             async def execute(self, _stmt: Any) -> None:
                 executed.append(str(_stmt))
 
@@ -894,9 +924,6 @@ class TestDeleteRun:
             async def scalar(self, _stmt: Any) -> Any:
                 return run
 
-            def expire_all(self) -> None:
-                pass
-
             async def execute(self, _stmt: Any) -> None:
                 executed.append(str(_stmt))
 
@@ -934,9 +961,6 @@ class TestDeleteRun:
         class Session(DummySessionBase):
             async def scalar(self, _stmt: Any) -> Any:
                 return run
-
-            def expire_all(self) -> None:
-                pass
 
             async def execute(self, _stmt: Any) -> None:
                 executed.append(str(_stmt))
@@ -1638,6 +1662,77 @@ _RUN_CREATE_PATHS = [
     "/threads/test-thread-123/runs/stream",
     "/threads/test-thread-123/runs/wait",
 ]
+
+
+class TestParkedRunMayStartOnPause:
+    """The gate flags a parked run that may still start once the thread pauses (RUNS_ON_PAUSE_KEY)."""
+
+    @staticmethod
+    def _park(body: dict[str, Any]) -> RunORM:
+        app = create_test_app(include_runs=True, include_threads=False)
+        thread = _thread_row()
+        assistant = _assistant_row()
+        ahead = _run_row(run_id="run-ahead", status="running")
+        ahead.claimed_by = "worker-0"  # still executing, so a pre-emption parks behind it
+        ahead.lease_expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        ahead.execution_params = {}
+        added: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Any) -> Any:
+                stmt_str = str(stmt).lower()
+                if "from assistant" in stmt_str:
+                    return assistant
+                if stmt_str.startswith("select thread.status"):
+                    return "busy"
+                if "from thread" in stmt_str:
+                    return thread
+                return None
+
+            async def scalars(self, stmt: Any = None) -> Any:
+                if "from runs" in str(stmt).lower():
+                    return DummyScalarResult([ahead])  # the gate's read of the thread's open runs
+                return await super().scalars(stmt)
+
+            def add(self, obj: Any) -> None:
+                added.append(obj)
+
+            async def execute(self, _stmt: Any) -> Any:
+                return MagicMock(rowcount=1)
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+        with (
+            patch("aegra_api.services.run_preparation.executor", MagicMock(submit=AsyncMock())),
+            patch("aegra_api.services.run_preparation.get_langgraph_service") as mock_service,
+            patch("aegra_api.services.run_preparation.get_default_durability", return_value=None),
+            patch("aegra_api.services.run_preparation.streaming_service") as mock_streaming,
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            mock_service.return_value.list_graphs.return_value = ["test-graph"]
+            resp = client.post("/threads/test-thread-123/runs", json={"assistant_id": "test-assistant-123", **body})
+        assert resp.status_code == 200, resp.text
+        (run,) = [obj for obj in added if isinstance(obj, RunORM)]
+        assert run.status == "queued"
+        return run
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"command": {"update": {"k": "v"}}},
+            {"command": {"goto": "node"}},
+            {"input": {"m": 1}, "multitask_strategy": "interrupt"},
+            {"input": {"m": 1}, "multitask_strategy": "rollback"},
+        ],
+    )
+    def test_update_goto_and_preemption_replacements_are_flagged(self, body: dict[str, Any]) -> None:
+        assert self._park(body).execution_params[RUNS_ON_PAUSE_KEY] is True
+
+    def test_fresh_input_enqueued_is_not_flagged(self) -> None:
+        assert (
+            RUNS_ON_PAUSE_KEY not in self._park({"input": {"m": 1}, "multitask_strategy": "enqueue"}).execution_params
+        )
 
 
 class TestRunFieldContract:

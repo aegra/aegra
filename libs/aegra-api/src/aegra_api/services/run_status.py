@@ -12,7 +12,7 @@ from typing import Any, NamedTuple, cast
 
 import structlog
 from redis import RedisError
-from sqlalchemy import TIMESTAMP, ColumnElement, CursorResult, Select, exists, or_, select, update
+from sqlalchemy import TIMESTAMP, ColumnElement, CursorResult, Select, exists, func, literal_column, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -33,22 +33,21 @@ from aegra_api.services.webhook_delivery import (
     stop_waiting_for_executor,
 )
 from aegra_api.settings import settings
-from aegra_api.utils.status_compat import validate_run_status, validate_thread_status
+from aegra_api.utils.status_compat import QUEUED_RUN_STATE, validate_run_status, validate_thread_status
 
 logger = structlog.getLogger(__name__)
 _serializer = GeneralSerializer()
 # A run in one of these states occupies its thread: it has (or is about to get) a task.
 ACTIVE_RUN_STATES = ("pending", "running")
-# Internal double-texting park state: the run waits behind an active run and has no
-# task or worker. Reported as ``pending`` over the API (Run.validate_status).
-QUEUED_RUN_STATE = "queued"
 # A run that has not ended: occupying its thread, or parked behind the run that does.
 OPEN_RUN_STATES = (*ACTIVE_RUN_STATES, QUEUED_RUN_STATE)
-# Strategies whose run, when parked, waits for the run it pre-empted rather than queueing.
-PREEMPTING_STRATEGIES = ("interrupt", "rollback")
-# Stamped into execution_params when a multitask gate pre-empts a live run, so the heartbeat,
-# the reaper and the drain path end it as ``interrupted`` even if the pub/sub cancel was lost.
+# Stamped into execution_params when a live run is asked to stop (pre-empted by the multitask gate, or
+# cancelled through the API), so the heartbeat, the reaper, the drain and the timeout sweep end it as
+# ``interrupted`` even if the pub/sub cancel was lost or the task ignores it.
 INTERRUPT_REQUESTED_KEY = "_interrupt_requested_at"
+# Set by the gate on a parked run that may still start while its thread is paused on a human-in-the-loop
+# interrupt under the ``reject`` policy: an update/goto command, or the replacement of a pre-empted run.
+RUNS_ON_PAUSE_KEY = "_runs_on_pause"
 
 
 def interrupt_requested_expr() -> ColumnElement[str]:
@@ -69,12 +68,49 @@ def interrupt_requested(execution_params: dict[str, Any] | None) -> bool:
     return bool((execution_params or {}).get(INTERRUPT_REQUESTED_KEY))
 
 
-# Ending a run. Its own executor ends it with ``finalize_run``. Anyone else (the API, the admission
-# gate, the reaper, the drain, the recovery sweeps) ends it with a guarded write (``end_runs``, or the
-# gate's locked rows), commits, then hands the result to ``settle_ended_runs``. Only a run that held
-# its thread frees it, so only those paths lead to ``dispatch_next_queued_run``: ``finalize_run``
-# itself, the API after ending a run nothing can still execute, and the recovery sweeps' scan of
-# stranded queues (``BaseExecutor.recover_stranded_queues``).
+async def stamp_interrupt_requested(session: AsyncSession, run_id: str, *, user_id: str) -> None:
+    """Stamp an active run that is being asked to stop, so the stop no longer rests on the pub/sub
+    message alone. Keeps an earlier stamp (the timeout counts from the first request). Commits."""
+    stamp = func.jsonb_build_object(INTERRUPT_REQUESTED_KEY, datetime.now(UTC).isoformat())
+    await session.execute(
+        update(RunORM)
+        .where(
+            RunORM.run_id == run_id,
+            RunORM.user_id == user_id,
+            RunORM.status.in_(ACTIVE_RUN_STATES),
+            interrupt_requested_expr().is_(None),
+        )
+        .values(execution_params=func.coalesce(RunORM.execution_params, literal_column("'{}'::jsonb")).op("||")(stamp))
+    )
+    await session.commit()
+
+
+def runs_on_pause(execution_params: dict[str, Any] | None) -> bool:
+    """Whether a parked run may start on a thread paused under the ``reject`` policy (see RUNS_ON_PAUSE_KEY)."""
+    return isinstance(execution_params, dict) and bool(execution_params.get(RUNS_ON_PAUSE_KEY))
+
+
+def runs_on_pause_expr() -> ColumnElement[bool]:
+    """``runs_on_pause`` in SQL, for the recovery sweeps' scan of stranded queues."""
+    return RunORM.execution_params[RUNS_ON_PAUSE_KEY].as_boolean().is_(True)
+
+
+def may_start_on_thread(thread_status: str, execution_params: dict[str, Any] | None) -> bool:
+    """Whether a parked run may be promoted onto a thread in ``thread_status``: always, unless the thread
+    is paused on a human-in-the-loop interrupt under ``reject`` and the run is fresh input, which would
+    consume that interrupt. Its SQL twin is the filter in ``stranded_queues_stmt``."""
+    if thread_status != "interrupted" or settings.multitask.MULTITASK_PAUSED_THREAD_POLICY != "reject":
+        return True
+    return runs_on_pause(execution_params)
+
+
+# Ending a run. Every terminal write is guarded on the run still being open, so each run ends and is
+# reported once. Its executor uses ``finalize_run``. Anyone else: the admission gate on the rows it
+# holds locked, ``interrupt_unowned_run`` for an API cancel, the reaper's own UPDATE for crashed runs,
+# and ``end_runs`` for the rest; then ``settle_ended_runs`` (or ``report_ended`` for parked runs).
+# Promoting a queue (``dispatch_next_queued_run``) re-checks the thread under its lock, so an extra
+# call is harmless; it follows every executor exit, an API cancel that leaves no task on the thread,
+# and the recovery sweeps' scan of stranded queues (``BaseExecutor.recover_stranded_queues``).
 
 
 class EndedRun(NamedTuple):
@@ -134,22 +170,21 @@ def report_ended(ended: Iterable[EndedRun], outcome: RunOutcome) -> None:
     """Report runs whose terminal status the caller has just committed; that guarded update was the
     only one to win for each run, so this is its only report (a run executing here is sent by its executor)."""
     for run in ended:
-        if run.job is not None:  # no webhook asked for, nothing to send (as the reaper does on main)
+        if run.job is not None:  # no webhook asked for, nothing to send
             report_run(run.job, outcome, run_id=run.run_id)
 
 
 async def settle_ended_runs(
-    session: AsyncSession, ended: list[EndedRun], outcome: RunOutcome, *, thread_status: str | None
+    session: AsyncSession, ended: list[EndedRun], outcome: RunOutcome, *, thread_status: str
 ) -> None:
-    """The second half of ending runs outside their executor, after the commit that ended them: report
-    each run, then set its thread to ``thread_status`` where nothing is active any more. ``None`` for runs
-    dropped from the queue, which never held their thread.
+    """The second half of ending runs that held their thread, outside their executor, after the commit
+    that ended them: report each run, then set its thread to ``thread_status`` where nothing is active.
 
     The thread write is a transaction of its own, taken after the run rows were released: the gate and
     ``finalize_run`` lock thread-then-run, so holding a run lock while locking threads could deadlock.
     """
     report_ended(ended, outcome)
-    if not ended or thread_status is None:
+    if not ended:
         return
     # One sorted batch, so two sweeps settling overlapping threads cannot deadlock on each other.
     thread_ids = sorted({run.thread_id for run in ended})
@@ -171,23 +206,25 @@ async def settle_ended_runs(
     await session.commit()
 
 
-async def finalize_overdue_preemptions(session: AsyncSession) -> list[str]:
-    """End pre-empted runs still ``running`` past MULTITASK_PREEMPT_TIMEOUT_SECONDS as ``interrupted``,
-    so a task that ignores cancellation cannot hold its thread forever. Returns their run ids."""
+async def finalize_overdue_preemptions() -> list[str]:
+    """End stamped runs (pre-empted or cancelled) still ``running`` past MULTITASK_PREEMPT_TIMEOUT_SECONDS
+    as ``interrupted``, so a task that ignores the stop cannot hold its thread forever. Returns their ids.
+    Run by the lease reaper and by the dev-mode sweep."""
     cutoff = datetime.now(UTC) - timedelta(seconds=settings.multitask.MULTITASK_PREEMPT_TIMEOUT_SECONDS)
-    ended = await end_preempted_runs(
-        session,
-        RunORM.status == "running",
-        interrupt_requested_expr().cast(TIMESTAMP(timezone=True)) < cutoff,
-    )
-    if not ended:
-        return []
-    await session.commit()
-    for run in ended:
-        # The task may never exit, so its report must not wait for it; its own finalize now loses the CAS.
-        stop_waiting_for_executor(run.run_id)
-    await settle_ended_runs(session, ended, RunOutcome(status="interrupted"), thread_status="idle")
-    logger.warning("Pre-empted runs ignored cancellation past the timeout", run_ids=[run.run_id for run in ended])
+    async with _get_session_maker()() as session:
+        ended = await end_preempted_runs(
+            session,
+            RunORM.status == "running",
+            interrupt_requested_expr().cast(TIMESTAMP(timezone=True)) < cutoff,
+        )
+        if not ended:
+            return []
+        await session.commit()
+        for run in ended:
+            # The task may never exit, so its report must not wait for it; its own finalize now loses the CAS.
+            stop_waiting_for_executor(run.run_id)
+        await settle_ended_runs(session, ended, RunOutcome(status="interrupted"), thread_status="idle")
+    logger.warning("Stopped runs ignored the stop past the timeout", run_ids=[run.run_id for run in ended])
     return [run.run_id for run in ended]
 
 
@@ -204,7 +241,7 @@ async def drop_queued_runs(
     if not dropped:
         return []
     await session.commit()
-    await settle_ended_runs(session, dropped, RunOutcome(status="interrupted"), thread_status=None)
+    report_ended(dropped, RunOutcome(status="interrupted"))
     logger.info("Dropped queued runs", thread_id=thread_id, run_ids=[run.run_id for run in dropped])
     for run in dropped:
         # Nothing will execute the run, so nobody else ends a stream a client may hold on it.
@@ -232,8 +269,7 @@ async def active_runs_after_dropping_queue(session: AsyncSession, thread_id: str
 
 def stranded_queues_stmt() -> Select[tuple[str]]:
     """Threads holding a parked run while no run occupies them: a lost dispatch, for a recovery sweep
-    to promote. Under the ``reject`` policy a thread paused on a human-in-the-loop interrupt is left
-    out (promotion is refused there) unless a pre-emption's replacement is parked on it."""
+    to promote. A thread whose parked runs may not start on it (``may_start_on_thread``) is left out."""
     occupying = aliased(RunORM)
     stmt = (
         select(RunORM.thread_id)
@@ -244,15 +280,11 @@ def stranded_queues_stmt() -> Select[tuple[str]]:
         .distinct()
     )
     if settings.multitask.MULTITASK_PAUSED_THREAD_POLICY == "reject":
+        # SQL twin of ``may_start_on_thread``.
         stmt = stmt.join(ThreadORM, ThreadORM.thread_id == RunORM.thread_id).where(
-            or_(ThreadORM.status != "interrupted", multitask_strategy_expr().in_(PREEMPTING_STRATEGIES))
+            or_(ThreadORM.status != "interrupted", runs_on_pause_expr())
         )
     return stmt
-
-
-def multitask_strategy_expr() -> ColumnElement[str]:
-    """The strategy a run was created with, as stored in execution_params (NULL on old rows)."""
-    return RunORM.execution_params[("behavior", "multitask_strategy")].astext
 
 
 def may_still_execute(run: RunORM) -> bool:
@@ -261,9 +293,11 @@ def may_still_execute(run: RunORM) -> bool:
     return active_runs.get(run.run_id) is not None or run.claimed_by is not None
 
 
-async def start_run(run_id: str, *, user_id: str) -> bool:
+async def start_run(run_id: str, *, user_id: str, owner: str | None = None) -> bool:
     """Move an active run to running via CAS, so a run cancelled or pre-empted between dispatch
-    and start cannot resurrect itself (a pre-empted one stays active for its executor to end)."""
+    and start cannot resurrect itself (a pre-empted one stays active for its executor to end).
+    ``owner``: the worker that claimed the run; it starts only while that worker still holds it."""
+    held: list[ColumnElement[bool]] = [] if owner is None else [RunORM.claimed_by == owner]
     maker = _get_session_maker()
     async with maker() as session:
         result = await session.execute(
@@ -273,6 +307,7 @@ async def start_run(run_id: str, *, user_id: str) -> bool:
                 RunORM.user_id == user_id,
                 RunORM.status.in_(ACTIVE_RUN_STATES),
                 interrupt_requested_expr().is_(None),
+                *held,
             )
             .values(status="running", updated_at=datetime.now(UTC))
             .returning(RunORM.run_id)
@@ -462,6 +497,7 @@ async def finalize_run(
     error: str | None = None,
     error_type: str = "Error",
     thread_values: ThreadValues | None = None,
+    owner: str | None = None,
 ) -> bool:
     """Conditionally update run and thread status in one transaction, then report the run.
 
@@ -469,6 +505,9 @@ async def finalize_run(
     cancellation or a multitask pre-emption) and leaves the run's webhook to that actor, so
     every run is reported once. Dispatches the next queued run either way.
     ``thread_values`` refreshes the thread cache in the same transaction.
+    ``owner``: the worker that executed the run. Its write is refused once another worker holds
+    the run (the reaper handed it over after the lease lapsed), so a late worker can neither
+    overwrite that worker's run nor free the thread under it.
     """
     validated_run = validate_run_status(status)
     validated_thread = validate_thread_status(thread_status)
@@ -483,6 +522,9 @@ async def finalize_run(
     if error is not None:
         run_values["error_message"] = error
 
+    # Unclaimed counts as ours: handed back to the queue but not taken yet, so nothing else runs it,
+    # and once this commits the queued job finds the run ended and skips it.
+    held = [] if owner is None else [or_(RunORM.claimed_by.is_(None), RunORM.claimed_by == owner)]
     async with maker() as session:
         await _lock_thread_row(session, thread_id)
         result = await session.execute(
@@ -491,6 +533,7 @@ async def finalize_run(
                 RunORM.run_id == run_id,
                 RunORM.user_id == user_id,
                 RunORM.status.in_(ACTIVE_RUN_STATES),
+                *held,
             )
             .values(**run_values)
             .returning(RunORM.run_id)

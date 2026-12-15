@@ -36,6 +36,8 @@ You can also configure CORS:
 }
 """
 
+from typing import Any
+
 from fastapi import Depends, FastAPI
 
 from aegra_api.config import get_extensions
@@ -98,6 +100,6 @@ async def protected_endpoint(user: User = Depends(require_auth)):
 
 
 @app.get("/custom/extensions")
-async def extensions_endpoint() -> dict:
+async def extensions_endpoint() -> dict[str, Any]:
     """Return this app's settings from the `extensions` section of the config file."""
     return get_extensions().get("custom_routes_example", {})

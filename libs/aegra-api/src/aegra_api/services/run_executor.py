@@ -223,41 +223,45 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
     # An in-process submission can copy the parent graph's metadata and tags into this task.
     parent_config_token = var_child_runnable_config.set(None)
     try:
-        run_config = _build_run_config(job)
-        execution_input = _resolve_input(job)
-        stream_modes = _resolve_stream_modes(job.execution.stream_mode)
-
-        langgraph_service = get_langgraph_service()
-        result = result if result is not None else _GraphResult()
-
-        async with (
-            langgraph_service.get_graph(
-                job.identity.graph_id,
-                config=run_config,
-                access_context="threads.create_run",
-                user=job.user,
-                context=job.execution.context,
-            ) as graph,
-            with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
-        ):
-            try:
-                if job.execution.event_streaming_v2:
-                    await _stream_native_v2(job, graph, execution_input, run_config, result)
-                else:
-                    await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
-            finally:
-                # Also after a failure or cancel, so the cache shows what the run checkpointed before it stopped.
-                # Thread config, not run_config: a run forked from an old checkpoint must read the newest one.
-                result.thread_values = await _thread_state_service.read_thread_values(
-                    graph, create_thread_config(job.identity.thread_id, job.user), job.identity.thread_id
-                )
-            # The webhook reports checkpointed values whichever stream modes the client chose; else the streamed ones.
-            if job.behavior.webhook and result.thread_values is not None:
-                result.state = result.thread_values.values
-
-        return result
+        return await _stream_graph_in_context(job, result)
     finally:
         var_child_runnable_config.reset(parent_config_token)
+
+
+async def _stream_graph_in_context(job: RunJob, result: _GraphResult | None) -> _GraphResult:
+    run_config = _build_run_config(job)
+    execution_input = _resolve_input(job)
+    stream_modes = _resolve_stream_modes(job.execution.stream_mode)
+
+    langgraph_service = get_langgraph_service()
+    result = result if result is not None else _GraphResult()
+
+    async with (
+        langgraph_service.get_graph(
+            job.identity.graph_id,
+            config=run_config,
+            access_context="threads.create_run",
+            user=job.user,
+            context=job.execution.context,
+        ) as graph,
+        with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
+    ):
+        try:
+            if job.execution.event_streaming_v2:
+                await _stream_native_v2(job, graph, execution_input, run_config, result)
+            else:
+                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+        finally:
+            # Also after a failure or cancel, so the cache shows what the run checkpointed before it stopped.
+            # Thread config, not run_config: a run forked from an old checkpoint must read the newest one.
+            result.thread_values = await _thread_state_service.read_thread_values(
+                graph, create_thread_config(job.identity.thread_id, job.user), job.identity.thread_id
+            )
+        # The webhook reports checkpointed values whichever stream modes the client chose; else the streamed ones.
+        if job.behavior.webhook and result.thread_values is not None:
+            result.state = result.thread_values.values
+
+    return result
 
 
 async def _stream_legacy(

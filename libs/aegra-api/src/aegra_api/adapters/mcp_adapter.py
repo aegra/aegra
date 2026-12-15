@@ -204,13 +204,11 @@ def _origin_allowed(origin: str | None, allowed_origins: Sequence[str], allow_or
 
 
 def cors_origin_settings(cors_config: CorsConfig | None) -> tuple[list[str], str | None]:
-    """Mirror ``main._add_cors_middleware`` origin defaults for MCP Origin checks."""
+    """Origins ``/mcp`` accepts besides loopback: only those the config names explicitly."""
+    # The CORS default of "*" would switch off the Origin check that guards against DNS rebinding.
     if cors_config:
-        allow_origin_regex = cors_config.get("allow_origin_regex")
-        has_origin_regex = allow_origin_regex is not None
-        origins = cors_config.get("allow_origins", [] if has_origin_regex else ["*"])
-        return [str(o) for o in origins], allow_origin_regex
-    return ["*"], None
+        return [str(o) for o in cors_config.get("allow_origins", [])], cors_config.get("allow_origin_regex")
+    return [], None
 
 
 async def _input_schema_for_assistant(service: AssistantService, assistant: Assistant) -> dict[str, Any] | None:

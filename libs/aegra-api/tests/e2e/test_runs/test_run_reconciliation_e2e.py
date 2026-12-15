@@ -359,3 +359,57 @@ async def test_retry_exhaustion_marks_run_and_thread_error() -> None:
         assert run.claimed_by is None
         assert run.lease_expires_at is None
         assert thread.status == "error"
+
+
+@pytest.mark.e2e
+async def test_join_returns_a_timed_out_run_without_waiting() -> None:
+    async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            async with asyncio.timeout(10):
+                response = await client.get(f"/threads/{thread_id}/runs/{run_id}/join")
+
+        response.raise_for_status()
+        elog("Join on timed-out run", response.json())
+        assert response.json()["__error__"]["error"] == "TimeoutError"
+
+
+@pytest.mark.e2e
+async def test_stream_ends_a_timed_out_run_without_waiting() -> None:
+    async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            async with asyncio.timeout(10):
+                response = await client.get(f"/threads/{thread_id}/runs/{run_id}/stream")
+
+        response.raise_for_status()
+        elog("Stream on timed-out run", {"body": response.text})
+        assert response.text.startswith("event: end")
+        assert '"timeout"' in response.text
+
+
+@pytest.mark.e2e
+async def test_stream_reconnect_to_a_timed_out_run_without_stored_events_closes() -> None:
+    async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            async with asyncio.timeout(10):
+                response = await client.get(
+                    f"/threads/{thread_id}/runs/{run_id}/stream",
+                    headers={"Last-Event-ID": f"{run_id}_event_1"},
+                )
+
+        response.raise_for_status()
+        elog("Reconnect to timed-out run", {"body": response.text})
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("endpoint", ["cancel", "patch"])
+async def test_interruption_leaves_a_timed_out_run_alone(endpoint: InterruptionEndpoint) -> None:
+    async with _seed_run(run_status="timeout", thread_status="error") as (thread_id, run_id):
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            response = await _request_interruption(client, endpoint, thread_id, run_id)
+
+        response.raise_for_status()
+        run, thread = await _read_state(thread_id, run_id)
+        elog("Interruption on timed-out run", {"endpoint": endpoint, "run_status": run.status})
+        assert response.json()["status"] == "timeout"
+        assert run.status == "timeout"
+        assert thread.status == "error"

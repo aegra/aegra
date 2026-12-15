@@ -21,9 +21,6 @@ from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
 
-# Terminal run states — used by join/wait to skip waiting
-TERMINAL_STATES = {"success", "error", "interrupted"}
-
 # The states whose output is the answer; every other one reports why there is none.
 _STATES_WITH_OUTPUT = frozenset({"success", "interrupted"})
 

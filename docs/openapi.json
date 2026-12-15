@@ -778,7 +778,7 @@
           "Threads"
         ],
         "summary": "List Threads",
-        "description": "List all threads owned by the authenticated user.\n\nReturns every thread without filtering. Use the search endpoint for\nfiltered queries.",
+        "description": "List all threads owned by the authenticated user.\n\nReturns every thread without filtering or state values. Use the search\nendpoint for filtered, paginated queries that include each thread's values.",
         "operationId": "list_threads_threads_get",
         "responses": {
           "200": {
@@ -1601,7 +1601,7 @@
           "Threads"
         ],
         "summary": "Search Threads",
-        "description": "Search threads with filters.\n\nFilter by status or metadata key-value pairs. Results are paginated via\n`limit` and `offset` and ordered by creation time (newest first).",
+        "description": "Search threads with filters.\n\nFilter by IDs, status, metadata or state values. Results are paginated via\n`limit` and `offset` and ordered by creation time (newest first). Use\n`select` to return only some fields and `extract` to read single paths\nout of each thread's values, metadata or interrupts.",
         "operationId": "search_threads_threads_search_post",
         "requestBody": {
           "content": {
@@ -1620,7 +1620,7 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/Thread"
+                    "$ref": "#/components/schemas/ThreadSearchItem"
                   },
                   "type": "array",
                   "title": "Response Search Threads Threads Search Post"
@@ -5241,30 +5241,12 @@
             "default": "pending"
           },
           "input": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Input",
-            "description": "Input data provided to the run. None for checkpoint-only resume."
+            "description": "Input provided to the run: any JSON value. None for checkpoint-only resume."
           },
           "output": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Output",
-            "description": "Final output produced by the run, or null if not yet complete."
+            "description": "Final output produced by the run: any JSON value, or null if not yet complete."
           },
           "error_message": {
             "anyOf": [
@@ -5748,6 +5730,31 @@
             "format": "date-time",
             "title": "Updated At",
             "description": "Timestamp when the thread was last updated."
+          },
+          "values": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Values",
+            "description": "State values of the latest checkpoint, refreshed when a run ends or the state is updated. Null until then."
+          },
+          "interrupts": {
+            "additionalProperties": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Interrupts",
+            "description": "Pending interrupts of the latest checkpoint, keyed by the id of the task that raised them."
           }
         },
         "type": "object",
@@ -5758,7 +5765,7 @@
           "updated_at"
         ],
         "title": "Thread",
-        "description": "Thread entity model\n\nStatus values: idle, busy, interrupted, error"
+        "description": "Thread entity model, with the latest checkpoint's values and interrupts"
       },
       "ThreadCheckpoint": {
         "properties": {
@@ -6020,7 +6027,7 @@
         "properties": {
           "threads": {
             "items": {
-              "$ref": "#/components/schemas/Thread"
+              "$ref": "#/components/schemas/ThreadSummary"
             },
             "type": "array",
             "title": "Threads"
@@ -6091,6 +6098,85 @@
         "title": "ThreadPruneResponse",
         "description": "Response model for POST /threads/prune"
       },
+      "ThreadSearchItem": {
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "title": "Thread Id",
+            "description": "Unique identifier for the thread."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Current thread status: idle, busy, interrupted, or error.",
+            "default": "idle"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata",
+            "description": "Arbitrary metadata attached to the thread."
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Identifier of the user who owns this thread."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Timestamp when the thread was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At",
+            "description": "Timestamp when the thread was last updated."
+          },
+          "values": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Values",
+            "description": "State values of the latest checkpoint, refreshed when a run ends or the state is updated. Null until then."
+          },
+          "interrupts": {
+            "additionalProperties": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Interrupts",
+            "description": "Pending interrupts of the latest checkpoint, keyed by the id of the task that raised them."
+          },
+          "extracted": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extracted",
+            "description": "Values read by the request's `extract` paths, keyed by alias. Present only with `extract`."
+          }
+        },
+        "type": "object",
+        "title": "ThreadSearchItem",
+        "description": "A thread in search results. With `select`, only the selected fields are present."
+      },
       "ThreadSearchRequest": {
         "properties": {
           "metadata": {
@@ -6118,7 +6204,20 @@
             "title": "Status",
             "description": "Thread status filter (idle, busy, interrupted, error)"
           },
-          "select": {
+          "values": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Values",
+            "description": "State values filter: threads whose latest values contain these key-value pairs."
+          },
+          "ids": {
             "anyOf": [
               {
                 "items": {
@@ -6130,8 +6229,47 @@
                 "type": "null"
               }
             ],
+            "title": "Ids",
+            "description": "Only threads with these IDs. An empty list filters nothing."
+          },
+          "select": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "thread_id",
+                    "status",
+                    "metadata",
+                    "created_at",
+                    "updated_at",
+                    "values",
+                    "interrupts"
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Select",
-            "description": "Response projection fields. Currently unsupported; non-null values return 422."
+            "description": "Thread fields to return. Omit, or send an empty list, to return every field."
+          },
+          "extract": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extract",
+            "description": "Up to 10 paths to read from each thread, keyed by alias, e.g. `{\"last_message\": \"values.messages[-1]\"}`. Paths start at `values`, `metadata`, `interrupts` and use `.key` and `[index]` steps; negative indexes count from the end. Results go under `extracted`; a path that is missing reads null."
           },
           "limit": {
             "anyOf": [
@@ -6420,6 +6558,53 @@
         ],
         "title": "ThreadStateUpdateResponse",
         "description": "Response model for thread state update"
+      },
+      "ThreadSummary": {
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "title": "Thread Id",
+            "description": "Unique identifier for the thread."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Current thread status: idle, busy, interrupted, or error.",
+            "default": "idle"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata",
+            "description": "Arbitrary metadata attached to the thread."
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Identifier of the user who owns this thread."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Timestamp when the thread was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At",
+            "description": "Timestamp when the thread was last updated."
+          }
+        },
+        "type": "object",
+        "required": [
+          "thread_id",
+          "user_id",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ThreadSummary",
+        "description": "Thread entity without its state, for the unpaginated GET /threads listing\n\nStatus values: idle, busy, interrupted, error"
       },
       "ThreadTTLSpec": {
         "properties": {

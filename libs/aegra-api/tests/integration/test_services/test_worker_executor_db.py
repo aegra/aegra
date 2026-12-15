@@ -12,6 +12,7 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.lease_reaper import LeaseReaper
+from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.worker_executor import WorkerExecutor, _push_back, _requeue_drained_runs
 from aegra_api.settings import settings
 
@@ -20,6 +21,8 @@ from aegra_api.settings import settings
 async def test_fallback_recovery_and_shutdown_skip_older_foreign_run(
     db_maker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    signal_error = AsyncMock()
+    monkeypatch.setattr(streaming_service, "signal_run_error", signal_error)
     queue = AsyncMock()
     queue.lrange.return_value = []
     monkeypatch.setattr(get_langgraph_service(), "list_graphs", lambda: {"123": "graph.py"})
@@ -55,6 +58,7 @@ async def test_fallback_recovery_and_shutdown_skip_older_foreign_run(
         assert failed is not None and failed.status == "error"
         assert failed.claimed_by is None and failed.lease_expires_at is None
         assert thread is not None and thread.status == "error"
+        signal_error.assert_awaited_once_with("bad", failed.error_message)
 
     queue.rpush.reset_mock()
     await _push_back("foreign")

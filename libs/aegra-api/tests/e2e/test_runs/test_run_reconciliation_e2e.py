@@ -413,15 +413,21 @@ async def test_worker_discards_misplaced_run_even_when_assistant_is_local() -> N
 @pytest.mark.parametrize("params", [None, {}, {"graph_id": None}, {"graph_id": 123}])
 async def test_worker_fails_run_and_thread_for_invalid_graph_id(params: dict[str, Any] | None) -> None:
     async with _seed_run(run_status="pending", thread_status="busy", execution_params=params) as (thread_id, run_id):
-        async with Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as queue:
+        async with (
+            asyncio.timeout(10),
+            Redis.from_url(settings.redis.REDIS_URL, decode_responses=True) as queue,
+            httpx.AsyncClient() as client,
+            client.stream("GET", f"{settings.app.SERVER_URL}/threads/{thread_id}/runs/{run_id}/stream") as response,
+        ):
+            response.raise_for_status()
+            # HTTP headers can arrive before the server subscribes to the run channel.
+            while not await queue.pubsub_channels(f"{settings.redis.REDIS_CHANNEL_PREFIX}{run_id}"):
+                await asyncio.sleep(0.05)
             await queue.execute_command("RPUSH", settings.worker.WORKER_QUEUE_KEY, run_id)
+            events = [line async for line in response.aiter_lines() if line.startswith("event:")]
+            assert events == ["event: error", "event: end"]
 
-        async with asyncio.timeout(10):
-            run, thread = await _read_state(thread_id, run_id)
-            while run.status == "pending":
-                await asyncio.sleep(0.1)
-                run, thread = await _read_state(thread_id, run_id)
-
+        run, thread = await _read_state(thread_id, run_id)
         elog("Invalid graph delivery", {"run_id": run_id, "status": run.status})
         assert run.status == "error"
         assert run.error_message and "graph_id" in run.error_message

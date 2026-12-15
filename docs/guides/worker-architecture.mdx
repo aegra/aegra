@@ -101,7 +101,7 @@ Independent deployments can share PostgreSQL tables and the same Redis database.
 
 Submit new work to an API serving its graph. With a shared channel prefix, authorized clients can reconnect to retained run events or request cancellation through either API. Cancellation remains best effort. Replicas of a single deployment can keep the defaults.
 
-Workers use the saved `execution_params.graph_id` to claim, recover and hand off runs, including when polling PostgreSQL during Redis outages. Editing an assistant cannot redirect an existing run. If the saved ID is missing, null or a non-string value, the run fails. If the ID is a string, the run waits until a deployment registers that exact ID.
+Workers use the saved `execution_params.graph_id` to claim, recover and hand off runs, including when polling PostgreSQL during Redis outages. Editing an assistant cannot redirect an existing run. If the saved ID is missing, null or a non-string value, the run fails. After saving the failure, Aegra attempts to send `error` and `end` events to connected clients. If the ID is a string, the run waits until a deployment registers that exact ID.
 
 During a rolling deployment, an older replica may dequeue a run for a newly added graph. It logs a warning and discards the queue entry. A replica serving the graph can restore a missing entry on its first reaper sweep after the run is `STUCK_PENDING_THRESHOLD_SECONDS` old (default 120 seconds from creation). Sweeps run every `REAPER_INTERVAL_SECONDS` (default 15 seconds). Recovery can take longer if replicas are unavailable or busy.
 

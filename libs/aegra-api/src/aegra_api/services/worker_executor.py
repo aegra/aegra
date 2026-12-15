@@ -32,12 +32,14 @@ from aegra_api.services.base_executor import BaseExecutor
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
+    _best_effort_signal,
     _lease_loss_cancellations,
     _shutdown_cancellations,
     _timeout_cancellations,
     execute_run,
 )
 from aegra_api.services.run_status import finalize_run, set_thread_status_if_no_active_runs
+from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
 
@@ -481,12 +483,16 @@ async def fail_malformed_runs(session: AsyncSession, eligible: ColumnElement[boo
         .returning(RunORM.run_id, RunORM.thread_id, RunORM.user_id)
     )
     threads_by_user: dict[str, set[str]] = {}
-    for run_id, thread_id, user_id in result.fetchall():
+    failed = result.fetchall()
+    for _, thread_id, user_id in failed:
         threads_by_user.setdefault(user_id, set()).add(thread_id)
-        logger.error(_MALFORMED_RUN_ERROR, run_id=run_id)
     for user_id, thread_ids in threads_by_user.items():
         await set_thread_status_if_no_active_runs(session, thread_ids, "error", user_id=user_id)
     await session.commit()
+
+    for run_id, _, _ in failed:
+        logger.error(_MALFORMED_RUN_ERROR, run_id=run_id)
+        await _best_effort_signal(streaming_service.signal_run_error, run_id, _MALFORMED_RUN_ERROR)
 
 
 async def _acquire_and_load(run_id: str, worker_name: str) -> _LoadedRun | None:

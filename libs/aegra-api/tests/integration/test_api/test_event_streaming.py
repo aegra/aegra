@@ -16,6 +16,10 @@ import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.messages import AIMessage
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.graph.state import CompiledStateGraph
 from sse_starlette import EventSourceResponse
 
 from aegra_api.api import event_streaming as es_module
@@ -26,6 +30,7 @@ from aegra_api.models.runs import RunCreate
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming import capabilities as caps
 from aegra_api.services.event_streaming import commands as cmd_module
+from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.event_streaming.session import ThreadEventSession
 
 _USER = "test-user"
@@ -75,6 +80,18 @@ def _make_app(
     monkeypatch.setattr(es_module, "_get_session_maker", lambda: lambda: _Session(owner=owner, run_ids=run_ids))
     app.include_router(es_module.router)
     return app
+
+
+def _single_model_graph() -> CompiledStateGraph:
+    model = GenericFakeChatModel(messages=iter([AIMessage(content="Hello there")]))
+
+    async def call_model(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [await model.ainvoke(state["messages"])]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("model", call_model)
+    builder.add_edge(START, "model")
+    return builder.compile()
 
 
 @pytest.fixture(autouse=True)
@@ -297,6 +314,41 @@ class TestStreamRoute:
         assert "content-block-delta" in body
         assert "event: lifecycle" in body
         assert "completed" in body
+
+    def test_messages_frames_carry_node_and_run_id_from_the_graph(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A real graph's model call reaches the SSE wire with params.node and params.data.run_id."""
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+
+        async def seed() -> None:
+            broker = broker_manager.get_or_create_broker(run_id)
+            index = 0
+            async for method, event in stream_native_v3_events(
+                graph=_single_model_graph(), input_data={"messages": [("user", "hi")]}, config={}
+            ):
+                index += 1
+                await broker.put(f"{run_id}_event_{index}", (method, event))
+            await broker.put(f"{run_id}_event_{index + 1}", ("end", {"status": "success"}))
+
+        asyncio.run(seed())
+        monkeypatch.setattr(es_module, "ThreadEventSession", partial(ThreadEventSession, idle_grace_seconds=0.01))
+        client = TestClient(_make_app(monkeypatch, run_ids=[run_id]))
+
+        with client.stream("POST", "/threads/t1/stream/events", json={"channels": ["messages"]}) as resp:
+            assert resp.status_code == 200
+            body = "".join(resp.iter_text())
+
+        envelopes = [
+            json.loads(line.removeprefix("data: "))
+            for frame in body.split("\n\n")
+            if frame.startswith("event: messages")
+            for line in frame.splitlines()
+            if line.startswith("data: ")
+        ]
+        assert envelopes[0]["params"]["data"]["event"] == "message-start"
+        assert all(e["params"]["node"] == "model" for e in envelopes)
+        model_run_ids = {e["params"]["data"]["run_id"] for e in envelopes}
+        assert len(model_run_ids) == 1
+        assert all(isinstance(value, str) and value for value in model_run_ids)
 
     async def test_stream_emits_dual_sdk_interrupt_fields(self, monkeypatch: pytest.MonkeyPatch) -> None:
         run_id = f"run-{uuid.uuid4().hex[:8]}"

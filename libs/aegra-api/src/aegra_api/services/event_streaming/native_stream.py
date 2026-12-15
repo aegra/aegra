@@ -9,12 +9,13 @@ counterpart to the legacy ``stream_graph_events`` (v1) producer and does
 not touch it.
 
 The only reshaping here: ``messages`` events arrive as ``[event, metadata]``
-tuples, so we unwrap element 0 into ``params.data``.
+tuples, so we unwrap element 0 into ``params.data`` and lift the metadata's
+``run_id`` to ``params.data.run_id`` and ``langgraph_node`` to ``params.node``.
 """
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from functools import lru_cache
 from typing import Any
 
@@ -58,6 +59,27 @@ def unwrap_message_event(data: Any) -> dict[str, Any] | None:
     return None
 
 
+def _message_metadata(data: Any) -> Mapping[str, Any]:
+    if isinstance(data, (list, tuple)) and len(data) == 2 and isinstance(data[1], Mapping):
+        return data[1]
+    return {}
+
+
+def _with_message_routing(params: dict[str, Any], event: dict[str, Any], metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """``params`` with ``event`` as data, plus the run_id and node the SDK keys messages by.
+
+    Without them a late delta from one model call lands in the next call's message.
+    """
+    routed: dict[str, Any] = {**params, "data": event}
+    run_id = metadata.get("run_id")
+    if run_id is not None and str(run_id):
+        routed["data"] = {**event, "run_id": str(run_id)}
+    node = metadata.get("langgraph_node")
+    if isinstance(node, str) and node:
+        routed["node"] = node
+    return routed
+
+
 async def stream_native_v3_events(
     *,
     graph: Any,
@@ -86,9 +108,11 @@ async def stream_native_v3_events(
                 continue
 
             if method == "messages":
-                unwrapped = unwrap_message_event(event.get("params", {}).get("data"))
+                raw_data = event.get("params", {}).get("data")
+                unwrapped = unwrap_message_event(raw_data)
                 if unwrapped is None:
                     continue
-                event = {**event, "params": {**event["params"], "data": unwrapped}}
+                params = _with_message_routing(event["params"], unwrapped, _message_metadata(raw_data))
+                event = {**event, "params": params}
 
             yield method, event

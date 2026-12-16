@@ -480,8 +480,8 @@ class TestLangGraphSerializer:
         assert result["id"] == "task-789"
         assert result["interrupts"] == [{"type": "user_input", "value": "pause"}]
 
-    def test_serialize_task_with_path(self):
-        """Test serialization of PregelTask preserves path for subgraph history recovery"""
+    def test_serialize_task_with_path(self) -> None:
+        """The LangGraph SDK uses Send task paths to reconstruct subagent history."""
         task = PregelTask(
             id="task-send-1",
             name="tools",
@@ -493,8 +493,7 @@ class TestLangGraphSerializer:
         assert result["name"] == "tools"
         assert result["path"] == ["__pregel_push", 1, False]
 
-    def test_serialize_task_with_nested_path(self):
-        """Test serialization of PregelTask with nested tuple path"""
+    def test_serialize_task_with_nested_path(self) -> None:
         task = PregelTask(
             id="task-nested",
             name="subnode",
@@ -504,8 +503,7 @@ class TestLangGraphSerializer:
 
         assert result["path"] == ["__pregel_push", ["nested", 0], 2]
 
-    def test_serialize_task_without_path_omits_key(self):
-        """Test serialization of task without path attribute omits path key"""
+    def test_serialize_task_without_path_omits_key(self) -> None:
         task = MockTask(task_id="task-no-path", name="plain_task")
         result = self.serializer.serialize_task(task)
 

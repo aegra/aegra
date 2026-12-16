@@ -10,7 +10,7 @@ from uuid import UUID
 
 import pytest
 from langchain_core.messages import ToolMessage
-from langgraph.types import Command
+from langgraph.types import Command, PregelTask
 from pydantic import BaseModel
 
 from aegra_api.core.serializers.base import SerializationError
@@ -479,6 +479,37 @@ class TestLangGraphSerializer:
 
         assert result["id"] == "task-789"
         assert result["interrupts"] == [{"type": "user_input", "value": "pause"}]
+
+    def test_serialize_task_with_path(self):
+        """Test serialization of PregelTask preserves path for subgraph history recovery"""
+        task = PregelTask(
+            id="task-send-1",
+            name="tools",
+            path=("__pregel_push", 1, False),
+        )
+        result = self.serializer.serialize_task(task)
+
+        assert result["id"] == "task-send-1"
+        assert result["name"] == "tools"
+        assert result["path"] == ["__pregel_push", 1, False]
+
+    def test_serialize_task_with_nested_path(self):
+        """Test serialization of PregelTask with nested tuple path"""
+        task = PregelTask(
+            id="task-nested",
+            name="subnode",
+            path=("__pregel_push", ("nested", 0), 2),
+        )
+        result = self.serializer.serialize_task(task)
+
+        assert result["path"] == ["__pregel_push", ["nested", 0], 2]
+
+    def test_serialize_task_without_path_omits_key(self):
+        """Test serialization of task without path attribute omits path key"""
+        task = MockTask(task_id="task-no-path", name="plain_task")
+        result = self.serializer.serialize_task(task)
+
+        assert "path" not in result
 
     def test_serialize_task_dict_format(self):
         """Test serialization of raw task dict"""

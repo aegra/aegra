@@ -374,7 +374,7 @@ data: {"type":"event","seq":3,"event_id":"...:3","method":"lifecycle","params":{
 
 `values`, `updates`, `messages`, `tools`, `lifecycle`, `input`, `checkpoints`, `tasks`, and `custom` (plus `custom:<name>`). Message streams arrive as content-block events (`message-start` → `content-block-delta` → `message-finish`); lifecycle reports `started` / `completed` / `failed` / `interrupted`.
 
-Each `messages` event names the graph node that produced it in `params.node` and the model call it belongs to in `params.data.run_id`. The LangGraph SDK groups deltas into messages by namespace, node and run id, so a delta that arrives after the next message has started still lands in its own message.
+When LangGraph supplies them, a `messages` event names the graph node that produced it in `params.node` and the model call it belongs to in `params.data.run_id`; each key is omitted otherwise. The LangGraph SDK groups deltas into messages by namespace, node and run id, so a delta that arrives after the next message has started still lands in its own message.
 
 ### Human-in-the-loop interrupts
 

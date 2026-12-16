@@ -57,7 +57,7 @@ class TestWebhookUrlPolicy:
         assert policy.require_https is True
         assert policy.max_url_length == 2048
         assert policy.disable_loopback is True
-        assert policy.disable_private_ips is False
+        assert policy.disable_private_ips is True
 
     def test_normalizes_domains(self) -> None:
         policy = WebhookUrlPolicy(allowed_domains=[" Hooks.Example.com. ", "*.Corp.com"])
@@ -97,6 +97,7 @@ class TestWebhookSettings:
         assert settings.url.require_https is False
         assert settings.url.max_url_length == 4096
         assert settings.url.disable_loopback is True
+        assert settings.url.disable_private_ips is True
 
     def test_null_url_block_counts_as_missing(self) -> None:
         assert WebhookSettings.model_validate({"url": None}).url.require_https is False
@@ -309,22 +310,24 @@ class TestResolveWebhookAddresses:
     @pytest.mark.parametrize(
         "host",
         [
-            "10.0.0.5",
-            "172.16.0.1",
-            "192.168.1.10",
-            "fc00::1",
             "8.8.8.8",
             "2002:808:808::1",
             "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
         ],
     )
-    async def test_private_and_public_literals_pass_by_default(self, host: str) -> None:
+    async def test_public_literals_pass_by_default(self, host: str) -> None:
         assert await resolve_webhook_addresses(host, 443, WebhookUrlPolicy()) is None
 
-    @pytest.mark.parametrize("host", ["10.0.0.5", "100.64.0.1", "fc00::1", "2002:a00:5::1"])
-    async def test_disable_private_ips_blocks_private_ranges(self, host: str) -> None:
+    @pytest.mark.parametrize(
+        "host", ["10.0.0.5", "172.16.0.1", "192.168.1.10", "100.64.0.1", "fc00::1", "2002:a00:5::1"]
+    )
+    async def test_private_ranges_blocked_by_default(self, host: str) -> None:
         with pytest.raises(WebhookUrlError, match="private IP range"):
-            await resolve_webhook_addresses(host, 443, WebhookUrlPolicy(disable_private_ips=True))
+            await resolve_webhook_addresses(host, 443, WebhookUrlPolicy())
+
+    async def test_private_receiver_allowed_by_explicit_config(self) -> None:
+        settings = WebhookSettings.model_validate({"url": {"disable_private_ips": False}})
+        assert await resolve_webhook_addresses("10.0.0.5", 443, settings.url) is None
 
     async def test_loopback_allowed_when_disable_loopback_is_false(self) -> None:
         assert await resolve_webhook_addresses("127.0.0.1", 80, WebhookUrlPolicy(disable_loopback=False)) is None
@@ -390,13 +393,11 @@ class TestResolveWebhookAddresses:
         with pytest.raises(WebhookUrlError, match="cloud metadata endpoint"):
             await resolve_webhook_addresses("hooks.example.com", 443, WebhookUrlPolicy())
 
-    async def test_resolved_private_address_blocked_when_private_ips_disabled(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_resolved_private_address_blocked_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _resolve_to(monkeypatch, "10.1.2.3")
 
         with pytest.raises(WebhookUrlError, match="private IP range"):
-            await resolve_webhook_addresses("internal.example.com", 443, WebhookUrlPolicy(disable_private_ips=True))
+            await resolve_webhook_addresses("internal.example.com", 443, WebhookUrlPolicy())
 
 
 class TestResolve:

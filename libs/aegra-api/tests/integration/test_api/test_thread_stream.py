@@ -40,8 +40,13 @@ class _FakeStream:
 
     def __init__(self, thread_id: str, **kwargs: Any) -> None:
         _FakeStream.created.append({"thread_id": thread_id, **kwargs})
+        self._opened = False
+
+    async def open(self) -> None:
+        self._opened = True
 
     async def stream(self) -> AsyncGenerator[str, None]:
+        assert self._opened  # the route opens it before the response starts
         yield 'event: metadata\ndata: {"run_id": "r", "attempt": 1}\nid: 5\n\n'
 
 
@@ -89,6 +94,13 @@ class TestThreadStreamRoute:
         assert response.status_code == 200
         assert _FakeStream.created[0]["stream_modes"] == ["lifecycle"]
 
+    def test_location_encodes_the_thread_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        response = _client(monkeypatch).get("/threads/%EC%84%9C%EC%9A%B8%3F/stream?stream_mode=lifecycle")
+
+        assert response.status_code == 200
+        assert _FakeStream.created[0]["thread_id"] == "서울?"
+        assert response.headers["location"] == "/threads/%EC%84%9C%EC%9A%B8%3F/stream?stream_mode=lifecycle"
+
     def test_unknown_mode_is_422(self, monkeypatch: pytest.MonkeyPatch) -> None:
         response = _client(monkeypatch).get("/threads/t1/stream?stream_mode=values")
 
@@ -110,7 +122,6 @@ class TestThreadStreamRoute:
         assert response.status_code == 422
 
     def test_thread_not_created_yet_is_404(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # State updates are keyed by thread id only, so an id nobody owns yet can't be followed.
         response = _client(monkeypatch, owner=None).get("/threads/t1/stream")
 
         assert response.status_code == 404

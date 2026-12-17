@@ -1194,6 +1194,48 @@
             }
           },
           {
+            "name": "stream_mode",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`run_modes` (default), `lifecycle` or `state_update`; repeat it or join with commas.",
+              "title": "Stream Mode"
+            },
+            "description": "`run_modes` (default), `lifecycle` or `state_update`; repeat it or join with commas."
+          },
+          {
+            "name": "stream_modes",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Same as `stream_mode`, which it overrides; the JS SDK sends both.",
+              "title": "Stream Modes"
+            },
+            "description": "Same as `stream_mode`, which it overrides; the JS SDK sends both."
+          },
+          {
             "name": "Last-Event-ID",
             "in": "header",
             "required": false,

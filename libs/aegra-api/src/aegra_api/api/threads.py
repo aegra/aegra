@@ -4,8 +4,10 @@ import asyncio
 import contextlib
 import json
 import warnings
+from collections.abc import Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
 import anyio
@@ -13,7 +15,7 @@ import structlog
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -724,6 +726,12 @@ async def update_thread_state(
 async def join_thread_stream(
     thread_id: str,
     request: Request,
+    stream_mode: list[str] | None = Query(
+        None, description="`run_modes` (default), `lifecycle` or `state_update`; repeat it or join with commas."
+    ),
+    stream_modes: list[str] | None = Query(
+        None, description="Same as `stream_mode`, which it overrides; the JS SDK sends both."
+    ),
     last_event_id: str | None = Header(None, alias="Last-Event-ID"),
     user: User = Depends(get_current_user),
 ) -> EventSourceResponse:
@@ -749,7 +757,7 @@ async def join_thread_stream(
     left, a ``gap`` event tells the client to read the thread again.
     ``state_update`` events are live only and carry no id.
     """
-    modes = _requested_thread_stream_modes(request)
+    modes = _requested_thread_stream_modes(stream_modes or stream_mode or [])
     cursor = _parse_thread_stream_cursor(last_event_id)
 
     maker = _get_session_maker()
@@ -767,22 +775,23 @@ async def join_thread_stream(
         list_runs=_thread_stream_run_lister(thread_id, user),
         last_event_id=cursor,
     )
-    # Clients reconnect to Location as is, so it keeps the request's query.
-    query = f"?{request.url.query}" if request.url.query else ""
+    await stream.open()
+    # Clients reconnect to Location as is, so it keeps the request's query. The raw one: request.url
+    # is built from the decoded path, where a "?" in the thread id would start the query.
+    raw_query = request.scope["query_string"].decode("latin-1")
+    query = f"?{raw_query}" if raw_query else ""
     return make_sse_response(
         sse_to_bytes(stream.stream()),
-        headers={**get_sse_headers(), "Location": f"/threads/{thread_id}/stream{query}"},
+        headers={**get_sse_headers(), "Location": f"/threads/{quote(thread_id, safe='')}/stream{query}"},
     )
 
 
-def _requested_thread_stream_modes(request: Request) -> list[str]:
+def _requested_thread_stream_modes(values: list[str]) -> list[str]:
     """The stream modes asked for, ``run_modes`` when none; 422 for an unknown one.
 
     The JS SDK sends both ``stream_mode`` (once per mode) and ``stream_modes``
     (comma-joined); SDKs before 1.12 sent one JSON array.
     """
-    params = request.query_params
-    values = params.getlist("stream_modes") or params.getlist("stream_mode")
     modes: list[str] = []
     for value in values:
         items: Any = value
@@ -814,18 +823,18 @@ def _parse_thread_stream_cursor(last_event_id: str | None) -> int | None:
 
 
 def _thread_stream_run_lister(thread_id: str, user: User) -> ThreadStreamRunLister:
-    """The thread's runs, oldest first, user-scoped, created at or after ``created_after``.
+    """The thread's runs, oldest first, user-scoped: new ones since ``created_after`` and ``run_ids``.
 
     Each poll opens a short-lived session so the stream holds no pool
     connection for its lifetime (#423).
     """
 
-    async def list_runs(created_after: datetime | None) -> list[ThreadStreamRun]:
+    async def list_runs(created_after: datetime | None, run_ids: Collection[str]) -> list[ThreadStreamRun]:
         query = select(RunORM.run_id, RunORM.status, RunORM.created_at, RunORM.updated_at).where(
             RunORM.thread_id == thread_id, RunORM.user_id == user.identity
         )
         if created_after is not None:
-            query = query.where(RunORM.created_at >= created_after)
+            query = query.where(or_(RunORM.created_at >= created_after, RunORM.run_id.in_(run_ids)))
         maker = _get_session_maker()
         # sse-starlette's anyio cancel punches through asyncio.shield (#530).
         with anyio.CancelScope(shield=True):

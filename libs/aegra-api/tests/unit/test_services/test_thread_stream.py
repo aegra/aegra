@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -24,6 +24,7 @@ def manager(monkeypatch: pytest.MonkeyPatch) -> Iterator[BrokerManager]:
     """Swap in a fresh in-memory broker manager for the stream under test."""
     mgr = BrokerManager()
     monkeypatch.setattr(thread_stream_module, "broker_manager", mgr)
+    monkeypatch.setattr(thread_stream_module, "_END_GRACE_SECONDS", 0.2)
     yield mgr
 
 
@@ -38,10 +39,14 @@ class _Runs:
         self.rows: list[tuple[Any, ...]] = list(rows)
         self.calls: list[datetime | None] = []
 
-    async def __call__(self, created_after: datetime | None) -> list[ThreadStreamRun]:
+    async def __call__(self, created_after: datetime | None, run_ids: Collection[str]) -> list[ThreadStreamRun]:
         self.calls.append(created_after)
         runs = [ThreadStreamRun(*row) if len(row) == 4 else ThreadStreamRun(*row, row[2]) for row in self.rows]
-        return [run for run in runs if created_after is None or (run.created_at and run.created_at >= created_after)]
+        return [
+            run
+            for run in runs
+            if created_after is None or (run.created_at and run.created_at >= created_after) or run.run_id in run_ids
+        ]
 
 
 async def _put(manager: BrokerManager, run_id: str, events: list[tuple[str, Any]], *, start: int = 1) -> None:
@@ -62,11 +67,13 @@ class _Reader:
     """Reads a stream on a task, so waiting for a frame never cancels the stream itself."""
 
     def __init__(self, stream: ThreadStream) -> None:
+        self._stream = stream
         self._generator: AsyncGenerator[str, None] = stream.stream()
         self._frames: asyncio.Queue[str] = asyncio.Queue()
         self._task = asyncio.create_task(self._read())
 
     async def _read(self) -> None:
+        await self._stream.open()
         async for message in self._generator:
             self._frames.put_nowait(message)
 
@@ -364,17 +371,107 @@ class TestRunEnd:
             "id": str(_BASE0 + 3 * 16),
         }
 
+    async def test_a_missed_event_is_sent_before_the_next_one_with_its_own_id(self, manager: BrokerManager) -> None:
+        # Redis numbers a run's events 1, 3, 5: it counts the id allocation and the buffer write.
+        broker = _StoresWithoutPublishing("run-1")
+        manager._brokers["run-1"] = broker
+        await broker.put("run-1_event_1", ("metadata", {"run_id": "run-1", "attempt": 1}))
+        reader = _Reader(_stream(_Runs(("run-1", "running", _T0)), ["run_modes"], cursor=0))
+        try:
+            await reader.next()
+            await broker.put("run-1_event_3", ("values", {"step": 1}), live=False)
+            await broker.put("run-1_event_5", ("values", {"step": 2}))
+            frames = [await reader.next(), await reader.next()]
+            assert await reader.quiet(0.05)
+        finally:
+            await reader.close()
+
+        assert [(frame["data"]["step"], frame["id"]) for frame in frames] == [
+            (1, str(_BASE0 + 3 * 16)),
+            (2, str(_BASE0 + 5 * 16)),
+        ]
+
+    async def test_a_followed_run_failed_without_an_end_event_still_ends(self, manager: BrokerManager) -> None:
+        # The lease reaper fails a run whose worker is gone without publishing anything.
+        await _put(manager, "run-1", _legacy_run("run-1")[:2])
+        runs = _Runs(("run-1", "running", _T0), ("run-2", "success", _T0 + timedelta(seconds=1)))
+        reader = _Reader(_stream(runs, ["lifecycle"]))
+        try:
+            assert await reader.quiet(0.05)
+            runs.rows[0] = ("run-1", "error", _T0)
+            frame = await reader.next()
+        finally:
+            await reader.close()
+
+        assert frame["data"] == {"status": "run_done", "run_id": "run-1"}
+
+    async def test_an_error_published_after_the_final_status_is_sent(self, manager: BrokerManager) -> None:
+        # The executor saves the final status before it publishes ``error`` and ``end``.
+        await _put(manager, "run-1", _legacy_run("run-1")[:1])
+        runs = _Runs()
+        reader = _Reader(_stream(runs, ["run_modes"]))
+        try:
+            assert await reader.quiet(0.05)
+            runs.rows.append(("run-1", "error", _T0))
+            await reader.next()
+            await _put(manager, "run-1", [("error", {"error": "ValueError"}), ("end", {"status": "error"})], start=2)
+            frames = [await reader.next(), await reader.next()]
+        finally:
+            await reader.close()
+
+        assert [frame["event"] for frame in frames] == ["error", "metadata"]
+        assert frames[1]["data"]["status"] == "run_done"
+
+
+class _SlowReplay(RunBroker):
+    async def replay(self, last_event_id: str | None) -> list[tuple[str, Any]]:
+        await asyncio.sleep(0.1)
+        return await super().replay(last_event_id)
+
+
+class TestOpen:
+    async def test_finished_runs_replay_in_order_whatever_redis_answers_first(self, manager: BrokerManager) -> None:
+        manager._brokers["run-1"] = _SlowReplay("run-1")
+        await _put(manager, "run-1", _legacy_run("run-1"))
+        await _put(manager, "run-2", _legacy_run("run-2"))
+        runs = _Runs(("run-1", "success", _T0), ("run-2", "success", _T0 + timedelta(seconds=1)))
+        frames = await _take(_stream(runs, ["run_modes"], cursor=0), 6)
+
+        ids = [int(frame["id"]) for frame in frames]
+        assert ids == sorted(ids)
+
+    async def test_a_run_started_once_the_stream_is_open_is_sent_from_its_start(self, manager: BrokerManager) -> None:
+        runs = _Runs()
+        stream = _stream(runs, ["lifecycle"])
+        await stream.open()
+        # The response headers are out, but nothing has read the body yet.
+        await _put(manager, "run-1", _legacy_run("run-1"))
+        runs.rows.append(("run-1", "success", _T0))
+        generator = stream.stream()
+        try:
+            frames = [_parse(await asyncio.wait_for(anext(generator), 2)) for _ in range(2)]
+        finally:
+            await generator.aclose()
+
+        assert [frame["data"].get("status") for frame in frames] == [None, "run_done"]
+
+    async def test_a_run_that_ends_while_the_client_joins_still_reports_its_end(self, manager: BrokerManager) -> None:
+        await _put(manager, "run-1", _legacy_run("run-1"))
+        frames = await _take(_stream(_Runs(("run-1", "running", _T0)), ["lifecycle"]), 1)
+
+        assert frames[0]["data"] == {"status": "run_done", "run_id": "run-1"}
+
 
 class TestPolling:
     async def test_a_failed_poll_is_retried(self, manager: BrokerManager) -> None:
         runs = _Runs()
         failures = [OperationalError("SELECT", {}, Exception("connection reset"))]
 
-        async def flaky(created_after: datetime | None) -> list[ThreadStreamRun]:
+        async def flaky(created_after: datetime | None, run_ids: Collection[str]) -> list[ThreadStreamRun]:
             if failures and runs.calls:
                 runs.calls.append(created_after)
                 raise failures.pop()
-            return await runs(created_after)
+            return await runs(created_after, run_ids)
 
         stream = ThreadStream(
             _THREAD, user_id=_USER, stream_modes=["lifecycle"], list_runs=flaky, poll_interval_seconds=0.01
@@ -454,6 +551,16 @@ class TestStateUpdate:
         key = thread_stream_module.thread_broker_key
 
         assert key("b:c", "a") != key("c", "a:b")
+
+    async def test_state_update_alone_never_lists_runs(self, manager: BrokerManager) -> None:
+        runs = _Runs(("run-1", "success", _T0))
+        reader = _Reader(_stream(runs, ["state_update"], cursor=0))
+        try:
+            assert await reader.quiet(0.1)
+        finally:
+            await reader.close()
+
+        assert runs.calls == []
 
     async def test_run_modes_does_not_include_state_update(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(), ["run_modes"]))

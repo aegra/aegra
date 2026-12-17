@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, get_args
 from urllib.parse import quote
@@ -63,13 +63,18 @@ class ThreadStreamRun(NamedTuple):
 
 
 # Async callable returning the thread's runs created at or after the given time
-# (all runs for None), oldest first.
-ThreadStreamRunLister = Callable[[datetime | None], Awaitable[list[ThreadStreamRun]]]
+# (all runs for None) plus the runs with the given ids, oldest first.
+ThreadStreamRunLister = Callable[[datetime | None, Collection[str]], Awaitable[list[ThreadStreamRun]]]
 
 _TERMINAL_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
 _POLL_INTERVAL_SECONDS = 0.25
 _POLL_RETRY_MAX_SECONDS = 5.0
+# How long a finished run's last events may still arrive: the executor saves the final status
+# before it publishes ``error`` and ``end``, and a run the lease reaper fails never gets an end.
+_END_GRACE_SECONDS = 1.0
 _SEQ_SLOTS_PER_EVENT = 16
+# Redis counts an event twice (id allocation and buffer write), the in-memory broker once.
+_MAX_ORDINAL_STEP = 2
 # Broker ordinals at or above this are allocate_event_id's epoch-ms fallback
 # (Redis INCR failed), not positions in the run.
 _FALLBACK_ORDINAL_FLOOR = 10**12
@@ -123,25 +128,39 @@ class ThreadStream:
         self._thread_id = thread_id
         self._channel_key = thread_broker_key(thread_id, user_id)
         self._modes = frozenset(stream_modes)
+        self._follows_runs = bool(self._modes - {"state_update"})
         self._list_runs = list_runs
         self._cursor = last_event_id
         self._poll_interval = poll_interval_seconds
         self._queue: asyncio.Queue[str] = asyncio.Queue()
         self._converter = EventConverter()
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._joined: list[_Tail] = []
+        self._tail_deadlines: dict[str, asyncio.Timeout] = {}
         self._known_runs: set[str] = set()
         self._newest_created_at: datetime | None = None
         self._gap_sent = False
+
+    async def open(self) -> None:
+        """Read the thread's runs and their stored events; call it before the response starts.
+
+        Everything after this is new to the stream, so a run the client starts as
+        soon as it has the response headers is sent from its first event.
+        """
+        if not self._follows_runs:
+            return
+        for run in await self._list_runs(None, ()):
+            tail = await self._discover(run, initial=True)
+            if tail is not None:
+                self._joined.append(tail)
 
     async def stream(self) -> AsyncGenerator[str, None]:
         """Yield SSE messages until the client disconnects; the stream never ends on its own."""
         try:
             if "state_update" in self._modes:
                 self._start(self._channel_key, self._follow_thread_channel())
-            # Without Last-Event-ID, runs in progress stream from now on as in langgraph-api (their history
-            # is in the thread state); later runs, or any run after a cursor, start from their first event.
-            for run in await self._list_runs(None):
-                self._discover(run, joined_live=self._cursor is None)
+            for tail in self._joined:
+                self._start(tail.run.run_id, self._follow_tail(tail))
             poller = asyncio.create_task(self._poll_new_runs())
             try:
                 while True:
@@ -155,20 +174,30 @@ class ThreadStream:
                 task.cancel()
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
-    def _discover(self, run: ThreadStreamRun, *, joined_live: bool) -> None:
-        """Follow a run seen for the first time, unless it has nothing to send."""
+    async def _discover(self, run: ThreadStreamRun, *, initial: bool) -> _Tail | None:
+        """Send the stored events of a run seen for the first time; return its tail if it has one.
+
+        Runs are read one after another, so a finished run's events go out before
+        a later run's. Without ``Last-Event-ID``, runs in progress stream from now
+        on as in langgraph-api: their history is in the thread state.
+        """
         if run.run_id in self._known_runs:
-            return
+            return None
         self._known_runs.add(run.run_id)
         if run.created_at is not None and (self._newest_created_at is None or run.created_at > self._newest_created_at):
             self._newest_created_at = run.created_at
+        joined_live = initial and self._cursor is None
         if run.status in _TERMINAL_RUN_STATUSES:
             if joined_live:
-                return  # finished before the client joined; the thread state has it
+                return None  # finished before the client joined; the thread state has it
             ended = _micros(run.updated_at)
             if self._cursor is not None and ended is not None and ended <= self._cursor:
-                return  # finished before the cursor; its events are all older
-        self._start(run.run_id, self._follow_run(run, joined_live=joined_live))
+                return None  # finished before the cursor; its events are all older
+        try:
+            return await self._send_history(run, initial=initial, joined_live=joined_live)
+        except Exception:
+            logger.exception("thread stream history failed", thread_id=self._thread_id, run_id=run.run_id)
+            return None
 
     def _start(self, key: str, follower: Awaitable[None]) -> None:
         task = asyncio.create_task(self._guard(key, follower))
@@ -185,11 +214,13 @@ class ThreadStream:
             logger.exception("thread stream follower failed", thread_id=self._thread_id, key=key)
 
     async def _poll_new_runs(self) -> None:
+        if not self._follows_runs:
+            return
         delay = self._poll_interval
         while True:
             await asyncio.sleep(delay)
             try:
-                runs = await self._list_runs(self._newest_created_at)
+                runs = await self._list_runs(self._newest_created_at, list(self._tail_deadlines))
             except (SQLAlchemyError, OSError):
                 # A dropped database connection must not stop run discovery
                 # while the response keeps the client connected.
@@ -198,16 +229,16 @@ class ThreadStream:
                 continue
             delay = self._poll_interval
             for run in runs:
-                self._discover(run, joined_live=False)
+                if run.status in _TERMINAL_RUN_STATUSES and run.run_id in self._tail_deadlines:
+                    deadline = self._tail_deadlines.pop(run.run_id)
+                    deadline.reschedule(asyncio.get_running_loop().time() + _END_GRACE_SECONDS)
+                tail = await self._discover(run, initial=False)
+                if tail is not None:
+                    self._start(run.run_id, self._follow_tail(tail))
 
-    async def _follow_run(self, run: ThreadStreamRun, *, joined_live: bool) -> None:
-        """Send one run's events: its stored history unless joined live, then its live tail.
-
-        A terminal run is read from its replay buffer only: ``aiter`` on a
-        broker whose events expired waits for an end event nobody will publish.
-        """
+    async def _send_history(self, run: ThreadStreamRun, *, initial: bool, joined_live: bool) -> _Tail | None:
+        """Send a run's stored events, or only note them when joined live. Returns None after its end."""
         run_id = run.run_id
-        base = _micros(run.created_at)
         terminal = run.status in _TERMINAL_RUN_STATUSES
         # A finished run's broker made here only to read its replay buffer is
         # dropped afterwards, so following old runs doesn't pile up brokers.
@@ -218,45 +249,51 @@ class ThreadStream:
         finally:
             if terminal and made_here:
                 broker_manager.remove_broker(run_id)
-        sent: set[str] = {event_id for event_id, _ in stored} if joined_live else set()
+        if initial and terminal and not stored:
+            self._report_gap()
+            return None
+
         # A run joined mid-way already sent its start event to whoever was watching then.
-        state = _RunState(base, started=joined_live and bool(stored))
+        tail = _Tail(run, set(), _RunState(_micros(run.created_at), started=joined_live and bool(stored)))
+        for event_id, raw in stored:
+            if joined_live:
+                if _unwrap(raw)[0] == "end":
+                    break  # it ended while the client joined; the tail sends the end
+                # Skipped history still counts, so an event gets the id a replay would give it.
+                tail.state.seq_for(event_id)
+            elif self._send(run_id, event_id, raw, tail.state):
+                return None
+            tail.sent.add(event_id)
+        return tail
 
-        if joined_live:
-            # Skipped history still counts, so an event gets the id a replay would give it.
-            for event_id, _ in stored:
-                state.seq_for(event_id)
-        else:
-            if not stored and terminal:
-                self._report_lost_run(run_id, base, _micros(run.updated_at))
-                return
-            for event_id, raw in stored:
-                sent.add(event_id)
-                if self._send(run_id, event_id, raw, state):
-                    return
-
-        if terminal:
-            # The executor saves the final status before it publishes ``end``,
-            # so a poll can see a finished run whose buffer has no end yet.
-            self._send_run_done(run_id, state)
-            return
-
-        caught_up = False
-        async for event_id, raw in broker.aiter():
-            is_end = _unwrap(raw)[0] == "end"
-            # Redis can store an event without delivering it: published before the subscription, during a
-            # reconnect, or with a failed publish. Re-read once subscribed, and again before the end.
-            if not caught_up or is_end:
-                caught_up = True
-                if await self._send_missed(run_id, broker, sent, state):
-                    return
-            if event_id in sent:
-                if is_end:
-                    return
-                continue
-            sent.add(event_id)
-            if self._send(run_id, event_id, raw, state):
-                return
+    async def _follow_tail(self, tail: _Tail) -> None:
+        """Send a run's live events until its end, or until a finished run had time to publish one."""
+        run, sent, state = tail
+        run_id = run.run_id
+        terminal = run.status in _TERMINAL_RUN_STATUSES
+        made_here = broker_manager.get_broker(run_id) is None
+        broker = broker_manager.get_or_create_broker(run_id)
+        try:
+            async with asyncio.timeout(_END_GRACE_SECONDS if terminal else None) as deadline:
+                if not terminal:
+                    self._tail_deadlines[run_id] = deadline
+                async for event_id, raw in broker.aiter():
+                    # Redis can store an event without delivering it: published before the subscription,
+                    # during a reconnect, or with a failed publish. Send those before the later event.
+                    missed = _unwrap(raw)[0] == "end" or state.skips_to(event_id)
+                    if missed and await self._send_missed(run_id, broker, sent, state):
+                        return
+                    if event_id in sent:
+                        continue
+                    sent.add(event_id)
+                    if self._send(run_id, event_id, raw, state):
+                        return
+        except TimeoutError:
+            logger.debug("thread stream run finished without an end event", run_id=run_id)
+        finally:
+            self._tail_deadlines.pop(run_id, None)
+            if terminal and made_here:
+                broker_manager.remove_broker(run_id)
         # Redis stops without yielding an end published before it subscribed; the buffer has it.
         if not await self._send_missed(run_id, broker, sent, state):
             self._send_run_done(run_id, state)
@@ -312,17 +349,8 @@ class ThreadStream:
         """End a run whose stored events stop before ``end``; its id is the slot after the last event."""
         self._put("metadata", {"status": "run_done", "run_id": run_id}, state.seq_for(""))
 
-    def _report_lost_run(self, run_id: str, base: int | None, ended: int | None) -> None:
-        """A finished run whose events expired: tell a resuming client to reload.
-
-        Without a cursor the run started after the client joined and ended
-        before the next poll, so a ``run_done`` is enough to make it read again.
-        With one, the run ended after the cursor (``_discover`` skips the
-        others), so the client may have missed its end and must reload.
-        """
-        if self._cursor is None:
-            self._put("metadata", {"status": "run_done", "run_id": run_id}, None if base is None else base + 1)
-            return
+    def _report_gap(self) -> None:
+        """A run that ended after the cursor has no events left: tell the client, once, to reload."""
         if not self._gap_sent:
             self._gap_sent = True
             self._queue.put_nowait(format_sse_message("gap", {"reason": "expired"}))
@@ -350,15 +378,26 @@ class _RunState:
         self.started = started
         self._ordinal = 0
 
+    def skips_to(self, event_id: str) -> bool:
+        """Whether events may be missing between the last one seen and this one."""
+        return extract_event_sequence(event_id) > self._ordinal + _MAX_ORDINAL_STEP
+
     def seq_for(self, event_id: str) -> int | None:
         ordinal = extract_event_sequence(event_id)
-        if 0 < ordinal < _FALLBACK_ORDINAL_FLOOR:
-            self._ordinal = max(self._ordinal, ordinal)
-        else:
-            self._ordinal += 1
+        if not 0 < ordinal < _FALLBACK_ORDINAL_FLOOR:
+            ordinal = self._ordinal + 1
+        self._ordinal = max(self._ordinal, ordinal)
         if self.base is None:
             return None
-        return self.base + self._ordinal * _SEQ_SLOTS_PER_EVENT
+        return self.base + ordinal * _SEQ_SLOTS_PER_EVENT
+
+
+class _Tail(NamedTuple):
+    """A run whose end was not stored yet, and what was already sent of it."""
+
+    run: ThreadStreamRun
+    sent: set[str]
+    state: _RunState
 
 
 def _selected(event: str, data: Any, modes: frozenset[str]) -> bool:

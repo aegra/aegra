@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Collection, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import anyio
 import pytest
 from sqlalchemy.exc import OperationalError
 
@@ -136,7 +137,7 @@ class TestLifecycle:
         assert second == {
             "event": "metadata",
             "data": {"status": "run_done", "run_id": "run-1"},
-            "id": str(_BASE0 + 3 * 16),
+            "id": str(_BASE0 + 3 * 16 + 1),
         }
 
     async def test_interrupts_answered_is_a_lifecycle_event(self, manager: BrokerManager) -> None:
@@ -248,6 +249,20 @@ class TestJoining:
 
         assert frames == [{"event": "gap", "data": {"reason": "expired"}}]
 
+    async def test_resuming_from_run_done_after_expiry_is_not_a_gap(self, manager: BrokerManager) -> None:
+        await _put(manager, "run-1", _legacy_run("run-1"))
+        runs = _Runs(("run-1", "success", _T0, _T0 + timedelta(seconds=1)))
+        values, done = (await _take(_stream(runs, ["run_modes"], cursor=0), 3))[1:]
+        manager.remove_broker("run-1")
+
+        reader = _Reader(_stream(runs, ["run_modes"], cursor=int(done["id"])))
+        try:
+            assert await reader.quiet(0.1)
+        finally:
+            await reader.close()
+        missed_the_end = await _take(_stream(runs, ["run_modes"], cursor=int(values["id"])), 1)
+        assert missed_the_end[0]["event"] == "gap"
+
     async def test_expired_run_before_cursor_is_not_a_gap(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(("run-1", "success", _T0)), ["lifecycle"], cursor=_BASE0 + 1))
         try:
@@ -350,7 +365,7 @@ class TestRunEnd:
         assert done == {
             "event": "metadata",
             "data": {"status": "run_done", "run_id": "run-1"},
-            "id": str(_BASE0 + 2 * 16),
+            "id": str(_BASE0 + 2 * 16 + 1),
         }
 
     async def test_finished_run_whose_end_is_not_stored_yet_still_ends(self, manager: BrokerManager) -> None:
@@ -368,7 +383,7 @@ class TestRunEnd:
         assert frames[1] == {
             "event": "metadata",
             "data": {"status": "run_done", "run_id": "run-1"},
-            "id": str(_BASE0 + 3 * 16),
+            "id": str(_BASE0 + 3 * 16 + 1),
         }
 
     async def test_a_missed_event_is_sent_before_the_next_one_with_its_own_id(self, manager: BrokerManager) -> None:
@@ -462,6 +477,62 @@ class TestOpen:
         assert frames[0]["data"] == {"status": "run_done", "run_id": "run-1"}
 
 
+class _SlowToUnsubscribe(RunBroker):
+    unsubscribed = False
+
+    async def aiter(self) -> AsyncIterator[tuple[str, Any]]:
+        try:
+            async for event in super().aiter():
+                yield event
+        finally:
+            await asyncio.sleep(0.05)
+            self.unsubscribed = True
+
+
+class TestDisconnect:
+    """sse-starlette cancels the response through an anyio scope, which keeps cancelling whatever is awaited."""
+
+    async def _disconnect(self, stream: ThreadStream, when: asyncio.Event) -> None:
+        async def respond() -> None:
+            async for _ in stream.stream():
+                pass
+
+        await stream.open()
+        async with anyio.create_task_group() as group:
+            group.start_soon(respond)
+            await asyncio.wait_for(when.wait(), 2)
+            group.cancel_scope.cancel()
+
+    async def test_a_poll_in_progress_finishes_its_query(self, manager: BrokerManager) -> None:
+        polling, finished = asyncio.Event(), asyncio.Event()
+
+        async def list_runs(created_after: datetime | None, run_ids: Collection[str]) -> list[ThreadStreamRun]:
+            if opened:
+                polling.set()
+                await asyncio.sleep(0.05)
+                finished.set()
+            opened.append(True)
+            return []
+
+        opened: list[bool] = []
+        stream = ThreadStream(
+            _THREAD, user_id=_USER, stream_modes=["lifecycle"], list_runs=list_runs, poll_interval_seconds=0.01
+        )
+        await self._disconnect(stream, polling)
+
+        await asyncio.wait_for(finished.wait(), 2)
+
+    async def test_run_subscriptions_are_closed(self, manager: BrokerManager) -> None:
+        broker = _SlowToUnsubscribe("run-1")
+        manager._brokers["run-1"] = broker
+        following = asyncio.Event()
+        stream = _stream(_Runs(("run-1", "running", _T0)), ["lifecycle"])
+        asyncio.get_running_loop().call_later(0.05, following.set)
+        await self._disconnect(stream, following)
+
+        assert broker.unsubscribed
+
+
 class TestPolling:
     async def test_a_failed_poll_is_retried(self, manager: BrokerManager) -> None:
         runs = _Runs()
@@ -498,7 +569,32 @@ class TestPolling:
             await reader.close()
 
         assert runs.calls[0] is None
-        assert set(runs.calls[1:]) == {later}
+        assert set(runs.calls[1:]) == {later - thread_stream_module._CLOCK_SKEW}
+
+    async def test_a_run_stamped_by_a_slower_clock_is_still_found(self, manager: BrokerManager) -> None:
+        runs = _Runs(("run-1", "success", _T0))
+        reader = _Reader(_stream(runs, ["lifecycle"]))
+        try:
+            assert await reader.quiet(0.05)
+            await _put(manager, "run-2", _legacy_run("run-2"))
+            runs.rows.append(("run-2", "running", _T0 - timedelta(seconds=2)))
+            frame = await reader.next()
+        finally:
+            await reader.close()
+
+        assert frame["data"] == {"run_id": "run-2", "attempt": 1}
+
+    async def test_a_followed_run_that_is_deleted_ends(self, manager: BrokerManager) -> None:
+        runs = _Runs(("run-1", "pending", _T0))
+        reader = _Reader(_stream(runs, ["lifecycle"]))
+        try:
+            assert await reader.quiet(0.05)
+            runs.rows.clear()
+            frame = await reader.next()
+        finally:
+            await reader.close()
+
+        assert frame["data"] == {"status": "run_done", "run_id": "run-1"}
 
 
 class TestStateUpdate:

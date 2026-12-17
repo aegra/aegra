@@ -30,6 +30,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, get_args
 from urllib.parse import quote
 
+import anyio
 import structlog
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -73,6 +74,10 @@ _POLL_RETRY_MAX_SECONDS = 5.0
 # before it publishes ``error`` and ``end``, and a run the lease reaper fails never gets an end.
 _END_GRACE_SECONDS = 1.0
 _SEQ_SLOTS_PER_EVENT = 16
+# ``run_done`` takes the second slot of its event, so a cursor tells that its run was read to the end.
+_RUN_DONE_SLOT = 1
+# Runs are stamped by the instance that creates them, so a newer run can carry an older time.
+_CLOCK_SKEW = timedelta(seconds=10)
 # Redis counts an event twice (id allocation and buffer write), the in-memory broker once.
 _MAX_ORDINAL_STEP = 2
 # Broker ordinals at or above this are allocate_event_id's epoch-ms fallback
@@ -84,6 +89,16 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 # Open streams per thread channel on this process; the channel's broker goes with the last one,
 # so the registry doesn't keep an entry for every thread ever updated.
 _thread_channel_followers: dict[str, int] = {}
+
+
+# Polls in progress; the event loop itself keeps only weak references to tasks.
+_listings: set[asyncio.Future[list[ThreadStreamRun]]] = set()
+
+
+def _finish_listing(listing: asyncio.Future[list[ThreadStreamRun]]) -> None:
+    _listings.discard(listing)
+    if not listing.cancelled():
+        listing.exception()  # retrieved here, so a poll that fails after a disconnect doesn't log as lost
 
 
 def thread_broker_key(thread_id: str, user_id: str) -> str:
@@ -149,10 +164,23 @@ class ThreadStream:
         """
         if not self._follows_runs:
             return
-        for run in await self._list_runs(None, ()):
+        runs = await self._list_runs(None, ())
+        self._skip_run_read_to_its_end(runs)
+        for run in runs:
             tail = await self._discover(run, initial=True)
             if tail is not None:
                 self._joined.append(tail)
+
+    def _skip_run_read_to_its_end(self, runs: list[ThreadStreamRun]) -> None:
+        """Leave out the cursor's run if the cursor is its ``run_done``: once its events expire it would look lost."""
+        if self._cursor is None:
+            return
+        for run in reversed(runs):
+            base = _micros(run.created_at)
+            if base is not None and base <= self._cursor:
+                if (self._cursor - base) % _SEQ_SLOTS_PER_EVENT == _RUN_DONE_SLOT:
+                    self._known_runs.add(run.run_id)
+                return
 
     async def stream(self) -> AsyncGenerator[str, None]:
         """Yield SSE messages until the client disconnects; the stream never ends on its own."""
@@ -167,12 +195,15 @@ class ThreadStream:
                     yield await self._queue.get()
             finally:
                 poller.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                with anyio.CancelScope(shield=True), contextlib.suppress(asyncio.CancelledError):
                     await poller
         finally:
             for task in self._tasks.values():
                 task.cancel()
-            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+            # A disconnect cancels through an anyio scope again and again; unshielded, it would
+            # reach the followers through this await and cut off their unsubscribe.
+            with anyio.CancelScope(shield=True):
+                await asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
     async def _discover(self, run: ThreadStreamRun, *, initial: bool) -> _Tail | None:
         """Send the stored events of a run seen for the first time; return its tail if it has one.
@@ -219,8 +250,14 @@ class ThreadStream:
         delay = self._poll_interval
         while True:
             await asyncio.sleep(delay)
+            since = self._newest_created_at and self._newest_created_at - _CLOCK_SKEW
+            followed = list(self._tail_deadlines)
             try:
-                runs = await self._list_runs(self._newest_created_at, list(self._tail_deadlines))
+                # On its own task: a disconnect must not cancel a query, which would drop its connection.
+                listing = asyncio.ensure_future(self._list_runs(since, followed))
+                _listings.add(listing)
+                listing.add_done_callback(_finish_listing)
+                runs = await asyncio.shield(listing)
             except (SQLAlchemyError, OSError):
                 # A dropped database connection must not stop run discovery
                 # while the response keeps the client connected.
@@ -228,10 +265,13 @@ class ThreadStream:
                 logger.warning("thread stream poll failed", thread_id=self._thread_id, retry_in=delay, exc_info=True)
                 continue
             delay = self._poll_interval
-            for run in runs:
-                if run.status in _TERMINAL_RUN_STATUSES and run.run_id in self._tail_deadlines:
-                    deadline = self._tail_deadlines.pop(run.run_id)
+            # A run deleted before a worker took it is gone from the list and never publishes an end.
+            active = {run.run_id for run in runs if run.status not in _TERMINAL_RUN_STATUSES}
+            for run_id in followed:
+                deadline = None if run_id in active else self._tail_deadlines.pop(run_id, None)
+                if deadline is not None:
                     deadline.reschedule(asyncio.get_running_loop().time() + _END_GRACE_SECONDS)
+            for run in runs:
                 tail = await self._discover(run, initial=False)
                 if tail is not None:
                     self._start(run.run_id, self._follow_tail(tail))
@@ -337,7 +377,7 @@ class ThreadStream:
             self._put("metadata", {"run_id": run_id, "attempt": 1}, state.base)
         seq = state.seq_for(event_id)
         if method == "end":
-            self._put("metadata", {"status": "run_done", "run_id": run_id}, seq)
+            self._put_run_done(run_id, seq)
             return True
         if _is_protocol_event(method, payload):
             # A v2 run's native protocol events belong to POST .../stream/events.
@@ -346,8 +386,11 @@ class ThreadStream:
         return False
 
     def _send_run_done(self, run_id: str, state: _RunState) -> None:
-        """End a run whose stored events stop before ``end``; its id is the slot after the last event."""
-        self._put("metadata", {"status": "run_done", "run_id": run_id}, state.seq_for(""))
+        """End a run whose stored events stop before ``end``; its id follows the last event's."""
+        self._put_run_done(run_id, state.seq_for(""))
+
+    def _put_run_done(self, run_id: str, seq: int | None) -> None:
+        self._put("metadata", {"status": "run_done", "run_id": run_id}, None if seq is None else seq + _RUN_DONE_SLOT)
 
     def _report_gap(self) -> None:
         """A run that ended after the cursor has no events left: tell the client, once, to reload."""

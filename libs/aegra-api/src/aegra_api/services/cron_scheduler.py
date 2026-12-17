@@ -31,6 +31,7 @@ from aegra_api.services.cron_service import (
     CronService,
     should_delete_stateless_thread,
 )
+from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_cleanup import delete_thread_by_id, schedule_background_cleanup
 from aegra_api.services.run_preparation import _prepare_run
 from aegra_api.settings import settings
@@ -170,7 +171,7 @@ class CronScheduler:
     @staticmethod
     async def _find_due_crons(session: AsyncSession, now: datetime) -> list[CronORM]:
         """Return enabled crons whose next_run_date has passed."""
-        return await CronService(session).get_due_crons(now)
+        return await CronService(session, get_langgraph_service()).get_due_crons(now)
 
     @staticmethod
     async def _fire_cron(session: AsyncSession, cron: CronORM) -> None:

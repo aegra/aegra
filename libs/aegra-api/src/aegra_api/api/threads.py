@@ -726,6 +726,7 @@ async def update_thread_state(
 async def join_thread_stream(
     thread_id: str,
     request: Request,
+    *,
     stream_mode: list[str] | None = Query(
         None, description="`run_modes` (default), `lifecycle` or `state_update`; repeat it or join with commas."
     ),

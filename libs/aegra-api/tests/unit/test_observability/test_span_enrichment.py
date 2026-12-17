@@ -322,6 +322,18 @@ class TestMakeRunTraceContext:
         assert bound["graph_id"] == "my_graph"
         assert bound["user_id"] == "user-1"
 
+    def test_binds_assistant_id_to_run_logs(self) -> None:
+        ctx = make_run_trace_context(_RUN_ID, "thread-1", "my_graph", "user-1", assistant_id="assistant-1")
+
+        assert ctx.run(structlog.contextvars.get_contextvars)["assistant_id"] == "assistant-1"
+
+    def test_missing_assistant_id_does_not_inherit_the_callers(self) -> None:
+        structlog.contextvars.bind_contextvars(assistant_id="caller-assistant")
+
+        ctx = make_run_trace_context(_RUN_ID, "thread-1", "my_graph", "user-1")
+
+        assert ctx.run(structlog.contextvars.get_contextvars)["assistant_id"] is None
+
     def test_structlog_binding_does_not_pollute_caller_context(self) -> None:
         """Binding happens inside the returned context, not the caller's."""
         make_run_trace_context(_RUN_ID, "thread-1", "my_graph", "user-1")

@@ -5,6 +5,7 @@ import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import structlog
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -48,6 +49,25 @@ class TestLocalExecutor:
             assert "run-1" in active_runs
             task = active_runs.pop("run-1")
             task.cancel()
+
+    @pytest.mark.asyncio
+    async def test_run_logs_carry_the_assistant_id(self) -> None:
+        bound: dict[str, object] = {}
+
+        async def capture(_job: RunJob) -> None:
+            bound.update(structlog.contextvars.get_contextvars())
+
+        job = RunJob(
+            identity=RunIdentity(
+                run_id=str(uuid.uuid4()), thread_id="thread-1", graph_id="graph-1", assistant_id="assistant-1"
+            ),
+            user=User(identity="user-1"),
+        )
+        with patch("aegra_api.services.run_executor.execute_run", capture):
+            await LocalExecutor().submit(job)
+            await active_runs.pop(job.identity.run_id)
+
+        assert bound["assistant_id"] == "assistant-1"
 
     @pytest.mark.asyncio
     async def test_wait_for_completion_returns_on_done(self) -> None:

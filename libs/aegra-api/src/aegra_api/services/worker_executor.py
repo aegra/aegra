@@ -642,6 +642,7 @@ def _restore_trace_context(run_id: str, job: RunJob, trace: dict[str, str]) -> N
         run_id=run_id,
         thread_id=job.identity.thread_id,
         graph_id=job.identity.graph_id,
+        assistant_id=job.identity.assistant_id,
         user_id=job.user.identity,
         original_request_id=original_request_id,
     )

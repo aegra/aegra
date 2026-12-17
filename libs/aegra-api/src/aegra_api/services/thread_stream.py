@@ -155,6 +155,7 @@ class ThreadStream:
         self._known_runs: set[str] = set()
         self._newest_created_at: datetime | None = None
         self._gap_sent = False
+        self._read_to_its_end: str | None = None
 
     async def open(self) -> None:
         """Read the thread's runs and their stored events; call it before the response starts.
@@ -165,22 +166,24 @@ class ThreadStream:
         if not self._follows_runs:
             return
         runs = await self._list_runs(None, ())
-        self._skip_run_read_to_its_end(runs)
+        self._read_to_its_end = self._run_read_to_its_end(runs)
         for run in runs:
             tail = await self._discover(run, initial=True)
             if tail is not None:
                 self._joined.append(tail)
 
-    def _skip_run_read_to_its_end(self, runs: list[ThreadStreamRun]) -> None:
-        """Leave out the cursor's run if the cursor is its ``run_done``: once its events expire it would look lost."""
+    def _run_read_to_its_end(self, runs: list[ThreadStreamRun]) -> str | None:
+        """The run whose ``run_done`` is the cursor: once its events expire it must not look lost.
+
+        Ids of overlapping runs can coincide, so this only holds back a gap, never events.
+        """
         if self._cursor is None:
-            return
+            return None
         for run in reversed(runs):
             base = _micros(run.created_at)
             if base is not None and base <= self._cursor:
-                if (self._cursor - base) % _SEQ_SLOTS_PER_EVENT == _RUN_DONE_SLOT:
-                    self._known_runs.add(run.run_id)
-                return
+                return run.run_id if (self._cursor - base) % _SEQ_SLOTS_PER_EVENT == _RUN_DONE_SLOT else None
+        return None
 
     async def stream(self) -> AsyncGenerator[str, None]:
         """Yield SSE messages until the client disconnects; the stream never ends on its own."""
@@ -221,14 +224,20 @@ class ThreadStream:
         if run.status in _TERMINAL_RUN_STATUSES:
             if joined_live:
                 return None  # finished before the client joined; the thread state has it
-            ended = _micros(run.updated_at)
-            if self._cursor is not None and ended is not None and ended <= self._cursor:
-                return None  # finished before the cursor; its events are all older
+            if self._ended_before_cursor(run, margin=_CLOCK_SKEW):
+                return None  # its events are all older than the cursor
         try:
             return await self._send_history(run, initial=initial, joined_live=joined_live)
         except Exception:
             logger.exception("thread stream history failed", thread_id=self._thread_id, run_id=run.run_id)
             return None
+
+    def _ended_before_cursor(self, run: ThreadStreamRun, *, margin: timedelta = timedelta(0)) -> bool:
+        """Whether a finished run ended before the cursor; the ending instance's clock may be behind by ``margin``."""
+        if self._cursor is None or run.updated_at is None:
+            return False
+        ended = _micros(run.updated_at + margin)
+        return ended is not None and ended <= self._cursor
 
     def _start(self, key: str, follower: Awaitable[None]) -> None:
         task = asyncio.create_task(self._guard(key, follower))
@@ -290,7 +299,8 @@ class ThreadStream:
             if terminal and made_here:
                 broker_manager.remove_broker(run_id)
         if initial and terminal and not stored:
-            self._report_gap()
+            if run_id != self._read_to_its_end and not self._ended_before_cursor(run):
+                self._report_gap()
             return None
 
         # A run joined mid-way already sent its start event to whoever was watching then.

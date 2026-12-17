@@ -263,6 +263,25 @@ class TestJoining:
         missed_the_end = await _take(_stream(runs, ["run_modes"], cursor=int(values["id"])), 1)
         assert missed_the_end[0]["event"] == "gap"
 
+    async def test_run_done_cursor_does_not_skip_an_overlapping_run(self, manager: BrokerManager) -> None:
+        # run-2 starts 16 us after run-1, so run-1's run_done id could be one of its own.
+        overlap = _T0 + timedelta(microseconds=16)
+        await _put(manager, "run-1", _legacy_run("run-1"))
+        await _put(manager, "run-2", _legacy_run("run-2"))
+        runs = _Runs(("run-1", "success", _T0, _T0 + timedelta(seconds=1)), ("run-2", "running", overlap))
+        run_done = _BASE0 + 3 * 16 + 1
+        frames = await _take(_stream(runs, ["run_modes"], cursor=run_done), 1)
+
+        assert frames[0]["data"] == {"status": "run_done", "run_id": "run-2"}
+
+    async def test_run_finished_by_an_instance_with_a_slower_clock_is_resumed(self, manager: BrokerManager) -> None:
+        await _put(manager, "run-1", _legacy_run("run-1"))
+        runs = _Runs(("run-1", "success", _T0, _T0 - timedelta(seconds=2)))
+        frames = await _take(_stream(runs, ["run_modes"], cursor=_BASE0 + 16), 2)
+
+        assert frames[0]["data"] == {"messages": ["hi"]}
+        assert frames[1]["data"] == {"status": "run_done", "run_id": "run-1"}
+
     async def test_expired_run_before_cursor_is_not_a_gap(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(("run-1", "success", _T0)), ["lifecycle"], cursor=_BASE0 + 1))
         try:

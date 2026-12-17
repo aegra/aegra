@@ -188,8 +188,8 @@ async def test_leaves_the_version_to_the_replica_that_created_the_assistant(sess
     service = LangGraphService()
     service.config = {"graphs": {"agent": "./agent.py:graph"}}
     service._load_graph_registry()
-    assistant_id = str(uuid5(ASSISTANT_NAMESPACE_UUID, "agent"))
-    session.scalar.side_effect = [None, assistant_id]
+    winner = Assistant(description="Default assistant for graph 'agent'", version=1, user_id="system")
+    session.scalar.side_effect = [None, winner]
     session.scalars.return_value = MagicMock(first=MagicMock(return_value=None))
 
     await service._ensure_default_assistants()
@@ -198,6 +198,28 @@ async def test_leaves_the_version_to_the_replica_that_created_the_assistant(sess
     assert "ON CONFLICT DO NOTHING" in str(session.scalars.await_args.args[0].compile(dialect=postgresql.dialect()))
     session.add.assert_not_called()
     session.commit.assert_awaited_once()
+
+
+async def test_syncs_its_description_after_another_replica_created_the_assistant(session: MagicMock) -> None:
+    service = LangGraphService()
+    service.config = {"graphs": {"agent": {"path": "./agent.py:graph", "description": "New"}}}
+    service._load_graph_registry()
+    winner = Assistant(assistant_id="agent", graph_id="agent", description="Old", version=1, user_id="system")
+    session.scalar.side_effect = [None, winner, 1]
+    session.scalars.return_value = MagicMock(first=MagicMock(return_value=None))
+
+    await service._ensure_default_assistants()
+
+    assert (winner.description, winner.version) == ("New", 2)
+    (version,) = [call.args[0] for call in session.add.call_args_list]
+    assert (version.description, version.version) == ("New", 2)
+    session.commit.assert_awaited_once()
+
+
+async def test_reads_committed_rows_whatever_the_database_default(session: MagicMock) -> None:
+    await LangGraphService()._ensure_default_assistants()
+
+    session.connection.assert_awaited_once_with(execution_options={"isolation_level": "READ COMMITTED"})
 
 
 async def test_refuses_to_start_when_another_system_assistant_holds_the_graph(session: MagicMock) -> None:

@@ -3,13 +3,13 @@ title: "Configuration"
 description: "Complete reference for the aegra.json configuration file."
 ---
 
-Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, the semantic store, checkpointer settings (thread TTL and the default checkpoint durability), and run-completion webhooks.
+Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, MCP behavior, the semantic store, checkpointer settings (thread TTL and the default checkpoint durability), and run-completion webhooks.
 
 ## Config file resolution
 
 Aegra resolves configuration files in this order:
 
-1. **`AEGRA_CONFIG` environment variable** — absolute or relative path
+1. **`AEGRA_CONFIG` environment variable** — absolute or relative path. A file it names must exist, or the server does not start; only the default `aegra.json` falls through to the next steps
 2. **`aegra.json`** in the current working directory
 3. **`langgraph.json`** in the current working directory (compatibility fallback)
 
@@ -199,6 +199,8 @@ async def graph(runtime: ServerRuntime[MyContext]):
 
 Use `runtime.execution_runtime` to check whether the factory is being called for actual execution (returns the execution runtime with `.context`) or for introspection like schema extraction (returns `None`).
 
+Declaring `ServerRuntime[T]` makes `T` the contract for the run context. Aegra validates the run's context — the request's `context` (or `config.configurable` when `context` is absent) merged over the assistant's stored context — against `T` when the run is created, and rejects a context `T` cannot accept with `422` naming the offending fields. No run is created. `model_config = ConfigDict(extra="forbid")` on `T` therefore rejects unexpected keys, and fields with defaults keep a context permissive. A dataclass `T` is built as `T(**context)`, so like any dataclass it checks which keys it gets but not their types. When the context comes from `config.configurable`, keys `T` does not declare are dropped first, since `configurable` also carries keys the server sets, such as `thread_id`. A factory annotated with plain `ServerRuntime` declares no shape and receives whatever context the request carries, as a raw dict.
+
 **When to use which:**
 
 | Need | Use | Works with |
@@ -246,6 +248,7 @@ Configure custom routes and CORS.
   "http": {
     "app": "./custom_routes.py:app",
     "enable_custom_route_auth": false,
+    "disable_mcp": false,
     "cors": {
       "allow_origin_regex": "^https://[a-z0-9-]+\\.example\\.com$"
     }
@@ -257,6 +260,7 @@ Configure custom routes and CORS.
 |-------|------|---------|-------------|
 | `app` | `string` | `None` | Import path to custom FastAPI app |
 | `enable_custom_route_auth` | `bool` | `false` | Require Aegra auth on every FastAPI route in the custom app. See [custom routes](/guides/custom-routes#authentication-on-custom-routes) for what it covers |
+| `disable_mcp` | `bool` | `false` | Disable the MCP (Model Context Protocol) endpoint at `/mcp` |
 | `cors.allow_origins` | `list[str]` | `["*"]` (`[]` if `allow_origin_regex` is set) | Allowed CORS origins |
 | `cors.allow_origin_regex` | `string` | `None` | Regular expression for additional allowed origins; when present without `allow_origins`, the origin-list default is `[]` |
 | `cors.allow_credentials` | `bool` | `false` with a regex or wildcard origins, `true` with concrete origins and no regex | Allow credentials in CORS requests |
@@ -264,9 +268,16 @@ Configure custom routes and CORS.
 
 When `allow_origin_regex` is non-null, it is passed to Starlette's `CORSMiddleware` and matched against the complete origin. If `allow_origins` is also provided, either the list or regex can authorize an origin. An explicit `allow_origins: ["*"]` remains a wildcard. An empty string still counts as configured; it does not match normal non-empty origins.
 
+The [MCP endpoint](/guides/mcp) reads the same `allow_origins` and `allow_origin_regex` for its Origin check, but not the `["*"]` default: only origins you list, loopback, and requests without an Origin reach `/mcp`.
+
 Note: the `allow_credentials` default only recognizes an exact `["*"]` or `"*"`. A wildcard mixed with other concrete origins (e.g. `["*", "https://example.com"]`) currently still defaults `allow_credentials` to `true`, even though Starlette treats that list as allow-all — [tracked in #633](https://github.com/aegra/aegra/issues/633). Set `allow_credentials` explicitly if you use a mixed list.
 
 See [custom routes guide](/guides/custom-routes) for details.
+
+### `disable_mcp`
+- **Type:** `boolean`
+- **Default:** `false`
+- Disable the MCP (Model Context Protocol) endpoint at `/mcp`. When enabled (default), assistants the caller can see are exposed as MCP tools. See the [MCP guide](/guides/mcp).
 
 ## `store`
 

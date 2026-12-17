@@ -26,6 +26,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_deps import get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.orm import Assistant as AssistantORM
@@ -282,7 +283,7 @@ class AssistantService(Authenticated):
         filters = await self._dispatch("search", value)
 
         stmt = select(AssistantORM).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system")
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
@@ -302,7 +303,7 @@ class AssistantService(Authenticated):
         filters = await self._dispatch("search", value)
 
         stmt = select(AssistantORM).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system")
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
         )
 
         if request.name:
@@ -341,7 +342,7 @@ class AssistantService(Authenticated):
 
         # Include both user's assistants and system assistants (like search_assistants does)
         stmt = select(func.count()).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system")
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
         )
 
         if request.name:
@@ -374,7 +375,7 @@ class AssistantService(Authenticated):
 
         stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system"),
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
@@ -573,7 +574,7 @@ class AssistantService(Authenticated):
 
         stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system"),
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:

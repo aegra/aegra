@@ -52,7 +52,7 @@ This starts Docker (dev executor + [`aegra.auth.json`](../../../../../aegra.auth
 
 Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 
-- Graph: `examples/react_agent`
+- Graphs: `examples/react_agent` (`agent`) and `examples/stress_test` (`stress_test`, no LLM calls)
 - Auth: `examples/jwt_mock_auth_example.py:auth`
 - Custom HTTP app: `examples/custom_routes_example.py:app`
 
@@ -61,6 +61,7 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_auth_e2e.py` — Core auth flow (JWT, custom routes, error handling)
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
+- `test_run_config_isolation_e2e.py` — A run's config or checkpoint cannot move it to another user's thread
 
 ## Notes
 

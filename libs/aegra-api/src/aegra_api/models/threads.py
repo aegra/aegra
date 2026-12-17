@@ -1,15 +1,18 @@
 """Thread-related Pydantic models for Agent Protocol"""
 
+import re
 from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic.json_schema import JsonDict
 
 from aegra_api.models.entity_ids import ENTITY_ID_PATTERN, MAX_ENTITY_ID_LENGTH
 from aegra_api.models.search_limit import (
     resolve_search_limit,
     search_limit_json_schema_extra,
 )
+from aegra_api.utils.json_path import EXTRACT_ROOTS, parse_extract_path
 from aegra_api.utils.status_compat import validate_thread_status
 
 # Upper bound keeping now + timedelta(minutes=ttl) finite and timedelta-safe
@@ -97,8 +100,8 @@ class ThreadPruneResponse(BaseModel):
     pruned: int = Field(0, description="Threads whose history was pruned (strategy 'keep_latest')")
 
 
-class Thread(BaseModel):
-    """Thread entity model
+class ThreadSummary(BaseModel):
+    """Thread entity without its state, for the unpaginated GET /threads listing
 
     Status values: idle, busy, interrupted, error
     """
@@ -121,11 +124,49 @@ class Thread(BaseModel):
         return validate_thread_status(v)
 
 
+class Thread(ThreadSummary):
+    """Thread entity model, with the latest checkpoint's values and interrupts"""
+
+    values: dict[str, Any] | None = Field(
+        None,
+        description="State values of the latest checkpoint, refreshed when a run ends or the state is updated. "
+        "Null until then.",
+    )
+    interrupts: dict[str, list[dict[str, Any]]] = Field(
+        default_factory=dict,
+        description="Pending interrupts of the latest checkpoint, keyed by the id of the task that raised them.",
+    )
+
+
 class ThreadList(BaseModel):
     """Response model for listing threads"""
 
-    threads: list[Thread]
+    threads: list[ThreadSummary]
     total: int
+
+
+def _drop_required(schema: JsonDict) -> None:
+    schema.pop("required", None)
+
+
+class ThreadSearchItem(Thread):
+    """A thread in search results. With `select`, only the selected fields are present."""
+
+    # Schema only: a `select` row omits fields Thread requires, so strict generated clients would reject it.
+    model_config = ConfigDict(from_attributes=True, json_schema_extra=_drop_required)
+
+    extracted: dict[str, Any] | None = Field(
+        None, description="Values read by the request's `extract` paths, keyed by alias. Present only with `extract`."
+    )
+
+
+# Every Thread field except the owner; a drift test keeps this in step with the model.
+ThreadSelectField = Literal["thread_id", "status", "metadata", "created_at", "updated_at", "values", "interrupts"]
+
+MAX_EXTRACT_PATHS = 10
+_EXTRACT_ALIAS_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
+# An alias equal to a thread field would read as that field to a client merging `extracted` into the thread.
+_RESERVED_EXTRACT_ALIASES: frozenset[str] = frozenset(ThreadSearchItem.model_fields) | {"config", "context"}
 
 
 class ThreadSearchRequest(BaseModel):
@@ -133,10 +174,20 @@ class ThreadSearchRequest(BaseModel):
 
     metadata: dict[str, Any] | None = Field(None, description="Metadata filters")
     status: str | None = Field(None, description="Thread status filter (idle, busy, interrupted, error)")
-    select: list[str] | None = Field(
+    values: dict[str, Any] | None = Field(
+        None, description="State values filter: threads whose latest values contain these key-value pairs."
+    )
+    ids: list[str] | None = Field(None, description="Only threads with these IDs. An empty list filters nothing.")
+    select: list[ThreadSelectField] | None = Field(
         None,
-        exclude=True,
-        description="Response projection fields. Currently unsupported; non-null values return 422.",
+        description="Thread fields to return. Omit, or send an empty list, to return every field.",
+    )
+    extract: dict[str, str] | None = Field(
+        None,
+        description=f"Up to {MAX_EXTRACT_PATHS} paths to read from each thread, keyed by alias, e.g. "
+        '`{"last_message": "values.messages[-1]"}`. Paths start at '
+        f"{', '.join(f'`{root}`' for root in EXTRACT_ROOTS)} and use `.key` and `[index]` steps; "
+        "negative indexes count from the end. Results go under `extracted`; a path that is missing reads null.",
     )
     # None default + validate_default so omitted and JSON null share one resolver.
     limit: int | None = Field(
@@ -176,10 +227,30 @@ class ThreadSearchRequest(BaseModel):
 
     @field_validator("select")
     @classmethod
-    def reject_unsupported_select(cls: type["ThreadSearchRequest"], v: list[str] | None) -> None:
-        if v is not None:
-            raise ValueError("select projection is not supported")
-        return None
+    def dedupe_select(
+        cls: type["ThreadSearchRequest"], v: list[ThreadSelectField] | None
+    ) -> list[ThreadSelectField] | None:
+        return list(dict.fromkeys(v)) if v else None
+
+    @field_validator("ids")
+    @classmethod
+    def empty_ids_filter_nothing(cls: type["ThreadSearchRequest"], v: list[str] | None) -> list[str] | None:
+        return v or None
+
+    @field_validator("extract")
+    @classmethod
+    def validate_extract(cls: type["ThreadSearchRequest"], v: dict[str, str] | None) -> dict[str, str] | None:
+        if v is None:
+            return None
+        if len(v) > MAX_EXTRACT_PATHS:
+            raise ValueError(f"extract takes at most {MAX_EXTRACT_PATHS} paths, got {len(v)}")
+        for alias, path in v.items():
+            if not _EXTRACT_ALIAS_RE.fullmatch(alias):
+                raise ValueError(f"extract alias {alias!r} must match ^[a-zA-Z_][a-zA-Z0-9_]*$")
+            if alias in _RESERVED_EXTRACT_ALIASES:
+                raise ValueError(f"extract alias {alias!r} is a thread field name; pick another alias")
+            parse_extract_path(path)
+        return v
 
 
 class ThreadSearchResponse(BaseModel):

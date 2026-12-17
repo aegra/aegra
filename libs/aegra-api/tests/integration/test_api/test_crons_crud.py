@@ -4,6 +4,7 @@ Uses the same test-client + mocked-service pattern as test_assistants_crud.py.
 """
 
 from collections.abc import AsyncIterator, Iterator
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -51,7 +52,12 @@ def _cron_response(**overrides: Any) -> CronResponse:
 
 @pytest.fixture
 def mock_cron_service() -> AsyncMock:
-    return AsyncMock()
+    service = AsyncMock()
+    # PATCH reads the stored cron to authorize the run it will fire.
+    service.get_owned_cron.return_value = SimpleNamespace(
+        assistant_id="asst-001", thread_id=None, payload={"input": {"x": 1}}, enabled=True
+    )
+    return service
 
 
 @pytest.fixture
@@ -585,6 +591,48 @@ class TestUpdateCronExtended:
         assert resp.status_code == 200
         assert resp.json()["metadata"] == {"new_key": "new_val"}
 
+    def test_null_webhook_reaches_the_service_as_an_explicit_removal(
+        self, client: TestClient, mock_cron_service: AsyncMock
+    ) -> None:
+        mock_cron_service.update_cron.return_value = _cron_response()
+
+        resp = client.patch("/runs/crons/cron-001", json={"webhook": None})
+
+        assert resp.status_code == 200
+        request = mock_cron_service.update_cron.await_args.args[1]
+        assert "webhook" in request.model_fields_set
+        assert request.webhook is None
+
+    def test_body_without_webhook_does_not_touch_it(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+        mock_cron_service.update_cron.return_value = _cron_response()
+
+        resp = client.patch("/runs/crons/cron-001", json={"enabled": False})
+
+        assert resp.status_code == 200
+        assert "webhook" not in mock_cron_service.update_cron.await_args.args[1].model_fields_set
+
+    def test_auth_handler_sees_an_explicit_webhook_null(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+        # A handler that forbids changing the webhook must not see an omitted field while the service removes it.
+        mock_cron_service.update_cron.return_value = _cron_response()
+
+        with patch("aegra_api.api.crons.handle_event", new_callable=AsyncMock) as mock_handle:
+            resp = client.patch("/runs/crons/cron-001", json={"webhook": None, "enabled": False})
+
+        assert resp.status_code == 200
+        _ctx, value = mock_handle.await_args.args
+        assert value["webhook"] is None
+        assert value["enabled"] is False
+
+    def test_auth_payload_has_no_webhook_when_the_body_omits_it(
+        self, client: TestClient, mock_cron_service: AsyncMock
+    ) -> None:
+        mock_cron_service.update_cron.return_value = _cron_response()
+
+        with patch("aegra_api.api.crons.handle_event", new_callable=AsyncMock) as mock_handle:
+            client.patch("/runs/crons/cron-001", json={"enabled": False})
+
+        assert "webhook" not in mock_handle.await_args.args[1]
+
 
 # ---------------------------------------------------------------------------
 # DELETE /runs/crons/{cron_id} — extended
@@ -786,3 +834,40 @@ class TestCronDurability:
 
         assert resp.status_code == 422
         mock_cron_service.update_cron.assert_not_called()
+
+
+class TestCronStreamResumable:
+    """The SDK sends ``stream_resumable`` on cron create and update; it is declared, not dropped."""
+
+    def test_create_passes_stream_resumable_to_service(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+        mock_cron_service.create_cron.return_value = AsyncMock()
+
+        resp = client.post(
+            "/runs/crons",
+            json={"input": {"q": 1}, "assistant_id": "asst-001", "schedule": "*/5 * * * *", "stream_resumable": True},
+        )
+
+        assert resp.status_code == 200
+        assert mock_cron_service.create_cron.call_args.args[0].stream_resumable is True
+
+    def test_update_passes_stream_resumable_to_service(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+        mock_cron_service.update_cron.return_value = _cron_response()
+
+        resp = client.patch("/runs/crons/cron-001", json={"stream_resumable": False})
+
+        assert resp.status_code == 200
+        assert mock_cron_service.update_cron.call_args.args[1].stream_resumable is False
+
+    def test_create_rejects_non_bool_stream_resumable(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+        resp = client.post(
+            "/runs/crons",
+            json={
+                "input": {"q": 1},
+                "assistant_id": "asst-001",
+                "schedule": "*/5 * * * *",
+                "stream_resumable": "always",
+            },
+        )
+
+        assert resp.status_code == 422
+        mock_cron_service.create_cron.assert_not_called()

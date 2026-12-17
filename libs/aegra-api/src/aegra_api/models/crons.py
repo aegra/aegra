@@ -4,9 +4,9 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from aegra_api.models.runs import Durability
+from aegra_api.models.runs import Durability, warn_unknown_keys
 from aegra_api.settings import settings
 
 # Field length caps. Keep these conservative; cron metadata is small by nature.
@@ -22,8 +22,8 @@ OnRunCompleted = Literal["delete", "keep"]
 def _validate_webhook_url(value: str | None) -> str | None:
     """Reject malformed or non-http(s) webhook URLs at the API boundary.
 
-    The cron record stores ``webhook`` verbatim. When a future runtime wires
-    webhook delivery this is the SSRF entry point, so we constrain it now.
+    The cron record stores ``webhook`` verbatim and every fired run calls it.
+    The server's webhooks.url policy is applied on top, in CronService.
     """
     if value is None:
         return None
@@ -66,12 +66,19 @@ class CronCreate(BaseModel):
     timezone: str | None = Field(None, max_length=_TIMEZONE_MAX_LEN)
     durability: Durability | None = None
     checkpoint_during: bool | None = None
-    # NOTE: stream_resumable is NOT exposed here because RunCreate has no matching
-    # field yet. Accepting it silently drops the value at firing time.
+    # Changes nothing: stream replay is always on. See RunCreate.stream_resumable.
+    stream_resumable: bool | None = None
+
+    _check_webhook = field_validator("webhook")(_validate_webhook_url)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_on_unknown_keys(cls, data: Any) -> Any:
+        warn_unknown_keys(cls, data)
+        return data
 
     @model_validator(mode="after")
     def _check(self) -> "CronCreate":
-        self.webhook = _validate_webhook_url(self.webhook)
         if isinstance(self.stream_mode, str) and len(self.stream_mode) > _STREAM_MODE_MAX_LEN:
             raise ValueError("stream_mode is too long")
         if self.end_time is not None:
@@ -122,11 +129,20 @@ class CronUpdate(BaseModel):
     stream_subgraphs: bool | None = None
     timezone: str | None = Field(None, max_length=_TIMEZONE_MAX_LEN)
     durability: Durability | None = None
-    # See CronCreate: stream_resumable omitted until RunCreate gains a matching field.
+    stream_resumable: bool | None = None
+
+    # A field validator, unlike assigning in _check, keeps "webhook" out of model_fields_set when it
+    # was omitted, so update_cron can tell an omitted webhook from an explicit null that removes it.
+    _check_webhook = field_validator("webhook")(_validate_webhook_url)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_on_unknown_keys(cls, data: Any) -> Any:
+        warn_unknown_keys(cls, data)
+        return data
 
     @model_validator(mode="after")
     def _check(self) -> "CronUpdate":
-        self.webhook = _validate_webhook_url(self.webhook)
         if isinstance(self.stream_mode, str) and len(self.stream_mode) > _STREAM_MODE_MAX_LEN:
             raise ValueError("stream_mode is too long")
         if self.end_time is not None:

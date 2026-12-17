@@ -48,6 +48,7 @@ aegra/
 │   ├── aegra-api/                    # Core API package
 │   │   ├── src/aegra_api/            # Main application code
 │   │   │   ├── api/                  # Agent Protocol endpoints
+│   │   │   ├── adapters/             # Protocol adapters (MCP)
 │   │   │   ├── services/             # Business logic layer
 │   │   │   ├── core/                 # Infrastructure (database, auth, orm, health, migrations)
 │   │   │   ├── models/               # Pydantic request/response schemas
@@ -257,12 +258,17 @@ Aegra runs against user-managed Postgres including multi-host HA (PR #299). DB c
 Aegra is a drop-in replacement for LangSmith Deployments, so every request field the LangGraph SDK can send must be handled explicitly. A field that is accepted and quietly ignored is the most common compatibility bug: the client sees success and the behavior it asked for never happens.
 
 - **Every field the SDK can send either changes behavior or returns 422.** Never accept a field and ignore it. If a feature is not implemented, declare the field and reject any value that differs from current behavior with a clear error.
-- **One exception: fields that configure a system outside Aegra.** A field whose only effect is on a LangSmith-side service (for example `langsmith_tracer`, `feedback_keys`) may be accepted and left inert. Each such field is listed in `docs/feature-support.mdx` with the reason. Nothing else may be inert.
-- **Declare accepted keys.** Request models list every SDK field. Agent Protocol v2 handlers keep an explicit key set (`RUN_START_KEYS`, `INPUT_RESPOND_KEYS` in `services/event_streaming/commands.py`) and log unknown keys at warning level. Do not use `extra="forbid"`: the Python SDK always sends default-valued booleans, so a new SDK field would break every client.
-- **Pin the contract with a drift test.** v2: `tests/unit/test_services/test_event_streaming/test_spec_params.py` vendors the protocol param shapes and asserts the handler key sets cover them. v1: the request-model drift test against the SDK request body is tracked in #503; until it lands, add explicit field tests with each new field. A new SDK field must fail CI, not reach a user.
+- **One exception: fields that configure a system outside Aegra.** A field whose only effect is on a LangSmith-side service (for example `langsmith_tracer`, `feedback_keys`) may be accepted and left inert. `stream_resumable` is also accepted without effect: replay is always on, so both values already behave the same. Each such field is listed in `docs/feature-support.mdx` with the reason. Nothing else may be inert.
+- **Declare accepted keys.** Request models list every SDK field; the run and cron models log undeclared keys at warning level (`warn_unknown_keys` in `models/runs.py`). Agent Protocol v2 handlers keep an explicit key set (`RUN_START_KEYS`, `INPUT_RESPOND_KEYS` in `services/event_streaming/commands.py`) and log unknown keys at warning level. Do not use `extra="forbid"`: the Python SDK always sends default-valued booleans, so a new SDK field would break every client.
+- **Pin the contract with a drift test.** v2: `tests/unit/test_services/test_event_streaming/test_spec_params.py` vendors the protocol param shapes and asserts the handler key sets cover them. v1: `tests/unit/test_models/test_run_cron_sdk_drift.py` calls the installed SDK with every argument set and asserts each body key it sends for a run or a cron is a declared model field. A new SDK field must fail CI, not reach a user.
 - **Match public names and defaults.** Config keys, env vars and enum values follow the public LangGraph Platform docs where one exists, so users can move between deployments without changing payloads.
 
 ## Architecture
+
+### Protocol Adapters
+The `adapters/` directory contains protocol bridge implementations that expose Aegra agents via additional protocols:
+
+- **MCP adapter** — Implements [Model Context Protocol](https://modelcontextprotocol.io/) at `POST /mcp` using the official `mcp` SDK (streamable HTTP, stateless JSON). Exposes each assistant the caller can see as an MCP tool (via assistant search + the same run path as `POST /runs/wait`). Enabled by default; disable via `aegra.json` (`http.disable_mcp`). Uses the same auth stack as the Agent Protocol endpoints.
 
 ### Database Architecture
 The system uses two connection pools:

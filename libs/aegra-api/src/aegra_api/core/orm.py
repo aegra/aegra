@@ -147,6 +147,12 @@ class Thread(Base):
     user_id: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+    # Plaintext copy of the latest checkpoint's values: checkpoint encryption must cover this column too.
+    values_json: Mapped[dict | None] = mapped_column("values_json", JsonbSafe, nullable=True)
+    # Pending interrupts keyed by task id, from the same checkpoint as values_json.
+    interrupts_json: Mapped[dict] = mapped_column("interrupts_json", JsonbSafe, server_default=text("'{}'::jsonb"))
+    # Writers only move this forward, so a late run cannot overwrite newer cached state.
+    values_checkpoint_id: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Indexes for performance
     __table_args__ = (Index("idx_thread_user", "user_id"),)
@@ -160,12 +166,12 @@ class Run(Base):
     thread_id: Mapped[str] = mapped_column(Text, ForeignKey("thread.thread_id", ondelete="CASCADE"), nullable=False)
     assistant_id: Mapped[str | None] = mapped_column(Text, ForeignKey("assistant.assistant_id", ondelete="CASCADE"))
     status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
-    input: Mapped[dict | None] = mapped_column(JsonbSafe, server_default=text("'{}'::jsonb"))
+    input: Mapped[Any | None] = mapped_column(JsonbSafe, server_default=text("'{}'::jsonb"))
     # Some environments may not yet have a 'config' column; make it nullable without default to match existing DB.
     # If migrations add this column later, it's already represented here.
     config: Mapped[dict | None] = mapped_column(JsonbSafe, nullable=True)
     context: Mapped[dict | None] = mapped_column(JsonbSafe, nullable=True)
-    output: Mapped[dict | None] = mapped_column(JsonbSafe)
+    output: Mapped[Any | None] = mapped_column(JsonbSafe)
     error_message: Mapped[str | None] = mapped_column(Text)
     user_id: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))

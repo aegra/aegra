@@ -34,6 +34,7 @@ _SAMPLES: dict[str, Any] = {
     "command": {"resume": "ok"},
     "stream_mode": ["values"],
     "stream_subgraphs": True,
+    "strict_resume": True,
     "stream_resumable": True,
     "metadata": {"source": "drift"},
     "config": {"configurable": {}},

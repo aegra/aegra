@@ -142,6 +142,13 @@ class RunCreate(BaseModel):
         None,
         description="Command for resuming interrupted runs with state updates or navigation",
     )
+    strict_resume: bool | None = Field(
+        None,
+        description=(
+            "Accepted for SDK compatibility. Aegra does not advertise strict_resume in /info, "
+            "so this flag does not change how interrupts are resumed."
+        ),
+    )
     interrupt_before: str | list[str] | None = Field(
         None,
         description="Nodes to interrupt immediately before they get executed. Use '*' for all nodes.",

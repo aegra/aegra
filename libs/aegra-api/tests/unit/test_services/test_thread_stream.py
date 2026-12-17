@@ -14,6 +14,7 @@ from aegra_api.services.broker import BrokerManager, RunBroker
 from aegra_api.services.thread_stream import ThreadStream, ThreadStreamRun, publish_state_update
 
 _THREAD = "thread-1"
+_USER = "user-1"
 _T0 = datetime(2026, 1, 1, tzinfo=UTC)
 _BASE0 = int((_T0 - datetime(1970, 1, 1, tzinfo=UTC)) / timedelta(microseconds=1))
 
@@ -93,7 +94,14 @@ async def _take(stream: ThreadStream, count: int) -> list[dict[str, Any]]:
 
 
 def _stream(runs: _Runs, modes: list[str], *, cursor: int | None = None) -> ThreadStream:
-    return ThreadStream(_THREAD, stream_modes=modes, list_runs=runs, last_event_id=cursor, poll_interval_seconds=0.01)
+    return ThreadStream(
+        _THREAD,
+        user_id=_USER,
+        stream_modes=modes,
+        list_runs=runs,
+        last_event_id=cursor,
+        poll_interval_seconds=0.01,
+    )
 
 
 def _legacy_run(run_id: str) -> list[tuple[str, Any]]:
@@ -182,6 +190,21 @@ class TestJoining:
         assert frame["data"] == {"messages": ["later"]}
         assert frame["id"] == str(_BASE0 + 3 * 16)
 
+    async def test_a_fallback_id_is_the_same_live_and_replayed(self, manager: BrokerManager) -> None:
+        await _put(manager, "run-1", _legacy_run("run-1")[:2])
+        runs = _Runs(("run-1", "running", _T0))
+        live = _Reader(_stream(runs, ["run_modes"]))
+        try:
+            assert await live.quiet(0.05)
+            # allocate_event_id numbers by epoch ms when Redis INCR fails.
+            await _put(manager, "run-1", [("values", {"messages": ["later"]})], start=1_767_225_600_000)
+            live_frame = await live.next()
+        finally:
+            await live.close()
+        replayed = await _take(_stream(runs, ["run_modes"], cursor=0), 3)
+
+        assert live_frame == replayed[2]
+
     async def test_without_cursor_finished_runs_send_nothing(self, manager: BrokerManager) -> None:
         await _put(manager, "run-1", _legacy_run("run-1"))
         reader = _Reader(_stream(_Runs(("run-1", "success", _T0)), ["run_modes"]))
@@ -252,7 +275,36 @@ class _MissesEventsBeforeSubscribing(RunBroker):
         yield self._replay_buffer[-1]
 
 
+class _StoresWithoutPublishing(RunBroker):
+    """A broker that stores every event but can skip the live delivery, as a failed Redis publish does."""
+
+    async def put(self, event_id: str, payload: Any, *, resumable: bool = True, live: bool = True) -> None:
+        self._replay_buffer.append((event_id, payload))
+        if live:
+            for queue in self._subscribers:
+                queue.put_nowait((event_id, payload))
+
+
 class TestRunEnd:
+    async def test_an_event_stored_but_not_published_is_sent_before_the_end(self, manager: BrokerManager) -> None:
+        broker = _StoresWithoutPublishing("run-1")
+        manager._brokers["run-1"] = broker
+        await broker.put("run-1_event_1", ("metadata", {"run_id": "run-1", "attempt": 1}))
+        reader = _Reader(_stream(_Runs(("run-1", "running", _T0)), ["run_modes"], cursor=0))
+        try:
+            await reader.next()
+            await broker.put("run-1_event_2", ("values", {"step": 1}))
+            assert (await reader.next())["data"] == {"step": 1}
+            await broker.put("run-1_event_3", ("values", {"step": 2}), live=False)
+            await broker.put("run-1_event_4", ("end", {"status": "success"}))
+            missed = await reader.next()
+            done = await reader.next()
+        finally:
+            await reader.close()
+
+        assert (missed["data"], missed["id"]) == ({"step": 2}, str(_BASE0 + 3 * 16))
+        assert done["data"] == {"status": "run_done", "run_id": "run-1"}
+
     async def test_events_published_before_subscribing_are_sent_before_the_end(self, manager: BrokerManager) -> None:
         broker = _MissesEventsBeforeSubscribing("run-1")
         manager._brokers["run-1"] = broker
@@ -324,7 +376,9 @@ class TestPolling:
                 raise failures.pop()
             return await runs(created_after)
 
-        stream = ThreadStream(_THREAD, stream_modes=["lifecycle"], list_runs=flaky, poll_interval_seconds=0.01)
+        stream = ThreadStream(
+            _THREAD, user_id=_USER, stream_modes=["lifecycle"], list_runs=flaky, poll_interval_seconds=0.01
+        )
         reader = _Reader(stream)
         try:
             assert await reader.quiet(0.05)
@@ -356,7 +410,7 @@ class TestStateUpdate:
         lifecycle = _Reader(_stream(_Runs(), ["lifecycle"]))
         try:
             assert await watching.quiet(0.05)
-            await publish_state_update(_THREAD, {"values": {"x": 1}})
+            await publish_state_update(_THREAD, {"values": {"x": 1}}, user_id=_USER)
             frame = await watching.next()
             assert await lifecycle.quiet()
         finally:
@@ -370,12 +424,12 @@ class TestStateUpdate:
         assert "id" not in frame
 
     async def test_thread_channel_broker_goes_with_its_last_stream(self, manager: BrokerManager) -> None:
-        key = thread_stream_module.thread_broker_key(_THREAD)
+        key = thread_stream_module.thread_broker_key(_THREAD, _USER)
         first = _Reader(_stream(_Runs(), ["state_update"]))
         second = _Reader(_stream(_Runs(), ["state_update"]))
         await asyncio.sleep(0.05)
         await first.close()
-        await publish_state_update(_THREAD, {"values": {"x": 2}})
+        await publish_state_update(_THREAD, {"values": {"x": 2}}, user_id=_USER)
         frame = await second.next()
         await second.close()
 
@@ -383,15 +437,29 @@ class TestStateUpdate:
         assert manager.get_broker(key) is None
 
     async def test_publishing_with_nobody_following_leaves_no_broker(self, manager: BrokerManager) -> None:
-        await publish_state_update(_THREAD, {"values": {"x": 1}})
+        await publish_state_update(_THREAD, {"values": {"x": 1}}, user_id=_USER)
 
-        assert manager.get_broker(thread_stream_module.thread_broker_key(_THREAD)) is None
+        assert manager.get_broker(thread_stream_module.thread_broker_key(_THREAD, _USER)) is None
+
+    async def test_another_owner_of_a_reused_thread_id_is_not_followed(self, manager: BrokerManager) -> None:
+        reader = _Reader(_stream(_Runs(), ["state_update"]))
+        try:
+            assert await reader.quiet(0.05)
+            await publish_state_update(_THREAD, {"values": {"secret": 1}}, user_id="user-2")
+            assert await reader.quiet()
+        finally:
+            await reader.close()
+
+    def test_channel_keys_of_different_owners_never_collide(self) -> None:
+        key = thread_stream_module.thread_broker_key
+
+        assert key("b:c", "a") != key("c", "a:b")
 
     async def test_run_modes_does_not_include_state_update(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(), ["run_modes"]))
         try:
             assert await reader.quiet(0.05)
-            await publish_state_update(_THREAD, {"values": {}})
+            await publish_state_update(_THREAD, {"values": {}}, user_id=_USER)
             assert await reader.quiet()
         finally:
             await reader.close()

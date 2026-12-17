@@ -465,22 +465,17 @@ async def update_thread(
     return _serialize_thread(thread)
 
 
-async def _publish_thread_state(agent: Any, config: Any, thread_id: str) -> None:
+async def _publish_thread_state(graph: Any, config: dict[str, Any], thread_id: str, user: User) -> None:
     """Send the updated state to the thread's open streams as ``state_update``.
 
     Best effort: the update is already saved, so a failure here only logs.
-    The thread's latest root state is sent, even when the update targeted a
-    subgraph namespace or an older checkpoint.
+    ``config`` is the plain thread config, so the latest root state is sent even
+    when the update targeted a subgraph namespace or an older checkpoint.
     """
-    configurable = {
-        key: value
-        for key, value in (config.get("configurable") or {}).items()
-        if key not in ("checkpoint_id", "checkpoint_ns", "checkpoint_map")
-    }
     try:
-        snapshot = await agent.aget_state({**config, "configurable": configurable})
+        snapshot = await graph.aget_state(config)
         state = thread_state_service.convert_snapshot_to_thread_state(snapshot, thread_id)
-        await publish_state_update(thread_id, state.model_dump(mode="json"))
+        await publish_state_update(thread_id, state.model_dump(mode="json"), user_id=user.identity)
     except Exception:
         logger.warning("state_update publish failed", thread_id=thread_id, exc_info=True)
 
@@ -702,15 +697,13 @@ async def update_thread_state(
                     thread_id,
                     checkpoint_info.get("checkpoint_id"),
                 )
-                # Unbound graph: a bound checkpoint_id would survive merge_configs and read the old state.
-                await _publish_thread_state(graph, updated_config, thread_id)
-
                 # Unbound graph and thread config: the request's checkpoint_id or ns must not pin this read.
-                thread_values = await thread_state_service.read_thread_values(
-                    graph, create_thread_config(thread_id, user), thread_id
-                )
+                latest_config = create_thread_config(thread_id, user)
+                thread_values = await thread_state_service.read_thread_values(graph, latest_config, thread_id)
                 if thread_values is not None:
                     await store_thread_values(thread_id, thread_values, user_id=user.identity)
+                # After the store, so a client that reads the thread on this event gets the new values.
+                await _publish_thread_state(graph, latest_config, thread_id, user)
 
                 return ThreadStateUpdateResponse(checkpoint=checkpoint_info)
 
@@ -759,7 +752,6 @@ async def join_thread_stream(
     modes = _requested_thread_stream_modes(request)
     cursor = _parse_thread_stream_cursor(last_event_id)
 
-    # State updates are keyed by thread id only, so an id the caller doesn't own yet must not be followable.
     maker = _get_session_maker()
     async with maker() as session:
         owned = await session.scalar(
@@ -770,6 +762,7 @@ async def join_thread_stream(
 
     stream = ThreadStream(
         thread_id,
+        user_id=user.identity,
         stream_modes=modes,
         list_runs=_thread_stream_run_lister(thread_id, user),
         last_event_id=cursor,

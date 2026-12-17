@@ -28,11 +28,13 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple, get_args
+from urllib.parse import quote
 
 import structlog
 from sqlalchemy.exc import SQLAlchemyError
 
 from aegra_api.core.sse import format_sse_message
+from aegra_api.services.base_broker import BaseRunBroker
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_converter import EventConverter
 from aegra_api.utils import extract_event_sequence, generate_event_id
@@ -79,18 +81,22 @@ _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _thread_channel_followers: dict[str, int] = {}
 
 
-def thread_broker_key(thread_id: str) -> str:
-    """Broker key of the thread-level channel that carries ``state_update`` events."""
-    return f"thread:{thread_id}"
+def thread_broker_key(thread_id: str, user_id: str) -> str:
+    """Broker key of the thread-level channel that carries ``state_update`` events.
+
+    The owner is part of the key: a deleted thread's id can be created again by
+    another user, whose state must not reach streams still open from before.
+    """
+    return f"thread:{quote(user_id, safe='')}:{thread_id}"
 
 
-async def publish_state_update(thread_id: str, state: dict[str, Any]) -> None:
-    """Send a ``state_update`` to the thread's open streams.
+async def publish_state_update(thread_id: str, state: dict[str, Any], *, user_id: str) -> None:
+    """Send a ``state_update`` to the owner's open streams on the thread.
 
     Live only (``resumable=False``): the thread channel never finishes, so a
     stored event would stay in the in-memory backend for good.
     """
-    key = thread_broker_key(thread_id)
+    key = thread_broker_key(thread_id, user_id)
     made_here = broker_manager.get_broker(key) is None
     broker = broker_manager.get_or_create_broker(key)
     event_id = generate_event_id(key, time.time_ns() // 1000)
@@ -108,12 +114,14 @@ class ThreadStream:
         self,
         thread_id: str,
         *,
+        user_id: str,
         stream_modes: list[str],
         list_runs: ThreadStreamRunLister,
         last_event_id: int | None = None,
         poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     ) -> None:
         self._thread_id = thread_id
+        self._channel_key = thread_broker_key(thread_id, user_id)
         self._modes = frozenset(stream_modes)
         self._list_runs = list_runs
         self._cursor = last_event_id
@@ -129,7 +137,7 @@ class ThreadStream:
         """Yield SSE messages until the client disconnects; the stream never ends on its own."""
         try:
             if "state_update" in self._modes:
-                self._start(thread_broker_key(self._thread_id), self._follow_thread_channel())
+                self._start(self._channel_key, self._follow_thread_channel())
             # Without Last-Event-ID, runs in progress stream from now on as in langgraph-api (their history
             # is in the thread state); later runs, or any run after a cursor, start from their first event.
             for run in await self._list_runs(None):
@@ -214,7 +222,11 @@ class ThreadStream:
         # A run joined mid-way already sent its start event to whoever was watching then.
         state = _RunState(base, started=joined_live and bool(stored))
 
-        if not joined_live:
+        if joined_live:
+            # Skipped history still counts, so an event gets the id a replay would give it.
+            for event_id, _ in stored:
+                state.seq_for(event_id)
+        else:
             if not stored and terminal:
                 self._report_lost_run(run_id, base, _micros(run.updated_at))
                 return
@@ -231,29 +243,36 @@ class ThreadStream:
 
         caught_up = False
         async for event_id, raw in broker.aiter():
-            if not caught_up:
+            is_end = _unwrap(raw)[0] == "end"
+            # Redis can store an event without delivering it: published before the subscription, during a
+            # reconnect, or with a failed publish. Re-read once subscribed, and again before the end.
+            if not caught_up or is_end:
                 caught_up = True
-                # Subscribed by now, so what Redis published between the replay above and the subscription is stored.
-                for stored_id, stored_raw in await broker.replay(None):
-                    if stored_id not in sent:
-                        sent.add(stored_id)
-                        if self._send(run_id, stored_id, stored_raw, state):
-                            return
+                if await self._send_missed(run_id, broker, sent, state):
+                    return
             if event_id in sent:
-                if _unwrap(raw)[0] == "end":
+                if is_end:
                     return
                 continue
             sent.add(event_id)
             if self._send(run_id, event_id, raw, state):
                 return
         # Redis stops without yielding an end published before it subscribed; the buffer has it.
+        if not await self._send_missed(run_id, broker, sent, state):
+            self._send_run_done(run_id, state)
+
+    async def _send_missed(self, run_id: str, broker: BaseRunBroker, sent: set[str], state: _RunState) -> bool:
+        """Send the stored events the live tail did not deliver. Returns True at the run's end."""
         for event_id, raw in await broker.replay(None):
-            if event_id not in sent and self._send(run_id, event_id, raw, state):
-                return
-        self._send_run_done(run_id, state)
+            if event_id in sent:
+                continue
+            sent.add(event_id)
+            if self._send(run_id, event_id, raw, state):
+                return True
+        return False
 
     async def _follow_thread_channel(self) -> None:
-        key = thread_broker_key(self._thread_id)
+        key = self._channel_key
         _thread_channel_followers[key] = _thread_channel_followers.get(key, 0) + 1
         try:
             broker = broker_manager.get_or_create_broker(key)

@@ -950,6 +950,7 @@ class TestThreadUpdateState:
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
         monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         monkeypatch.setattr(threads_module, "_publish_thread_state", _PUBLISH_THREAD_STATE)
+        monkeypatch.setattr(threads_module, "store_thread_values", AsyncMock())
         published = AsyncMock()
         monkeypatch.setattr(threads_module, "publish_state_update", published)
         client = make_client(app)
@@ -970,6 +971,7 @@ class TestThreadUpdateState:
         published.assert_awaited_once()
         thread_id, state = published.await_args.args
         assert thread_id == "test-123"
+        assert published.await_args.kwargs == {"user_id": "test-user"}
         assert state["values"] == {"foo": "bar"}
         assert state["checkpoint"]["checkpoint_id"] == "new-cp"
         # The thread's latest root state, not the checkpoint the update wrote to.
@@ -988,6 +990,7 @@ class TestThreadUpdateState:
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
         monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         monkeypatch.setattr(threads_module, "_publish_thread_state", _PUBLISH_THREAD_STATE)
+        monkeypatch.setattr(threads_module, "store_thread_values", AsyncMock())
         monkeypatch.setattr(threads_module, "publish_state_update", AsyncMock(side_effect=RuntimeError("redis down")))
         client = make_client(app)
 

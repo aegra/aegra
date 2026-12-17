@@ -15,12 +15,15 @@ from langgraph_sdk.runtime import (
     _ExecutionRuntime,
     _ReadRuntime,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from structlog.testing import capture_logs
 
 from aegra_api.services.graph_factory import (
     _FACTORY_CONTEXT_TYPES,
     _FACTORY_KWARGS,
+    ContextValidationError,
     _classify_factory,
+    _context_errors,
     _extract_context_type,
     _is_runtime_annotation,
     build_server_runtime,
@@ -31,6 +34,8 @@ from aegra_api.services.graph_factory import (
     invoke_factory,
     is_factory,
     is_for_execution,
+    restrict_to_declared_context,
+    validate_context,
 )
 
 # ---------------------------------------------------------------------------
@@ -589,6 +594,14 @@ class _DataclassCtx:
     value: int
 
 
+class _StrictCtx(BaseModel):
+    """Pydantic model that forbids unexpected keys."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+
+
 class TestCoerceContext:
     """Test context coercion from raw dict to T."""
 
@@ -632,23 +645,313 @@ class TestCoerceContext:
         assert result.name == "test"
         assert result.value == 42
 
-    def test_pydantic_validation_error_falls_back(self) -> None:
-        """Invalid data for Pydantic model → graceful fallback to raw dict."""
+    def test_pydantic_validation_error_raises(self) -> None:
+        """Invalid data for a Pydantic model raises rather than degrading to the raw dict."""
         _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
-        ctx = {"wrong_field": "nope"}
 
-        result = coerce_context(ctx, "g")
+        with pytest.raises(ContextValidationError) as exc_info:
+            coerce_context({"wrong_field": "nope"}, "g")
 
-        assert result is ctx  # raw dict fallback
+        assert exc_info.value.graph_id == "g"
+        assert exc_info.value.context_type is _PydanticCtx
 
-    def test_dataclass_missing_field_falls_back(self) -> None:
-        """Missing fields for dataclass → graceful fallback to raw dict."""
+    def test_dataclass_missing_field_raises(self) -> None:
+        """Missing fields for a dataclass raise rather than degrading to the raw dict."""
         _FACTORY_CONTEXT_TYPES["g"] = _DataclassCtx
-        ctx = {"name": "test"}  # missing 'value'
 
-        result = coerce_context(ctx, "g")
+        with pytest.raises(ContextValidationError):
+            coerce_context({"name": "test"}, "g")  # missing 'value'
 
-        assert result is ctx  # raw dict fallback
+    def test_coercion_failure_logs_at_error(self) -> None:
+        """A context that was never validated at the edge must be loud, not a warning."""
+        _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
+
+        with capture_logs() as logs, pytest.raises(ContextValidationError):
+            coerce_context({"wrong_field": "nope"}, "g")
+
+        entries = [entry for entry in logs if entry["event"] == "context_coercion_failed"]
+        assert len(entries) == 1
+        assert entries[0]["log_level"] == "error"
+        assert entries[0]["graph_id"] == "g"
+        assert entries[0]["context_type"] == "_PydanticCtx"
+
+
+# ---------------------------------------------------------------------------
+# validate_context
+# ---------------------------------------------------------------------------
+
+
+class TestValidateContext:
+    """Validation of a request context against the factory's declared type."""
+
+    def test_valid_pydantic_context_passes(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
+        validate_context({"name": "test", "value": 42}, "g")
+
+    def test_valid_dataclass_context_passes(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _DataclassCtx
+        validate_context({"name": "test", "value": 42}, "g")
+
+    def test_none_context_is_skipped(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
+        validate_context(None, "g")
+
+    def test_graph_without_declared_type_accepts_anything(self) -> None:
+        """Plain ServerRuntime declares no shape, so nothing is rejected."""
+        _FACTORY_CONTEXT_TYPES["g"] = None
+        validate_context({"anything": "goes"}, "g")
+
+    def test_unregistered_graph_accepts_anything(self) -> None:
+        validate_context({"anything": "goes"}, "unregistered")
+
+    def test_a_server_side_failure_is_not_blamed_on_the_caller(self) -> None:
+        """A validator that breaks for its own reasons must stay a 500.
+
+        Converting it would tell the caller their context was invalid, and put
+        the operational failure's message in the response body.
+        """
+
+        class _BrokenValidator(BaseModel):
+            name: str
+
+            @field_validator("name")
+            @classmethod
+            def _explode(cls, _value: str) -> str:
+                raise RuntimeError("the credential service is down")
+
+        _FACTORY_CONTEXT_TYPES["g"] = _BrokenValidator
+
+        with pytest.raises(RuntimeError, match="credential service"):
+            validate_context({"name": "test"}, "g")
+
+    def test_a_validator_type_error_is_not_blamed_on_the_caller(self) -> None:
+        """Pydantic leaves a validator's TypeError unwrapped: it is a bug in the validator, not bad input."""
+
+        class _BuggyValidator(BaseModel):
+            value: int
+
+            @field_validator("value")
+            @classmethod
+            def _lower(cls, value: int) -> int:
+                return str.lower(value)  # type: ignore[arg-type]  # the bug under test
+
+        _FACTORY_CONTEXT_TYPES["g"] = _BuggyValidator
+
+        with pytest.raises(TypeError, match="lower"):
+            validate_context({"value": 1}, "g")
+
+    def test_validation_leaves_the_context_untouched(self) -> None:
+        """The validated context is what gets persisted and run, so a mutating validator must only see a copy."""
+
+        class _LegacyCtx(BaseModel):
+            value: int
+
+            @model_validator(mode="before")
+            @classmethod
+            def _rename(cls, data: dict[str, Any]) -> dict[str, Any]:
+                return {"value": data.pop("legacy")}
+
+        _FACTORY_CONTEXT_TYPES["g"] = _LegacyCtx
+        context = {"legacy": 3, "nested": {"kept": True}}
+
+        validate_context(context, "g")
+
+        assert context == {"legacy": 3, "nested": {"kept": True}}
+        assert coerce_context(context, "g").value == 3
+
+    def test_wrong_type_names_the_offending_field(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"name": "test", "value": "abc"}, "g")
+
+        assert exc_info.value.errors == [
+            {
+                "loc": ["context", "value"],
+                "msg": "Input should be a valid integer, unable to parse string as an integer",
+                "type": "int_parsing",
+            }
+        ]
+
+    def test_missing_field_names_the_offending_field(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"name": "test"}, "g")
+
+        assert exc_info.value.errors == [{"loc": ["context", "value"], "msg": "Field required", "type": "missing"}]
+
+    def test_extra_forbid_rejects_unexpected_key(self) -> None:
+        """``extra="forbid"`` now rejects, where it used to drop the whole context."""
+        _FACTORY_CONTEXT_TYPES["g"] = _StrictCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"name": "test", "surprise": 1}, "g")
+
+        assert exc_info.value.errors == [
+            {"loc": ["context", "surprise"], "msg": "Extra inputs are not permitted", "type": "extra_forbidden"}
+        ]
+
+    def test_a_dataclass_missing_field_is_rejected(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _DataclassCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"name": "test"}, "g")
+
+        assert [e["loc"] for e in exc_info.value.errors] == [["context"]]
+        assert "value" in exc_info.value.errors[0]["msg"]
+
+    def test_a_dataclass_still_refuses_an_unexpected_field(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _DataclassCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"name": "test", "value": 1, "surprise": 2}, "g")
+
+        assert [e["loc"] for e in exc_info.value.errors] == [["context"]]
+        assert "surprise" in exc_info.value.errors[0]["msg"]
+
+    def test_a_dataclass_with_a_kwargs_init_keeps_every_key(self) -> None:
+        """The factory must get the object ``__init__`` builds, extras and all."""
+
+        @dataclasses.dataclass(init=False)
+        class _OpenCtx:
+            value: int
+
+            def __init__(self, value: int, **extra: Any) -> None:
+                self.value = value
+                self.extra = extra
+
+        _FACTORY_CONTEXT_TYPES["g"] = _OpenCtx
+
+        validate_context({"value": 1, "anything": 2}, "g")
+        assert coerce_context({"value": 1, "anything": 2}, "g").extra == {"anything": 2}
+
+    def test_a_dataclass_constructor_type_error_is_a_rejection(self) -> None:
+        """A dataclass raises TypeError for arguments it refuses, so that is the caller's error."""
+
+        @dataclasses.dataclass
+        class _CheckedCtx:
+            value: int
+
+            def __post_init__(self) -> None:
+                if not isinstance(self.value, int):
+                    raise TypeError("value must be an int")
+
+        _FACTORY_CONTEXT_TYPES["g"] = _CheckedCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"value": "abc"}, "g")
+
+        assert exc_info.value.errors == [{"loc": ["context"], "msg": "value must be an int", "type": "value_error"}]
+
+    def test_errors_do_not_echo_submitted_values(self) -> None:
+        """The 422 body must not reflect the caller's own values back at them."""
+        _FACTORY_CONTEXT_TYPES["g"] = _PydanticCtx
+
+        with pytest.raises(ContextValidationError) as exc_info:
+            validate_context({"name": "test", "value": "s3cr3t-value"}, "g")
+
+        assert "s3cr3t-value" not in repr(exc_info.value.errors)
+
+    def test_a_declared_type_with_no_construction_path_accepts_anything(self) -> None:
+        """Neither a model nor a dataclass, so there is nothing to build.
+
+        Guessing at a constructor would reject contexts the graph would have
+        accepted, so the raw dict passes through as it did before.
+        """
+
+        class _Opaque:
+            pass
+
+        _FACTORY_CONTEXT_TYPES["g"] = _Opaque
+
+        validate_context({"anything": "at all"}, "g")
+
+    def test_an_errors_method_that_is_not_pydantics_is_never_called(self) -> None:
+        """Only a real ValidationError takes the Pydantic branch."""
+
+        class _HostileErrors(Exception):
+            def errors(self) -> list[dict[str, Any]]:
+                raise RuntimeError("not Pydantic's errors()")
+
+        entries = _context_errors(_HostileErrors("rejected"))
+
+        assert entries == [{"loc": ["context"], "msg": "rejected", "type": "value_error"}]
+
+
+# ---------------------------------------------------------------------------
+# restrict_to_declared_context
+# ---------------------------------------------------------------------------
+
+_SERVER_KEYS: dict[str, Any] = {"thread_id": "t-1", "assistant_id": "a-1"}
+
+
+class TestRestrictToDeclaredContext:
+    """Dropping server-set configurable keys a declared context type does not take."""
+
+    def test_drops_keys_a_pydantic_model_does_not_declare(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _StrictCtx
+
+        assert restrict_to_declared_context({"name": "x", **_SERVER_KEYS}, "g") == {"name": "x"}
+
+    def test_drops_keys_a_dataclass_does_not_declare(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = _DataclassCtx
+
+        result = restrict_to_declared_context({"name": "x", "value": 1, **_SERVER_KEYS}, "g")
+
+        assert result == {"name": "x", "value": 1}
+
+    def test_keeps_a_field_by_its_alias_and_its_name(self) -> None:
+        class _AliasedCtx(BaseModel):
+            model_config = ConfigDict(populate_by_name=True)
+
+            model_name: str = Field(alias="model")
+
+        _FACTORY_CONTEXT_TYPES["g"] = _AliasedCtx
+
+        assert restrict_to_declared_context({"model": "a", **_SERVER_KEYS}, "g") == {"model": "a"}
+        assert restrict_to_declared_context({"model_name": "a", **_SERVER_KEYS}, "g") == {"model_name": "a"}
+
+    def test_keeps_a_dataclass_init_var(self) -> None:
+        @dataclasses.dataclass
+        class _SeededCtx:
+            value: int
+            seed: dataclasses.InitVar[int]
+
+            def __post_init__(self, seed: int) -> None:
+                self.value += seed
+
+        _FACTORY_CONTEXT_TYPES["g"] = _SeededCtx
+
+        assert restrict_to_declared_context({"value": 1, "seed": 2, **_SERVER_KEYS}, "g") == {"value": 1, "seed": 2}
+
+    def test_keeps_everything_for_a_type_that_takes_any_keyword(self) -> None:
+        class _OpenCtx(BaseModel):
+            model_config = ConfigDict(extra="allow")
+
+            name: str
+
+        _FACTORY_CONTEXT_TYPES["g"] = _OpenCtx
+        context = {"name": "x", **_SERVER_KEYS}
+
+        assert restrict_to_declared_context(context, "g") == context
+
+    def test_keeps_everything_without_a_declared_type(self) -> None:
+        _FACTORY_CONTEXT_TYPES["g"] = None
+        context = {"anything": 1, **_SERVER_KEYS}
+
+        assert restrict_to_declared_context(context, "g") == context
+        assert restrict_to_declared_context(context, "unregistered") == context
+
+    def test_keeps_everything_for_a_type_with_no_construction_path(self) -> None:
+        class _Opaque:
+            def __init__(self, a: int) -> None:
+                self.a = a
+
+        _FACTORY_CONTEXT_TYPES["g"] = _Opaque
+        context = {"anything": 1, **_SERVER_KEYS}
+
+        assert restrict_to_declared_context(context, "g") == context
 
 
 # ---------------------------------------------------------------------------

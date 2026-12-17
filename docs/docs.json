@@ -53,7 +53,8 @@
               "guides/human-in-the-loop",
               "guides/cron",
               "guides/double-texting",
-              "guides/webhooks"
+              "guides/webhooks",
+              "guides/mcp"
             ]
           },
           {

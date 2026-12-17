@@ -27,6 +27,7 @@ Aegra is a production-ready server for running LangGraph agents with full persis
 - [Subgraphs](guides/subgraphs.mdx): Nested graph composition and streaming.
 - [Authentication](guides/authentication.mdx): JWT, OAuth, Firebase, and custom auth handlers.
 - [Custom routes](guides/custom-routes.mdx): Add FastAPI endpoints alongside the Agent Protocol API.
+- [MCP (Model Context Protocol)](guides/mcp.mdx): Expose Aegra assistants as MCP tools at POST /mcp.
 - [Dependencies](guides/dependencies.mdx): Shared Python modules across graphs.
 - [Observability](guides/observability.mdx): OpenTelemetry tracing with Langfuse, Phoenix, and OTLP.
 - [Deployment](guides/deployment.mdx): Docker, PaaS, and Kubernetes deployment.

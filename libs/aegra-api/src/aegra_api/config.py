@@ -1,8 +1,8 @@
-"""Configuration management for Aegra HTTP settings"""
+"""Configuration management for Aegra settings (HTTP, auth, store)"""
 
 import json
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import structlog
 
@@ -24,7 +24,7 @@ class CorsConfig(TypedDict, total=False):
 
 
 class HttpConfig(TypedDict, total=False):
-    """HTTP configuration options for custom routes"""
+    """HTTP configuration options for custom routes and protocol adapters"""
 
     app: str
     """Import path for custom Starlette/FastAPI app to mount"""
@@ -34,6 +34,8 @@ class HttpConfig(TypedDict, total=False):
     """Custom CORS configuration"""
     disable_webhooks: bool
     """Stop run-completion webhook calls; requests that set a webhook get a 422"""
+    disable_mcp: bool
+    """Disable MCP (Model Context Protocol) endpoint. Default: False (enabled)."""
 
 
 class WebhookUrlPolicyConfig(TypedDict, total=False):
@@ -174,7 +176,7 @@ def _resolve_config_path() -> Path | None:
     return None
 
 
-def load_config() -> dict | None:
+def load_config() -> dict[str, Any] | None:
     """Load full config file using standard resolution order.
 
     Returns:

@@ -1,10 +1,14 @@
 """Unit tests for run_status service."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import DBAPIError
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.models.auth import User
@@ -16,8 +20,11 @@ from aegra_api.services.run_status import (
     interrupt_unowned_run,
     set_thread_status,
     set_thread_status_if_no_active_runs,
+    set_thread_values,
     start_run,
+    store_thread_values,
 )
+from aegra_api.services.thread_state_service import ThreadValues
 
 
 def _make_mock_session() -> AsyncMock:
@@ -254,6 +261,121 @@ class TestFinalizeRunReport:
         assert finalized is False
         mock_report.assert_not_called()
         assert events == []
+
+
+class TestSetThreadValues:
+    @pytest.mark.asyncio
+    async def test_writes_values_scoped_to_owner_and_only_over_older_checkpoints(self) -> None:
+        session = _make_mock_session()
+        thread_values = ThreadValues(values={"count": 1}, interrupts={"task-1": []}, checkpoint_id="cp-2")
+
+        await set_thread_values(session, "thread-1", thread_values, user_id="user-1")
+
+        compiled = session.execute.await_args.args[0].compile(dialect=postgresql.dialect())
+        sql = str(compiled)
+        assert "thread.user_id = " in sql
+        assert "thread.values_checkpoint_id IS NULL OR thread.values_checkpoint_id <= " in sql
+        assert compiled.params["user_id_1"] == "user-1"
+        assert compiled.params["values_checkpoint_id_1"] == "cp-2"
+        assert compiled.params["values_json"] == {"count": 1}
+        assert compiled.params["interrupts_json"] == {"task-1": []}
+        session.commit.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_state_without_a_checkpoint_only_fills_an_empty_cache(self) -> None:
+        session = _make_mock_session()
+
+        await set_thread_values(
+            session, "thread-1", ThreadValues(values={}, interrupts={}, checkpoint_id=None), user_id="user-1"
+        )
+
+        sql = str(session.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+        assert "thread.values_checkpoint_id IS NULL" in sql
+        assert "<=" not in sql
+
+    @pytest.mark.asyncio
+    async def test_store_commits_the_write(self) -> None:
+        session = _make_mock_session()
+        thread_values = ThreadValues(values={}, interrupts={}, checkpoint_id="cp-1")
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            await store_thread_values("thread-1", thread_values, user_id="user-1")
+
+        session.execute.assert_awaited_once()
+        session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_store_rolls_back_and_keeps_going_when_the_write_fails(self) -> None:
+        session = _make_mock_session()
+        session.execute = AsyncMock(side_effect=DBAPIError("UPDATE", {}, Exception("invalid json")))
+        thread_values = ThreadValues(values={}, interrupts={}, checkpoint_id="cp-1")
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            await store_thread_values("thread-1", thread_values, user_id="user-1")
+
+        session.commit.assert_not_awaited()
+        session.rollback.assert_awaited_once()
+
+
+@asynccontextmanager
+async def _savepoint() -> AsyncIterator[None]:
+    # Real context manager: an AsyncMock one would swallow the cache write error.
+    yield
+
+
+class TestFinalizeRunThreadValues:
+    @staticmethod
+    def _session(*, cache_write_fails: bool) -> AsyncMock:
+        session = _make_mock_session()
+        won = MagicMock()
+        won.scalar_one_or_none.return_value = "run-1"
+        cache_error = DBAPIError("UPDATE", {}, Exception("invalid json"))
+        session.execute = AsyncMock(side_effect=[won, cache_error if cache_write_fails else MagicMock()])
+        session.begin_nested = MagicMock(side_effect=lambda: _savepoint())
+        return session
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cache_write_fails", [False, True])
+    async def test_caches_values_in_a_savepoint_and_still_commits_the_terminal_status(
+        self, cache_write_fails: bool
+    ) -> None:
+        session = self._session(cache_write_fails=cache_write_fails)
+        thread_values = ThreadValues(values={"count": 1}, interrupts={}, checkpoint_id="cp-1")
+
+        with (
+            patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)),
+            patch("aegra_api.services.run_status.set_thread_status_if_no_active_runs", new_callable=AsyncMock),
+        ):
+            finalized = await finalize_run(
+                "run-1",
+                "thread-1",
+                user_id="user-1",
+                status="error",
+                thread_status="error",
+                webhook_job=None,
+                thread_values=thread_values,
+            )
+
+        assert finalized is True
+        session.begin_nested.assert_called_once()
+        cache_update = session.execute.await_args_list[1].args[0].compile().params
+        assert cache_update["values_checkpoint_id"] == "cp-1"
+        session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_without_thread_values_the_cache_is_left_alone(self) -> None:
+        session = self._session(cache_write_fails=False)
+
+        with (
+            patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)),
+            patch("aegra_api.services.run_status.set_thread_status_if_no_active_runs", new_callable=AsyncMock),
+        ):
+            await finalize_run(
+                "run-1", "thread-1", user_id="user-1", status="error", thread_status="error", webhook_job=None
+            )
+
+        session.begin_nested.assert_not_called()
+        assert session.execute.await_count == 1
 
 
 class TestSetThreadStatus:

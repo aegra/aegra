@@ -291,6 +291,8 @@ sequenceDiagram
   `aegra dev` is designed for fast iteration — no Redis, no workers, no leases. Just start coding and your runs execute immediately in-process.
 </Tip>
 
+When a graph submits a separate run in-process through `LocalExecutor`, the new run uses its own run, thread, and assistant IDs. It does not inherit the parent graph's `RunnableConfig` metadata or tags. Pass any tags you want to share explicitly in the new run's config.
+
 ## Redis data layout
 
 | Key | Purpose | Written by | Read by |

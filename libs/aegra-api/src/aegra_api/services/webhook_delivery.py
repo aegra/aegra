@@ -335,6 +335,12 @@ def report_run(job: RunJob | None, outcome: RunOutcome, *, run_id: str) -> None:
         notify_run_finished(job, outcome)
 
 
+def stop_waiting_for_executor(run_id: str) -> None:
+    """Report the run without its executor from now on: the run was ended under a task that ignored
+    its cancel and may never exit. That task's own finalize then loses the CAS and reports nothing."""
+    executing_runs.discard(run_id)
+
+
 def finish_executing(job: RunJob, *, values: Any, run_started_at: datetime | None) -> None:
     """Take the run out of ``executing_runs`` and send the report kept for its executor, if any."""
     run_id = job.identity.run_id

@@ -386,6 +386,9 @@ def dev(
         # User specified a file but it doesn't exist (shouldn't happen due to click validation)
         console.print(f"[yellow]Warning: .env file not found: {env_file}[/yellow]")
 
+    # One local server: runs still marked executing at startup were left by the previous process.
+    os.environ.setdefault("RECOVER_ORPHANED_RUNS_ON_STARTUP", "true")
+
     # Resolve host/port with precedence: CLI flag > env var > default
     host = _resolve_server_option(ctx, "host", host, env_var="HOST", default=_DEFAULT_DEV_HOST)
     port = _resolve_server_option(ctx, "port", port, env_var="PORT", default=_DEFAULT_PORT)

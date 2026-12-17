@@ -18,6 +18,7 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.services.executor import executor
 from aegra_api.settings import settings
+from aegra_api.utils.status_compat import public_run_status
 
 logger = structlog.getLogger(__name__)
 
@@ -55,9 +56,10 @@ def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = Fa
     # Non-terminal: the run is still going and the wait stopped first.
     if timed_out:
         return error_envelope("TimeoutError", f"Run '{run_id}' did not finish within the wait timeout")
+    wire_status = public_run_status(run_orm.status)
     return error_envelope(
         "IncompleteRun",
-        f"Wait ended before run '{run_id}' completed (status: {run_orm.status})",
+        f"Wait ended before run '{run_id}' completed (status: {wire_status})",
     )
 
 

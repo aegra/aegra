@@ -23,6 +23,7 @@ from aegra_api.services.run_executor import (
     _stream_legacy,
     _stream_native_v2,
     _timeout_cancellations,
+    await_pending_finalizes,
     execute_run,
 )
 from aegra_api.services.thread_state_service import ThreadValues
@@ -33,6 +34,14 @@ from tests.fixtures.langgraph import make_snapshot
 async def _empty_async_gen():  # type: ignore[no-untyped-def]
     return
     yield  # noqa: RET504 — makes this an async generator
+
+
+@pytest.fixture(autouse=True)
+def _no_queue_dispatch(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """execute_run promotes the thread's queued runs on some exits; keep that off the DB."""
+    mock = AsyncMock()
+    monkeypatch.setattr("aegra_api.services.run_executor.dispatch_next_queued_run", mock)
+    return mock
 
 
 def _make_job(run_id: str = "run-1") -> RunJob:
@@ -81,13 +90,67 @@ class TestExecuteRunSuccess:
 
             await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", owner=None)
 
         # finalize_run called once for success
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "success"
 
         mock_signal_end.assert_awaited_once_with("run-1", "success")
+
+
+class TestLateWorker:
+    """A worker whose lease lapsed while another worker took the run over: its start and finalize
+    are refused, and it must leave the run's stream to the worker that holds it now."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("started", [False, True])
+    async def test_leaves_the_stream_to_the_worker_holding_the_run(self, started: bool) -> None:
+        streaming = MagicMock()
+        streaming.signal_run_cancelled = AsyncMock()
+        streaming.cleanup_run = AsyncMock()
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=started)),
+            patch("aegra_api.services.run_executor.finalize_run", AsyncMock(return_value=False)),
+            patch("aegra_api.services.run_executor.is_run_finished", AsyncMock(return_value=False)),
+            patch("aegra_api.services.run_executor.streaming_service", streaming),
+            patch(
+                "aegra_api.services.run_executor._stream_graph",
+                AsyncMock(return_value=MagicMock(has_interrupt=False, data={})),
+            ),
+            patch("aegra_api.services.run_executor._signal_end_event", new_callable=AsyncMock) as signal_end,
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as signal_done,
+            patch("aegra_api.services.run_executor.flush_otel_spans"),
+        ):
+            await execute_run(_make_job(), owner="worker-a")
+
+        streaming.signal_run_cancelled.assert_not_awaited()
+        signal_end.assert_not_awaited()
+        streaming.cleanup_run.assert_not_awaited()
+        signal_done.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("owner", "reads_status"), [("worker-a", True), (None, False)])
+    async def test_cleans_up_a_run_that_ended_meanwhile(self, owner: str | None, reads_status: bool) -> None:
+        # Refused because the run already ended (a cancel won the race), or in dev mode where no
+        # worker holds a claim: nobody else owns the stream, so it is cleaned up as before.
+        streaming = MagicMock()
+        streaming.signal_run_cancelled = AsyncMock()
+        streaming.cleanup_run = AsyncMock()
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=False)),
+            patch("aegra_api.services.run_executor.finalize_run", AsyncMock(return_value=False)),
+            patch("aegra_api.services.run_executor.is_run_finished", AsyncMock(return_value=True)) as finished,
+            patch("aegra_api.services.run_executor.streaming_service", streaming),
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as signal_done,
+            patch("aegra_api.services.run_executor.flush_otel_spans"),
+        ):
+            await execute_run(_make_job(), owner=owner)
+
+        assert finished.await_count == (1 if reads_status else 0)
+        streaming.signal_run_cancelled.assert_awaited_once_with("run-1")
+        streaming.cleanup_run.assert_awaited_once_with("run-1")
+        signal_done.assert_awaited_once_with("run-1")
 
 
 class TestExecuteRunCancelledError:
@@ -114,7 +177,7 @@ class TestExecuteRunCancelledError:
             with pytest.raises(asyncio.CancelledError):
                 await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", owner=None)
         # finalize_run called for "interrupted"
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "interrupted"
@@ -158,6 +221,7 @@ class TestExecuteRunCancelledError:
             error_type="TimeoutError",
             webhook_job=job,
             thread_values=None,
+            owner=None,
         )
         mock_streaming.signal_run_error.assert_awaited_once_with(
             "run-1",
@@ -189,7 +253,7 @@ class TestExecuteRunException:
 
             await execute_run(_make_job())
 
-        mock_start.assert_awaited_once_with("run-1", user_id="user-1")
+        mock_start.assert_awaited_once_with("run-1", user_id="user-1", owner=None)
         # finalize_run called for "error"
         mock_finalize.assert_awaited_once()
         assert mock_finalize.await_args.kwargs["status"] == "error"
@@ -764,11 +828,14 @@ class TestTerminalStateRaces:
             patch("aegra_api.services.run_executor.flush_otel_spans"),
         ):
             mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
 
             await execute_run(_make_job())
 
         mock_stream.assert_not_awaited()
-        mock_finalize.assert_not_awaited()
+        # A guarded write that only lands if the run is still active (pre-empted before it started);
+        # for a terminal run it is a no-op.
+        assert mock_finalize.await_args.kwargs["status"] == "interrupted"
 
     @pytest.mark.asyncio
     async def test_lost_finalization_race_does_not_signal_success(self) -> None:
@@ -787,6 +854,70 @@ class TestTerminalStateRaces:
             await execute_run(_make_job())
 
         mock_signal_end.assert_not_awaited()
+
+
+class TestPreemptedBeforeStart:
+    @pytest.mark.asyncio
+    async def test_run_that_cannot_start_is_ended_by_its_own_finalize(self) -> None:
+        """A run whose start CAS fails never executes. Pre-empted between its claim and its start, it is
+        still active and nobody else ends it: its finalize does (a no-op if the run is already terminal),
+        which frees the thread and promotes the parked replacement."""
+        mock_finalize = AsyncMock(return_value=True)
+
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=False)),
+            patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock) as mock_stream,
+            patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
+            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock) as mock_done,
+        ):
+            mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+
+            await execute_run(_make_job())
+
+        mock_stream.assert_not_awaited()  # graph never runs
+        mock_finalize.assert_awaited_once()
+        assert mock_finalize.await_args.kwargs["status"] == "interrupted"
+        assert mock_finalize.await_args.kwargs["thread_status"] == "idle"
+        mock_streaming.signal_run_cancelled.assert_awaited_once()  # SSE clients released
+        mock_done.assert_awaited_once()  # join/wait waiters released
+
+
+class TestFinalizeSurvivesCancellation:
+    @pytest.mark.asyncio
+    async def test_cancel_landing_mid_finalize_still_writes_the_terminal_status(self) -> None:
+        # The row is left to the task, so a stop request that arrives while the task is already
+        # finalizing must not abort that write or the run would stay `running` forever.
+        started = asyncio.Event()
+        release = asyncio.Event()
+        written: list[str] = []
+
+        async def slow_finalize(*_args: object, **kwargs: object) -> bool:
+            started.set()
+            await release.wait()
+            written.append(str(kwargs["status"]))
+            return True
+
+        with (
+            patch("aegra_api.services.run_executor.start_run", AsyncMock(return_value=True)),
+            patch("aegra_api.services.run_executor._stream_graph", AsyncMock(side_effect=RuntimeError("boom"))),
+            patch("aegra_api.services.run_executor.finalize_run", slow_finalize),
+            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+        ):
+            mock_streaming.cleanup_run = AsyncMock()
+            mock_streaming.signal_run_error = AsyncMock()
+            task = asyncio.create_task(execute_run(_make_job()))
+            await started.wait()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()  # the task itself still ends cancelled ...
+            assert written == []  # ... while its finalize is still in flight ...
+            release.set()
+            await await_pending_finalizes()  # ... which the executor's stop() waits for
+
+        assert written == ["error"]  # ... but the shielded finalize ran to completion
 
 
 def _stream_filling(
@@ -908,7 +1039,7 @@ class TestExecuteRunWebhook:
         mock_notify, finalize, job = await self._execute(_stream_filling({"count": 1}, error=asyncio.CancelledError()))
 
         assert finalize.await_args.kwargs["status"] == "interrupted"
-        assert "error" not in finalize.await_args.kwargs
+        assert finalize.await_args.kwargs["error"] is None
         assert finalize.await_args.kwargs["webhook_job"] is job
         assert self._outcome(mock_notify, job).status == "interrupted"
 
@@ -949,10 +1080,21 @@ class TestExecuteRunWebhook:
         assert self._outcome(mock_notify, job).status == "error"
 
     async def test_run_that_never_started_is_not_reported(self) -> None:
-        mock_notify, finalize, _job = await self._execute(_stream_filling({}), start=AsyncMock(return_value=False))
+        # Already ended by someone else: the finalize loses its CAS, and that actor reports the run.
+        mock_notify, finalize, _job = await self._execute(
+            _stream_filling({}), start=AsyncMock(return_value=False), finalize=AsyncMock(return_value=False)
+        )
 
-        finalize.assert_not_awaited()
+        finalize.assert_awaited_once()
         mock_notify.assert_not_called()
+
+    async def test_run_pre_empted_before_it_started_is_reported_interrupted_once(self) -> None:
+        # Still active when its start CAS refused it: its own finalize ends it and reports it.
+        mock_notify, _finalize, job = await self._execute(_stream_filling({}), start=AsyncMock(return_value=False))
+
+        outcome = self._outcome(mock_notify, job)
+        assert outcome.status == "interrupted"
+        assert outcome.run_started_at is None
 
     async def test_cancel_committed_elsewhere_is_reported_with_the_streamed_values_and_start_time(self) -> None:
         # The other actor's update won, so this finalize loses; the webhook still carries what the run produced.

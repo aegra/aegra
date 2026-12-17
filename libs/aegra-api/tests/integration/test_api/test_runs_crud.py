@@ -1,16 +1,19 @@
 """Integration tests for runs CRUD operations"""
 
+from datetime import UTC, datetime, timedelta
 from typing import Any, get_args
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from sqlalchemy import Insert
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import runs as runs_models
 from aegra_api.models.runs import RunSelectField
+from aegra_api.services.run_status import RUNS_ON_PAUSE_KEY
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import DummyScalarResult, DummySessionBase
 from tests.fixtures.session_fixtures import BasicSession, override_session_dependency
@@ -79,6 +82,8 @@ def _run_row(
     # Add ORM-specific attributes
     run.metadata_json = metadata or {}
     run.error_message = None
+    run.claimed_by = None
+    run.lease_expires_at = None
     run.config = {}
     run.context = {}
 
@@ -105,6 +110,13 @@ def _run_row(
 
     run.__table__ = _T()
     return run
+
+
+@pytest.fixture(autouse=True)
+def mock_dispatch() -> Any:
+    """Cancel/delete paths may promote the thread's queued runs; keep that off the database."""
+    with patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock:
+        yield mock
 
 
 def _make_session_maker(session_instance: DummySessionBase) -> MagicMock:
@@ -356,6 +368,210 @@ class TestCancelRun:
             mock_streaming.signal_run_cancelled.assert_awaited_once_with("test-run-123")
 
 
+class TestCancelConcurrentDelete:
+    """A run deleted while the cancel is in flight reports 404, not a refresh crash."""
+
+    def test_cancel_run_deleted_meanwhile_is_404(self) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status="running")
+        reads = {"n": 0}
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                reads["n"] += 1
+                # First read finds it; by the re-read another request has deleted the row.
+                return run if reads["n"] == 1 else None
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            override_session_dependency(app, Session)
+            resp = make_client(app).post("/threads/test-thread-123/runs/test-run-123/cancel")
+
+        assert resp.status_code == 404  # not a 500 from refreshing a vanished row
+
+    def test_cancel_queued_run_deleted_meanwhile_is_404(self) -> None:
+        # The parked-run drop misses (a force-delete removed the row): the re-read must report
+        # it gone instead of refreshing a vanished identity.
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status="queued")
+        reads = {"n": 0}
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                reads["n"] += 1
+                return run if reads["n"] == 1 else None
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as reconcile,
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            override_session_dependency(app, Session)
+            resp = make_client(app).post("/threads/test-thread-123/runs/test-run-123/cancel")
+
+        assert resp.status_code == 404
+        reconcile.assert_not_awaited()  # nothing left to reconcile
+
+    def test_delete_run_force_tolerates_a_concurrent_delete(self) -> None:
+        """The row vanished while we cancelled it: no wait, no 409, still 204."""
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status="running")
+        run.claimed_by = "worker-0"
+        reads = {"n": 0}
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                reads["n"] += 1
+                return run if reads["n"] == 1 else None
+
+            async def execute(self, _stmt: Any) -> None:
+                pass
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=False),
+            patch("aegra_api.api.runs.active_runs", {}),
+            patch("aegra_api.api.runs._wait_for_run_to_settle", new_callable=AsyncMock) as mock_wait,
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            override_session_dependency(app, Session)
+            resp = make_client(app).delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        mock_wait.assert_not_awaited()  # nothing left to wait for
+
+
+class TestCancelDispatchDecision:
+    """After reconciling an unowned run, the queue moves only when nothing can still execute it."""
+
+    @staticmethod
+    def _client_with(run: Any) -> TestClient:
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+            async def commit(self) -> None:
+                pass
+
+        override_session_dependency(app, Session)
+        return make_client(app)
+
+    def test_unclaimed_run_with_no_local_task_dispatches_immediately(self, mock_dispatch: AsyncMock) -> None:
+        # Worker mode, never claimed: no task anywhere can be executing it.
+        client = self._client_with(_run_row(status="pending"))
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        mock_dispatch.assert_awaited_once_with("test-thread-123")
+
+    def test_local_task_defers_dispatch_to_its_exit(self, mock_dispatch: AsyncMock) -> None:
+        # Dev mode: the graph is executing right here. The row is left to its task (its exit
+        # writes interrupted, reports the run and promotes the queue); this request asks it to stop
+        # and stamps the row, so a task that ignores the cancel is ended by the timeout sweep.
+        client = self._client_with(_run_row(status="running"))
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as reconcile,
+            patch("aegra_api.api.runs.stamp_interrupt_requested", new_callable=AsyncMock) as stamp,
+            patch("aegra_api.api.runs.active_runs", {"test-run-123": MagicMock()}),
+            patch("aegra_api.api.runs.executing_runs", {"test-run-123"}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        stamp.assert_awaited_once_with(ANY, "test-run-123", user_id="test-user")
+        mock_streaming.cancel_run.assert_awaited_once_with("test-run-123")
+        reconcile.assert_not_awaited()
+        mock_dispatch.assert_not_awaited()
+
+    def test_queued_run_promoted_meanwhile_and_not_yet_executing_is_ended_in_the_database(
+        self, mock_dispatch: AsyncMock
+    ) -> None:
+        # Read as queued, promoted before the drop: its dev task may not have started, and a task
+        # cancelled before it starts never runs its body to end the row, so the row is ended here.
+        queued = _run_row(status="queued")
+        promoted = _run_row(status="pending")
+        app = create_test_app(include_runs=True, include_threads=False)
+        reads = [queued]
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                # The endpoint's read finds it queued; every re-read after the missed drop finds it promoted.
+                return reads.pop() if reads else promoted
+
+            async def commit(self) -> None:
+                pass
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True) as reconcile,
+            patch("aegra_api.api.runs.active_runs", {"test-run-123": MagicMock()}),
+            patch("aegra_api.api.runs.executing_runs", set()),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        reconcile.assert_awaited_once()
+        mock_dispatch.assert_awaited_once_with("test-thread-123")
+
+    def test_task_not_yet_executing_is_reconciled_and_dispatched(self, mock_dispatch: AsyncMock) -> None:
+        # Listed in active_runs but not executing yet (a worker lists it before taking the lease, a dev
+        # task has not started): nothing writes for it, and its start CAS fails once this commits.
+        client = self._client_with(_run_row(status="pending"))
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True) as reconcile,
+            patch("aegra_api.api.runs.active_runs", {"test-run-123": MagicMock()}),
+            patch("aegra_api.api.runs.executing_runs", set()),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        reconcile.assert_awaited_once()
+        mock_dispatch.assert_awaited_once_with("test-thread-123")
+
+    def test_claimed_run_defers_dispatch_to_the_worker(self, mock_dispatch: AsyncMock) -> None:
+        # Lease lapsed but the row was claimed: the worker may be slow rather than dead. Its
+        # finalize (or the stranded-queue sweep) promotes the queue once it has really stopped.
+        run = _run_row(status="running")
+        run.claimed_by = "worker-0"
+        client = self._client_with(run)
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            assert client.post("/threads/test-thread-123/runs/test-run-123/cancel").status_code == 200
+        mock_dispatch.assert_not_awaited()
+
+
 class TestCancelRuns:
     """Test POST /runs/cancel (bulk cancel used by the SDK's cancel_many)."""
 
@@ -392,6 +608,21 @@ class TestCancelRuns:
             assert resp.status_code == 204
             assert mock_streaming.interrupt_run.await_count == 2
             assert mock_streaming.signal_run_cancelled.await_count == 2
+
+    def test_cancel_runs_drops_parked_runs_before_cancelling_the_active_one(self) -> None:
+        # Otherwise the active run, ending first, would promote a parked one only for it to be cancelled.
+        runs = [_run_row(run_id="run-active", status="running"), _run_row(run_id="run-parked", status="queued")]
+        client = self._app_with_runs(runs)
+        order: list[str] = []
+
+        async def _interrupt(_session: Any, run_orm: Any, _action: str) -> None:
+            order.append(run_orm.run_id)
+
+        with patch("aegra_api.api.runs._request_run_interruption", side_effect=_interrupt):
+            resp = client.post("/runs/cancel", json={"status": "all"})
+
+        assert resp.status_code == 204
+        assert order == ["run-parked", "run-active"]
 
     def test_cancel_runs_by_ids_skips_finished_runs(self) -> None:
         runs = [_run_row(run_id="run-a", status="running"), _run_row(run_id="run-b", status="success")]
@@ -433,6 +664,29 @@ class TestCancelRuns:
         resp = client.post("/runs/cancel", json={"status": "all"}, params={"action": "rollback"})
 
         assert resp.status_code == 422
+
+    def test_cancel_runs_pending_selector_includes_parked_runs(self) -> None:
+        """A parked (internal queued) run is reported as pending, so cancelling pending runs
+        must include it — the SDK's cancel_many(status="pending") expects it gone."""
+        app = create_test_app(include_runs=True, include_threads=False)
+        seen: list[str] = []
+
+        class Session(DummySessionBase):
+            async def scalars(self, _stmt: Any = None) -> DummyScalarResult:
+                seen.append(str(_stmt.compile(compile_kwargs={"literal_binds": True})))
+                return DummyScalarResult([])
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+
+        assert client.post("/runs/cancel", json={"status": "pending"}).status_code == 204
+        assert client.post("/runs/cancel", json={"status": "all"}).status_code == 204
+        assert client.post("/runs/cancel", json={"status": "running"}).status_code == 204
+
+        pending_stmt, all_stmt, running_stmt = seen
+        assert "'queued'" in pending_stmt and "'pending'" in pending_stmt
+        assert "'queued'" in all_stmt and "'running'" in all_stmt
+        assert "'queued'" not in running_stmt
 
     def test_cancel_runs_no_matches_is_204(self) -> None:
         client = self._app_with_runs([])
@@ -505,6 +759,230 @@ class TestDeleteRun:
         resp = client.delete("/threads/test-thread-123/runs/test-run-123")
 
         assert resp.status_code == 204
+
+    def test_delete_run_queued_not_allowed(self) -> None:
+        """A queued run is active; deleting without force returns 409."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="queued")
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+
+        resp = client.delete("/threads/test-thread-123/runs/test-run-123")
+
+        assert resp.status_code == 409
+        assert "active" in resp.json()["detail"].lower()
+
+    def test_delete_run_force_queued_drops_it_without_broker_cancel(self) -> None:
+        """Force-deleting a queued run drops it in place (no task to cancel) and promotes the queue."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="queued")
+        executed: list[str] = []
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch(
+                "aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=["test-run-123"]
+            ) as mock_drop,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock) as mock_reconcile,
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        mock_drop.assert_awaited_once()
+        assert mock_drop.await_args.args[1] == "test-thread-123"
+        assert mock_drop.await_args.kwargs["run_id"] == "test-run-123"
+        mock_streaming.cancel_run.assert_not_awaited()  # queued run has no task to cancel
+        mock_reconcile.assert_not_awaited()
+        assert any("DELETE FROM runs" in stmt for stmt in executed)  # row actually removed
+        # Usually a no-op; if the run ahead already ended, the dropped run was the queue's head and the
+        # run behind it would otherwise wait for the recovery sweep.
+        mock_dispatch.assert_awaited_once_with("test-thread-123")
+
+    def test_delete_run_force_queued_run_promoted_meanwhile_is_cancelled_not_deleted(self) -> None:
+        """A run read as queued but promoted before the drop is cancelled like an active run and,
+        while executing, neither deleted underneath the live task nor overtaken by the queue."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="queued")
+        executed: list[str] = []
+        reads = {"n": 0}
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                reads["n"] += 1
+                if reads["n"] >= 2:
+                    run.status = "running"  # the concurrent dispatcher promoted it meanwhile
+                return run
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.drop_queued_runs", new_callable=AsyncMock, return_value=[]),
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=False),
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+            # the run never settles in this scenario; do not sit out the 10s wait window
+            patch("aegra_api.api.runs._SETTLE_ATTEMPTS", 1),
+            patch("aegra_api.api.runs._SETTLE_INTERVAL_SECONDS", 0),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        # Fell through to the live-run path: the executing task is told to stop ...
+        mock_streaming.cancel_run.assert_awaited_once_with("test-run-123")
+        # ... but it has not stopped within the window: the row stays, the queue stays parked.
+        assert resp.status_code == 409
+        assert "still executing" in resp.json()["detail"]
+        assert not any("DELETE FROM runs" in stmt for stmt in executed)
+        mock_dispatch.assert_not_awaited()
+
+    def test_delete_run_force_waits_for_a_worker_owned_run_to_stop(self) -> None:
+        """A worker-owned run stops asynchronously: the row is removed only after its terminal write
+        lands, and that write's own finalize is what promotes the queue, not the delete."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="running")
+        run.claimed_by = "worker-0"
+        executed: list[str] = []
+        reads = {"n": 0}
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                reads["n"] += 1
+                if reads["n"] >= 3:
+                    run.status = "interrupted"  # the worker's finalize landed on the 2nd poll
+                return run
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=False),
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+            patch("aegra_api.api.runs.active_runs", {}),
+            patch("aegra_api.api.runs._SETTLE_ATTEMPTS", 5),
+            patch("aegra_api.api.runs._SETTLE_INTERVAL_SECONDS", 0),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        mock_streaming.cancel_run.assert_awaited_once_with("test-run-123")  # asked the worker to stop
+        assert reads["n"] >= 3  # polled until the terminal write showed up
+        assert any("DELETE FROM runs" in stmt for stmt in executed)  # only then is the row removed
+        mock_dispatch.assert_not_awaited()  # the worker's finalize dispatches behind its own run
+
+    def test_delete_run_force_expired_lease_run_leaves_the_queue_to_the_reaper(self) -> None:
+        """A claimed run whose lease expired is reconciled and deleted, but its worker may only be
+        late: the queue behind it is promoted by that worker's exit or the reaper, not by the delete."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="running")
+        run.claimed_by = "worker-0"
+        run.lease_expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        executed: list[str] = []
+
+        async def reconcile(*_args: Any, **_kwargs: Any) -> bool:
+            run.status = "interrupted"
+            run.claimed_by = None
+            return True
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", side_effect=reconcile) as mock_reconcile,
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        mock_reconcile.assert_awaited_once()
+        assert any("DELETE FROM runs" in stmt for stmt in executed)
+        mock_dispatch.assert_not_awaited()
+
+    def test_delete_run_force_never_claimed_run_promotes_the_queue(self) -> None:
+        """A run no worker ever claimed has no task left once reconciled: the delete frees the thread."""
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        run = _run_row(status="pending")
+        executed: list[str] = []
+
+        async def reconcile(*_args: Any, **_kwargs: Any) -> bool:
+            run.status = "interrupted"
+            return True
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+            async def execute(self, _stmt: Any) -> None:
+                executed.append(str(_stmt))
+
+            async def commit(self) -> None:
+                pass
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", side_effect=reconcile),
+            patch("aegra_api.api.runs.dispatch_next_queued_run", new_callable=AsyncMock) as mock_dispatch,
+            patch("aegra_api.api.runs.active_runs", {}),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            override_session_dependency(app, Session)
+            client = make_client(app)
+            resp = client.delete("/threads/test-thread-123/runs/test-run-123?force=1")
+
+        assert resp.status_code == 204
+        assert any("DELETE FROM runs" in stmt for stmt in executed)
+        mock_dispatch.assert_awaited_with("test-thread-123")
 
 
 class TestJoinRun:
@@ -691,6 +1169,40 @@ class TestRunStatuses:
         assert resp.status_code == 200
         data = resp.json()
         assert isinstance(data, list)
+
+    def test_list_runs_queued_filter_is_rejected(self) -> None:
+        # `queued` is internal; parked runs are reported (and filtered) as `pending`.
+        app = create_test_app(include_runs=True, include_threads=False)
+        override_session_dependency(app, BasicSession)
+        client = make_client(app)
+
+        resp = client.get("/threads/test-thread-123/runs?status=queued")
+
+        assert resp.status_code == 422
+        assert "pending" in resp.json()["detail"]
+
+    def test_list_runs_pending_filter_includes_queued(self) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        compiled: list[str] = []
+
+        class Session(DummySessionBase):
+            async def scalars(self, _stmt: Any) -> Any:
+                compiled.append(str(_stmt.compile(compile_kwargs={"literal_binds": True})))
+
+                class Result:
+                    def all(self) -> list[Any]:
+                        return []
+
+                return Result()
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+
+        assert client.get("/threads/test-thread-123/runs?status=pending").status_code == 200
+        assert client.get("/threads/test-thread-123/runs?status=running").status_code == 200
+
+        assert "'pending'" in compiled[0] and "'queued'" in compiled[0]  # pending covers parked runs
+        assert "'queued'" not in compiled[1]  # other statuses filter exactly
 
 
 class TestWaitForRun:
@@ -1152,6 +1664,77 @@ _RUN_CREATE_PATHS = [
 ]
 
 
+class TestParkedRunMayStartOnPause:
+    """The gate flags a parked run that may still start once the thread pauses (RUNS_ON_PAUSE_KEY)."""
+
+    @staticmethod
+    def _park(body: dict[str, Any]) -> RunORM:
+        app = create_test_app(include_runs=True, include_threads=False)
+        thread = _thread_row()
+        assistant = _assistant_row()
+        ahead = _run_row(run_id="run-ahead", status="running")
+        ahead.claimed_by = "worker-0"  # still executing, so a pre-emption parks behind it
+        ahead.lease_expires_at = datetime.now(UTC) + timedelta(minutes=5)
+        ahead.execution_params = {}
+        added: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Any) -> Any:
+                stmt_str = str(stmt).lower()
+                if "from assistant" in stmt_str:
+                    return assistant
+                if stmt_str.startswith("select thread.status"):
+                    return "busy"
+                if "from thread" in stmt_str:
+                    return thread
+                return None
+
+            async def scalars(self, stmt: Any = None) -> Any:
+                if "from runs" in str(stmt).lower():
+                    return DummyScalarResult([ahead])  # the gate's read of the thread's open runs
+                return await super().scalars(stmt)
+
+            def add(self, obj: Any) -> None:
+                added.append(obj)
+
+            async def execute(self, _stmt: Any) -> Any:
+                return MagicMock(rowcount=1)
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+        with (
+            patch("aegra_api.services.run_preparation.executor", MagicMock(submit=AsyncMock())),
+            patch("aegra_api.services.run_preparation.get_langgraph_service") as mock_service,
+            patch("aegra_api.services.run_preparation.get_default_durability", return_value=None),
+            patch("aegra_api.services.run_preparation.streaming_service") as mock_streaming,
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+            mock_service.return_value.list_graphs.return_value = ["test-graph"]
+            resp = client.post("/threads/test-thread-123/runs", json={"assistant_id": "test-assistant-123", **body})
+        assert resp.status_code == 200, resp.text
+        (run,) = [obj for obj in added if isinstance(obj, RunORM)]
+        assert run.status == "queued"
+        return run
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"command": {"update": {"k": "v"}}},
+            {"command": {"goto": "node"}},
+            {"input": {"m": 1}, "multitask_strategy": "interrupt"},
+            {"input": {"m": 1}, "multitask_strategy": "rollback"},
+        ],
+    )
+    def test_update_goto_and_preemption_replacements_are_flagged(self, body: dict[str, Any]) -> None:
+        assert self._park(body).execution_params[RUNS_ON_PAUSE_KEY] is True
+
+    def test_fresh_input_enqueued_is_not_flagged(self) -> None:
+        assert (
+            RUNS_ON_PAUSE_KEY not in self._park({"input": {"m": 1}, "multitask_strategy": "enqueue"}).execution_params
+        )
+
+
 class TestRunFieldContract:
     """Every SDK run field changes behavior, returns 422, or is a documented no-op (#503)."""
 
@@ -1179,6 +1762,12 @@ class TestRunFieldContract:
 
             def add(self, obj: Any) -> None:
                 added.append(obj)
+
+            async def scalars(self, stmt: Any = None) -> Any:
+                # The run path creates a missing thread with INSERT ... ON CONFLICT, not session.add.
+                if isinstance(stmt, Insert) and stmt.table.name == ThreadORM.__tablename__:
+                    added.append(ThreadORM(thread_id=stmt.compile().params["thread_id"]))
+                return await super().scalars(stmt)
 
             async def execute(self, _stmt: Any) -> Any:
                 return MagicMock(rowcount=1)

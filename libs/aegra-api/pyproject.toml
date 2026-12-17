@@ -1,6 +1,6 @@
 [project]
 name = "aegra-api"
-version = "0.13.3"
+version = "0.14.0"
 description = "Aegra core API - Self-hosted Agent Protocol server"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -61,6 +61,9 @@ dependencies = [
 
     # Cron expression parsing
     "croniter>=6.0.0",
+
+    # Protocol adapters (official MCP SDK; streamable HTTP)
+    "mcp>=1.30.0,<2.0.0",
 ]
 
 [project.urls]

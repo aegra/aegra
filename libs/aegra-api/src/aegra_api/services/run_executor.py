@@ -23,11 +23,14 @@ from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
+from aegra_api.services.thread_state_service import ThreadStateService, ThreadValues
 from aegra_api.services.webhook_delivery import finish_executing
 from aegra_api.settings import settings
 from aegra_api.utils.run_utils import map_command_to_langgraph
 
 logger = structlog.getLogger(__name__)
+
+_thread_state_service = ThreadStateService()
 
 _DEFAULT_STREAM_MODES = ["values"]
 
@@ -73,6 +76,7 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="interrupted",
                 output=final_output.data,
                 webhook_job=job,
+                thread_values=result.thread_values,
             )
         else:
             finalized = await finalize_run(
@@ -83,6 +87,7 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="idle",
                 output=final_output.data,
                 webhook_job=job,
+                thread_values=result.thread_values,
             )
 
     except asyncio.CancelledError:
@@ -105,6 +110,7 @@ async def execute_run(job: RunJob) -> None:
                 error=_TIMEOUT_ERROR,
                 error_type="TimeoutError",
                 webhook_job=job,
+                thread_values=result.thread_values,
             )
             if finalized:
                 await _best_effort_signal(
@@ -122,6 +128,7 @@ async def execute_run(job: RunJob) -> None:
                 thread_status="idle",
                 output={},
                 webhook_job=job,
+                thread_values=result.thread_values,
             )
             if finalized:
                 await _best_effort_signal(streaming_service.signal_run_cancelled, run_id)
@@ -139,6 +146,7 @@ async def execute_run(job: RunJob) -> None:
             error=str(exc),
             error_type=type(exc).__name__,
             webhook_job=job,
+            thread_values=result.thread_values,
         )
         if finalized:
             await _best_effort_signal(streaming_service.signal_run_error, run_id, safe_message, type(exc).__name__)
@@ -190,29 +198,20 @@ async def _best_effort_signal(fn: Any, *args: Any) -> None:
 class _GraphResult:
     """Accumulates output and interrupt state during graph streaming."""
 
-    __slots__ = ("data", "has_interrupt", "state")
+    __slots__ = ("data", "has_interrupt", "state", "thread_values")
 
     def __init__(self) -> None:
         self.data: Any = {}
         self.has_interrupt: bool = False
         # Graph state for the completion webhook; None until one is seen or read.
         self.state: dict[str, Any] | None = None
+        # Latest checkpoint for the thread cache; None leaves the cache as it was.
+        self.thread_values: ThreadValues | None = None
 
 
 def _is_state(data: Any) -> bool:
     # Interrupt notices are re-emitted as values events but carry no state.
     return isinstance(data, dict) and set(data) != {"__interrupt__"}
-
-
-async def _read_final_state(graph: Any, job: RunJob) -> dict[str, Any] | None:
-    """The thread's latest checkpointed values, whichever stream modes the client chose."""
-    try:
-        snapshot = await graph.aget_state(create_thread_config(job.identity.thread_id, job.user))
-    except Exception:
-        # Best effort: the webhook falls back to the values streamed so far.
-        logger.warning("Could not read the final state for the run webhook", run_id=job.identity.run_id, exc_info=True)
-        return None
-    return snapshot.values if snapshot is not None else None
 
 
 async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _GraphResult:
@@ -237,14 +236,20 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
         ) as graph,
         with_auth_ctx(job.user, job.user.permissions),  # type: ignore[arg-type]
     ):
-        if job.execution.event_streaming_v2:
-            await _stream_native_v2(job, graph, execution_input, run_config, result)
-        else:
-            await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
-        if job.behavior.webhook:
-            final_state = await _read_final_state(graph, job)
-            if final_state is not None:
-                result.state = final_state
+        try:
+            if job.execution.event_streaming_v2:
+                await _stream_native_v2(job, graph, execution_input, run_config, result)
+            else:
+                await _stream_legacy(job, graph, execution_input, run_config, stream_modes, result)
+        finally:
+            # Also after a failure or cancel, so the cache shows what the run checkpointed before it stopped.
+            # Thread config, not run_config: a run forked from an old checkpoint must read the newest one.
+            result.thread_values = await _thread_state_service.read_thread_values(
+                graph, create_thread_config(job.identity.thread_id, job.user), job.identity.thread_id
+            )
+        # The webhook reports checkpointed values whichever stream modes the client chose; else the streamed ones.
+        if job.behavior.webhook and result.thread_values is not None:
+            result.state = result.thread_values.values
 
     return result
 

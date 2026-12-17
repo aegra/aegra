@@ -30,7 +30,13 @@ class AssistantCreate(BaseModel):
     description: str | None = Field(None, description="Assistant description")
     config: dict[str, Any] | None = Field(default_factory=dict, description="Assistant configuration")
     context: dict[str, Any] | None = Field(default_factory=dict, description="Assistant context")
-    graph_id: str = Field(..., description="LangGraph graph ID from aegra.json")
+    graph_id: str | None = Field(
+        None,
+        description=(
+            "LangGraph graph ID from aegra.json or langgraph.json. Omit or null to use the "
+            "deployment's `default_graph_id`; a deployment without one answers 422."
+        ),
+    )
     metadata: dict[str, Any] | None = Field(
         default_factory=dict, description="Metadata to use for searching and filtering assistants."
     )

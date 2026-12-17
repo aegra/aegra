@@ -21,7 +21,9 @@ logger = structlog.get_logger(__name__)
 # Keep the keys literal: a bound parameter uses the extended protocol, which keeps
 # an xmin that setup()'s CREATE INDEX CONCURRENTLY would then wait on forever.
 _LANGGRAPH_SETUP_LOCK_SQL: LiteralString = (
-    "SELECT pg_try_advisory_xact_lock(44650, 2), set_config('idle_in_transaction_session_timeout', '0', true)"
+    "SELECT pg_try_advisory_xact_lock(44650, 2), set_config('idle_in_transaction_session_timeout', '0', true), "
+    # Postgres 17+ only; naming a setting the server does not know would fail.
+    "(SELECT set_config(name, '0', true) FROM pg_settings WHERE name = 'transaction_timeout')"
 )
 _LANGGRAPH_SETUP_LOCK_RETRY_SECONDS: float = 0.1
 
@@ -130,6 +132,10 @@ class DatabaseManager:
         index_config = store_config.get("index") if store_config else None
 
         self._store = AsyncPostgresStore(conn=self.lg_pool, index=index_config)
+
+        # The pool retries while the database is briefly away; the lock's own connection does not.
+        async with self.lg_pool.connection():
+            pass
 
         async with _langgraph_setup_lock():
             await self._checkpointer.setup()  # Ensure tables exist

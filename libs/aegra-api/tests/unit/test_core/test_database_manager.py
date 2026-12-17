@@ -58,6 +58,7 @@ class TestDatabaseManager:
 
             # 2. Setup LangGraph Connection Pool Mock
             mock_pool_instance = AsyncMock()
+            mock_pool_instance.connection = MagicMock()
             mock_pool_cls.return_value = mock_pool_instance
             # Mock the static/class method check_connection
             mock_pool_cls.check_connection = MagicMock()
@@ -253,6 +254,7 @@ class TestDatabaseManager:
         self, db_manager: DatabaseManager, mock_db_deps: dict[str, Any]
     ) -> None:
         events: list[str] = []
+        mock_db_deps["pool_instance"].connection.side_effect = lambda: events.append("pool ready") or MagicMock()
         mock_db_deps["lock_conn"].execute.side_effect = lambda *_: _record(events, "lock", mock_db_deps["lock_cursor"])
         mock_db_deps["saver_instance"].setup.side_effect = lambda: _record(events, "checkpointer")
         mock_db_deps["store_instance"].setup.side_effect = lambda: _record(events, "store")
@@ -260,7 +262,7 @@ class TestDatabaseManager:
 
         await db_manager.initialize()
 
-        assert events == ["lock", "checkpointer", "store", "release"]
+        assert events == ["pool ready", "lock", "checkpointer", "store", "release"]
 
     @pytest.mark.asyncio
     async def test_setup_lock_uses_the_libpq_url_without_prepared_statements(
@@ -290,6 +292,7 @@ class TestDatabaseManager:
         mock_db_deps["lock_conn"].set_isolation_level.assert_awaited_once_with(IsolationLevel.READ_COMMITTED)
         (query,) = mock_db_deps["lock_conn"].execute.await_args.args
         assert "set_config('idle_in_transaction_session_timeout', '0', true)" in query
+        assert "FROM pg_settings WHERE name = 'transaction_timeout'" in query
 
     @pytest.mark.asyncio
     async def test_waits_for_the_lock_without_keeping_a_transaction_open(

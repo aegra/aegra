@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import structlog
 from redis import ConnectionError as RedisConnectionError
 from redis import TimeoutError as RedisTimeoutError
 
@@ -356,6 +357,7 @@ class TestRestoreTraceContext:
 
     def teardown_method(self) -> None:
         _run_trace_id.set(None)
+        structlog.contextvars.clear_contextvars()
 
     def test_sets_structlog_context_vars(self) -> None:
         job = _make_run_job()
@@ -372,6 +374,21 @@ class TestRestoreTraceContext:
         assert call_kwargs["user_id"] == "test-user"
         assert call_kwargs["session_id"] == "11111111-2222-3333-4444-555555555555"
         assert call_kwargs["trace_name"] == "test-graph"
+
+    def test_run_logs_carry_the_assistant_id(self) -> None:
+        job = RunJob(
+            identity=RunIdentity(
+                run_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                thread_id="11111111-2222-3333-4444-555555555555",
+                graph_id="test-graph",
+                assistant_id="assistant-1",
+            ),
+            user=User(identity="test-user"),
+        )
+
+        _restore_trace_context(job.identity.run_id, job, {})
+
+        assert structlog.contextvars.get_contextvars()["assistant_id"] == "assistant-1"
 
     def test_clears_previous_context_before_setting_new(self) -> None:
         job = _make_run_job()

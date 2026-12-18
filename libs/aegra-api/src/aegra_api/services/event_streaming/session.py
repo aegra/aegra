@@ -121,14 +121,12 @@ class ThreadEventSession:
         runs = await self._list_run_ids()
         if not self._primed_replay_window:
             self._primed_replay_window = True
-            # A new connection starts at the current turn: runs that had
-            # already finished when it opened are history the client has
-            # seen. Its latest run is still replayed even when terminal so a
-            # reconnect just after a run ends receives that run's terminal
-            # lifecycle event.
-            for run_id, status, _ in runs[:-1]:
-                if status in _TERMINAL_RUN_STATUSES:
-                    self._drained.add(run_id)
+            # Old finished runs are skipped on fresh streams; a `since` resume
+            # replays them to keep the existing seq numbering stable.
+            if self._since is None:
+                for run_id, status, _ in runs[:-1]:
+                    if status in _TERMINAL_RUN_STATUSES:
+                        self._drained.add(run_id)
         return [row for row in runs if row[0] not in self._drained]
 
     async def _drain_run(

@@ -658,6 +658,35 @@ class TestInitialReplayWindow:
         )
         assert [e["params"]["data"] for e in events if e["method"] == "values"] == [{"step": 1}]
 
+    async def test_since_resume_keeps_sequence_numbers_when_older_run_is_skippable(
+        self, manager: BrokerManager
+    ) -> None:
+        await _seed(
+            manager,
+            "run-1",
+            [("values", _protocol_event("values", {"step": 1})), ("end", {"status": "success"})],
+        )
+        await _seed(
+            manager,
+            "run-2",
+            [("values", _protocol_event("values", {"step": 2})), ("end", {"status": "success"})],
+        )
+        # A fresh connection on both runs would number run-2 starting at 1,
+        # dropping all of its events when resuming from seq 4.
+        events = await _collect(
+            _make_session(
+                "t1",
+                channels={"values", "lifecycle"},
+                run_ids=("run-1", "run-2"),
+                statuses={"run-1": "success", "run-2": "success"},
+                since=4,
+            )
+        )
+        assert [(e["seq"], e["method"], e["params"]["data"]) for e in events] == [
+            (5, "values", {"step": 2}),
+            (6, "lifecycle", {"event": "completed"}),
+        ]
+
     async def test_replays_latest_terminal_run_after_reconnect(self, manager: BrokerManager) -> None:
         for run_id, step in (("run-1", 1), ("run-2", 2)):
             await _seed(

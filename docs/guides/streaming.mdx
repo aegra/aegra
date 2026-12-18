@@ -354,6 +354,8 @@ Params outside the documented set are logged at warning level with their key nam
 
 The SSE filter is a POST body listing the channels you want — no run id. Pass `since` (the last `seq` you saw) to resume after a dropped connection.
 
+Each new connection replays the thread's non-terminal runs plus its most recent run: reconnecting just after a run finishes still delivers that run's terminal event, while older finished runs are skipped. Supplying `since` replays the older runs as well so the resumed events keep their original `seq` numbering.
+
 ```bash
 curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \
   -H "Content-Type: application/json" \

@@ -224,7 +224,7 @@ class ThreadStream:
         if run.status in _TERMINAL_RUN_STATUSES:
             if joined_live:
                 return None  # finished before the client joined; the thread state has it
-            if self._ended_before_cursor(run, margin=_CLOCK_SKEW):
+            if self._ended_before_cursor(run):
                 return None  # its events are all older than the cursor
         try:
             return await self._send_history(run, initial=initial, joined_live=joined_live)
@@ -232,11 +232,11 @@ class ThreadStream:
             logger.exception("thread stream history failed", thread_id=self._thread_id, run_id=run.run_id)
             return None
 
-    def _ended_before_cursor(self, run: ThreadStreamRun, *, margin: timedelta = timedelta(0)) -> bool:
-        """Whether a finished run ended before the cursor; the ending instance's clock may be behind by ``margin``."""
+    def _ended_before_cursor(self, run: ThreadStreamRun) -> bool:
+        """Whether a finished run ended before the cursor, even if the ending instance's clock was behind."""
         if self._cursor is None or run.updated_at is None:
             return False
-        ended = _micros(run.updated_at + margin)
+        ended = _micros(run.updated_at + _CLOCK_SKEW)
         return ended is not None and ended <= self._cursor
 
     def _start(self, key: str, follower: Awaitable[None]) -> None:
@@ -299,7 +299,8 @@ class ThreadStream:
             if terminal and made_here:
                 broker_manager.remove_broker(run_id)
         if initial and terminal and not stored:
-            if run_id != self._read_to_its_end and not self._ended_before_cursor(run):
+            # Discovery let it through, so it may have ended after the cursor: only its run_done proves otherwise.
+            if run_id != self._read_to_its_end:
                 self._report_gap()
             return None
 

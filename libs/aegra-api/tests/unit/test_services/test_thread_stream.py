@@ -282,6 +282,14 @@ class TestJoining:
         assert frames[0]["data"] == {"messages": ["hi"]}
         assert frames[1]["data"] == {"status": "run_done", "run_id": "run-1"}
 
+    async def test_expired_run_finished_by_an_instance_with_a_slower_clock_is_a_gap(
+        self, manager: BrokerManager
+    ) -> None:
+        runs = _Runs(("run-1", "success", _T0, _T0 - timedelta(seconds=2)))
+        frames = await _take(_stream(runs, ["run_modes"], cursor=_BASE0 + 16), 1)
+
+        assert frames == [{"event": "gap", "data": {"reason": "expired"}}]
+
     async def test_expired_run_before_cursor_is_not_a_gap(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(("run-1", "success", _T0)), ["lifecycle"], cursor=_BASE0 + 1))
         try:

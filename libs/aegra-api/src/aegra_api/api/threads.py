@@ -704,7 +704,8 @@ async def update_thread_state(
                 thread_values = await thread_state_service.read_thread_values(graph, latest_config, thread_id)
                 if thread_values is not None:
                     await store_thread_values(thread_id, thread_values, user_id=user.identity)
-                # After the store, so a client that reads the thread on this event gets the new values.
+                # After the store, so a client that reads the thread on this event gets the new values
+                # unless the store failed; the event itself carries them either way.
                 await _publish_thread_state(graph, latest_config, thread_id, user)
 
                 return ThreadStateUpdateResponse(checkpoint=checkpoint_info)

@@ -71,6 +71,7 @@ class ThreadEventSession:
         self._idle_grace = idle_grace_seconds
         self._seq = 0
         self._drained: set[str] = set()
+        self._primed_replay_window = False
         # One input.requested per interrupt per session — the same interrupt can
         # surface via updates (__interrupt__ node) AND the next values snapshot.
         self._sent_interrupts: set[str] = set()
@@ -117,7 +118,16 @@ class ThreadEventSession:
             await asyncio.sleep(_POLL_INTERVAL_SECONDS)
 
     async def _fresh_runs(self) -> list[tuple[str, str | None, str | None]]:
-        return [row for row in await self._list_run_ids() if row[0] not in self._drained]
+        runs = await self._list_run_ids()
+        if not self._primed_replay_window:
+            self._primed_replay_window = True
+            # Old finished runs are skipped on fresh streams; a `since` resume
+            # replays them to keep the existing seq numbering stable.
+            if self._since is None:
+                for run_id, status, _ in runs[:-1]:
+                    if status in _TERMINAL_RUN_STATUSES:
+                        self._drained.add(run_id)
+        return [row for row in runs if row[0] not in self._drained]
 
     async def _drain_run(
         self, run_id: str, run_status: str | None, graph_name: str | None

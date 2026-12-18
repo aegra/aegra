@@ -400,12 +400,22 @@ class TestResumeAcrossRuns:
                 ],
             )
 
+        calls = 0
+
+        async def lister() -> list[tuple[str, str | None, str | None]]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return [("run-a", "interrupted", None)]
+            # run-b starts on the same live stream only after run-a drained.
+            return [("run-a", "interrupted", None), ("run-b", "interrupted", None)]
+
         events = await _collect(
-            _make_session(
+            ThreadEventSession(
                 "t1",
                 channels={"input", "values", "lifecycle"},
-                run_ids=("run-a", "run-b"),
-                statuses={"run-a": "interrupted", "run-b": "interrupted"},
+                list_run_ids=lister,
+                idle_grace_seconds=0.0,
             )
         )
 
@@ -602,15 +612,38 @@ class TestUpdatesInterruptHandling:
         assert input_events[0]["params"]["data"]["interrupt_id"] == "int-3"
 
 
-class TestExpiredBrokerBackstop:
-    """A historical run whose broker events expired must not wedge the stream:
-    the persisted run status drains it instead of tailing an empty broker forever."""
+class TestInitialReplayWindow:
+    """A new connection replays the current turn, not the thread's old history."""
 
-    async def test_terminal_run_with_empty_broker_drains_silently(self, manager: BrokerManager) -> None:
-        # run-old: success in DB, broker events long gone (empty recreated broker).
-        # run-new: live events. Without the status backstop, run-old wedges forever.
+    async def test_skips_older_terminal_runs_when_a_newer_run_is_active(self, manager: BrokerManager) -> None:
+        for run_id, step in (("run-1", 1), ("run-2", 2)):
+            await _seed(
+                manager,
+                run_id,
+                [("values", _protocol_event("values", {"step": step})), ("end", {"status": "success"})],
+            )
         await _seed(
-            manager, "run-new", [("values", _protocol_event("values", {"a": 1})), ("end", {"status": "success"})]
+            manager,
+            "run-3",
+            [("values", _protocol_event("values", {"step": 3})), ("end", {"status": "success"})],
+        )
+        events = await _collect(
+            _make_session(
+                "t1",
+                channels={"values", "lifecycle"},
+                run_ids=("run-1", "run-2", "run-3"),
+                statuses={"run-1": "success", "run-2": "success", "run-3": "running"},
+            )
+        )
+        assert [e["params"]["data"] for e in events if e["method"] == "values"] == [{"step": 3}]
+        assert all(not e["event_id"].startswith(("run-1", "run-2")) for e in events)
+        assert [e["seq"] for e in events] == list(range(1, len(events) + 1))
+
+    async def test_skips_expired_older_terminal_run_without_wedging(self, manager: BrokerManager) -> None:
+        await _seed(
+            manager,
+            "run-new",
+            [("values", _protocol_event("values", {"step": 1})), ("end", {"status": "success"})],
         )
         events = await asyncio.wait_for(
             _collect(
@@ -623,7 +656,79 @@ class TestExpiredBrokerBackstop:
             ),
             timeout=2.0,
         )
-        assert [e["method"] for e in events] == ["lifecycle", "values", "lifecycle"]
+        assert [e["params"]["data"] for e in events if e["method"] == "values"] == [{"step": 1}]
+
+    async def test_since_resume_keeps_sequence_numbers_when_older_run_is_skippable(
+        self, manager: BrokerManager
+    ) -> None:
+        await _seed(
+            manager,
+            "run-1",
+            [("values", _protocol_event("values", {"step": 1})), ("end", {"status": "success"})],
+        )
+        await _seed(
+            manager,
+            "run-2",
+            [("values", _protocol_event("values", {"step": 2})), ("end", {"status": "success"})],
+        )
+        # A fresh connection on both runs would number run-2 starting at 1,
+        # dropping all of its events when resuming from seq 4.
+        events = await _collect(
+            _make_session(
+                "t1",
+                channels={"values", "lifecycle"},
+                run_ids=("run-1", "run-2"),
+                statuses={"run-1": "success", "run-2": "success"},
+                since=4,
+            )
+        )
+        assert [(e["seq"], e["method"], e["params"]["data"]) for e in events] == [
+            (5, "values", {"step": 2}),
+            (6, "lifecycle", {"event": "completed"}),
+        ]
+
+    async def test_replays_latest_terminal_run_after_reconnect(self, manager: BrokerManager) -> None:
+        for run_id, step in (("run-1", 1), ("run-2", 2)):
+            await _seed(
+                manager,
+                run_id,
+                [("values", _protocol_event("values", {"step": step})), ("end", {"status": "success"})],
+            )
+        events = await _collect(
+            _make_session(
+                "t1",
+                channels={"values", "lifecycle"},
+                run_ids=("run-1", "run-2"),
+                statuses={"run-1": "success", "run-2": "success"},
+            )
+        )
+        assert [e["params"]["data"] for e in events if e["method"] == "values"] == [{"step": 2}]
+        assert all(not e["event_id"].startswith("run-1") for e in events)
+        assert [e["params"]["data"] for e in events if e["method"] == "lifecycle"] == [
+            {"event": "running"},
+            {"event": "completed"},
+        ]
+
+
+class TestExpiredBrokerBackstop:
+    """A historical run whose broker events expired must not wedge the stream:
+    the persisted run status drains it instead of tailing an empty broker forever."""
+
+    async def test_terminal_run_with_empty_broker_drains_silently(self, manager: BrokerManager) -> None:
+        # run-old: success in DB, broker events long gone (empty recreated broker).
+        # Without the status backstop, selecting this latest run would tail an empty broker forever.
+        events = await asyncio.wait_for(
+            _collect(
+                _make_session(
+                    "t1",
+                    channels={"values", "lifecycle"},
+                    run_ids=("run-old",),
+                    statuses={"run-old": "success"},
+                )
+            ),
+            timeout=2.0,
+        )
+        assert events == []
 
     async def test_terminal_run_with_lost_end_frame_gets_synthesized_terminal(self, manager: BrokerManager) -> None:
         # Events survived but the end frame was lost — client still needs closure.

@@ -329,6 +329,18 @@ class TestLangGraphAuthBackend:
             await backend.authenticate(mock_conn)
 
     @pytest.mark.asyncio
+    async def test_authenticate_rejects_the_reserved_system_identity(self) -> None:
+        mock_auth_instance = Mock()
+        mock_auth_instance._authenticate_handler = AsyncMock(return_value={"identity": "system"})
+        backend = LangGraphAuthBackend()
+        backend.auth_instance = mock_auth_instance
+        mock_conn = Mock(spec=HTTPConnection)
+        mock_conn.headers = {"authorization": b"Bearer token123"}
+
+        with pytest.raises(AuthenticationError, match="Identity 'system' is reserved"):
+            await backend.authenticate(mock_conn)
+
+    @pytest.mark.asyncio
     async def test_authenticate_http_exception(self):
         """Test authentication with HTTP exception"""
         mock_auth_instance = Mock()

@@ -1,6 +1,7 @@
 """Tests for ThreadEventSession: native-event forwarding, seq, filter, since, HITL, lifecycle."""
 
 import asyncio
+import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -12,6 +13,7 @@ from aegra_api.services.event_streaming.session import (
     ThreadEventSession,
     validate_channels,
 )
+from aegra_api.services.redis_broker import _deserialize_payload, _serialize_payload
 
 
 @pytest.fixture
@@ -124,6 +126,41 @@ class TestForwarding:
         )
         events = await _collect(_make_session("t1", channels={"tools"}, run_ids=("run-1",)))
         assert events[0]["params"]["data"] == {"event": "tool-started", "tool_call_id": "c1"}
+
+    async def test_message_node_and_run_id_reach_the_wire(self, manager: BrokerManager) -> None:
+        start = {"event": "message-start", "role": "ai", "id": "m1", "run_id": "llm-1"}
+        await _seed(
+            manager,
+            "run-1",
+            [("messages", _protocol_event("messages", start, node="model")), ("end", {"status": "success"})],
+        )
+        events = await _collect(_make_session("t1", channels={"messages"}, run_ids=("run-1",)))
+        assert events[0]["params"]["node"] == "model"
+        assert events[0]["params"]["data"] == start
+
+    async def test_node_key_omitted_when_source_has_none(self, manager: BrokerManager) -> None:
+        await _seed(manager, "run-1", [_msg_event("message-start", role="ai", id="m1"), ("end", {"status": "success"})])
+        events = await _collect(_make_session("t1", channels={"messages", "lifecycle"}, run_ids=("run-1",)))
+        assert all("node" not in e["params"] for e in events)
+
+    async def test_message_node_and_run_id_survive_redis_replay_on_reconnect(self, manager: BrokerManager) -> None:
+        """A reconnect replays the broker; the Redis JSON round trip must keep both fields."""
+        delta = {"event": "content-block-delta", "index": 0, "delta": {"type": "text-delta", "text": "hi"}}
+        raw_events: list[tuple[str, Any]] = [
+            (
+                "messages",
+                _protocol_event("messages", {"event": "message-start", "id": "m1", "run_id": "llm-1"}, node="model"),
+            ),
+            ("messages", _protocol_event("messages", {**delta, "run_id": "llm-1"}, node="model")),
+            ("end", {"status": "success"}),
+        ]
+        await _seed(manager, "run-1", [_deserialize_payload(json.loads(_serialize_payload(raw))) for raw in raw_events])
+
+        events = await _collect(_make_session("t1", channels={"messages"}, run_ids=("run-1",), since=2))
+
+        assert [e["seq"] for e in events] == [3]
+        assert events[0]["params"]["node"] == "model"
+        assert events[0]["params"]["data"] == {**delta, "run_id": "llm-1"}
 
     async def test_raw_v3_updates_normalized_to_node_values(self, manager: BrokerManager) -> None:
         """v3 emits updates as raw {node: values}; the wire form is {node, values}."""

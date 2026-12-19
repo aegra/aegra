@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 import pytest
@@ -92,6 +93,47 @@ class TestStreamNativeV3Events:
         # messages: tuple unwrapped so params.data is the event dict
         assert out[1][0] == "messages"
         assert out[1][1]["params"]["data"] == {"event": "message-start", "id": "m1"}
+
+    async def test_message_metadata_sets_data_run_id_and_params_node(self) -> None:
+        """The SDK keys messages by node and run_id, so both must leave the producer."""
+        start = {"event": "message-start", "role": "ai", "id": "m1"}
+        graph = _FakeGraph([_event("messages", [start, {"run_id": "r-1", "langgraph_node": "model", "other": 1}])])
+
+        out = [pair async for pair in stream_native_v3_events(graph=graph, input_data={}, config={})]
+
+        params = out[0][1]["params"]
+        assert params["data"] == {**start, "run_id": "r-1"}
+        assert params["node"] == "model"
+        assert params["namespace"] == []
+
+    async def test_non_string_run_id_is_stringified(self) -> None:
+        run_id = uuid.uuid4()
+        graph = _FakeGraph([_event("messages", [{"event": "message-finish"}, {"run_id": run_id}])])
+
+        out = [pair async for pair in stream_native_v3_events(graph=graph, input_data={}, config={})]
+
+        assert out[0][1]["params"]["data"] == {"event": "message-finish", "run_id": str(run_id)}
+        assert "node" not in out[0][1]["params"]
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            [{"event": "message-start", "id": "m1"}, {}],
+            [{"event": "message-start", "id": "m1"}, None],
+            [{"event": "message-start", "id": "m1"}, "not-a-mapping"],
+            [{"event": "message-start", "id": "m1"}, {"run_id": None, "langgraph_node": ""}],
+            [{"event": "message-start", "id": "m1"}, {"langgraph_node": 7}],
+            {"event": "message-start", "id": "m1"},
+        ],
+    )
+    async def test_missing_or_malformed_metadata_keeps_the_plain_shape(self, data: Any) -> None:
+        graph = _FakeGraph([_event("messages", data)])
+
+        out = [pair async for pair in stream_native_v3_events(graph=graph, input_data={}, config={})]
+
+        params = out[0][1]["params"]
+        assert params["data"] == {"event": "message-start", "id": "m1"}
+        assert "node" not in params
 
     async def test_skips_non_event_dicts(self) -> None:
         graph = _FakeGraph([{"not": "an event"}, _event("values", {"a": 1})])

@@ -70,6 +70,7 @@ def run_create_from_payload(assistant_id: str, payload: Mapping[str, Any]) -> Ru
         multitask_strategy=payload.get("multitask_strategy"),
         durability=payload.get("durability"),
         checkpoint_during=payload.get("checkpoint_during"),
+        stream_resumable=payload.get("stream_resumable"),
         webhook=payload.get("webhook"),
         # Cron metadata_dict is stored on the cron record for search/filter, not
         # forwarded onto fired runs. Re-wire here if run-level tagging is needed.
@@ -228,16 +229,11 @@ class CronScheduler:
             if should_delete_thread:
                 await CronScheduler._cleanup_failed_stateless_thread(thread_id, cron)
 
-        if run_created:
-            # Delegate advance/disable to CronService so the rule lives in one place.
-            await CronService(session).advance_next_run(cron)
-        else:
-            # Run setup failed: release the claim so the next tick retries,
-            # but leave next_run_date unchanged.
-            await session.execute(
-                update(CronORM).where(CronORM.cron_id == cron.cron_id).values(claimed_until=None, updated_at=now)
-            )
-            await session.commit()
+        if not run_created:
+            await session.rollback()
+        # Advance on failure too: a cron left due sorts first in every batch and starves all other crons.
+        # When the database itself is down this write fails as well, so the claim expires and a later tick retries.
+        await CronService(session).advance_next_run(cron)
 
     @staticmethod
     async def _cleanup_failed_stateless_thread(thread_id: str, cron: CronORM) -> None:

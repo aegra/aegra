@@ -7,17 +7,18 @@ resume-command validation, and config/context merging logic.
 import asyncio
 from datetime import UTC, datetime
 from functools import cache
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import structlog
 from asgi_correlation_id import correlation_id
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import ColumnElement, case, func, literal_column, or_, select, update
+from sqlalchemy import ColumnElement, CursorResult, case, func, literal_column, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.config import load_checkpointer_config
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible, scalar_in_session
@@ -26,9 +27,11 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models import Run, RunCreate, User
+from aegra_api.models.errors import DetailedHTTPException
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
+from aegra_api.services.graph_factory import ContextValidationError, restrict_to_declared_context, validate_context
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_status import set_thread_status
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
@@ -102,7 +105,7 @@ def _resolve_content_text(content: Any) -> str:
     return ""
 
 
-def _extract_thread_name(input_data: dict[str, Any]) -> str:
+def _extract_thread_name(input_data: Any) -> str:
     """Derive a thread name from the first human message in the run input.
 
     Supports the common ``{"messages": [{"role": "human", "content": "..."}]}``
@@ -110,6 +113,8 @@ def _extract_thread_name(input_data: dict[str, Any]) -> str:
     Also handles list-of-blocks content from OpenAI-compatible APIs.
     Returns an empty string when no suitable message is found.
     """
+    if not isinstance(input_data, dict):
+        return ""
     messages = input_data.get("messages")
     if not isinstance(messages, list) or not messages:
         return ""
@@ -145,8 +150,8 @@ async def update_thread_metadata(
     assistant_id: str,
     graph_id: str,
     *,
-    user_id: str | None = None,
-    input_data: dict[str, Any] | None = None,
+    user_id: str,
+    input_data: Any = None,
 ) -> None:
     """Update thread metadata with assistant and graph information.
 
@@ -159,14 +164,13 @@ async def update_thread_metadata(
     # database, so a PATCH /threads/{id} racing this run cannot drop the keys
     # written here (or have its own dropped).
     thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
+    # Another user can create this id after the route's ownership check; the run must not land on it.
+    if thread is not None and thread.user_id != user_id:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-    thread_name = _extract_thread_name(input_data or {})
+    thread_name = _extract_thread_name(input_data)
 
     if not thread:
-        # Auto-create thread if it doesn't exist
-        if not user_id:
-            raise HTTPException(400, "Cannot auto-create thread: user_id is required")
-
         metadata = {
             "owner": user_id,
             "assistant_id": str(assistant_id),
@@ -199,15 +203,42 @@ async def update_thread_metadata(
             )
         )
 
-    await session.execute(
-        update(ThreadORM)
-        .where(ThreadORM.thread_id == thread_id)
-        .values(
-            metadata_json=jsonb_shallow_merge(ThreadORM.metadata_json, *patches),
-            updated_at=datetime.now(UTC),
-        )
-        .execution_options(synchronize_session=False)
+    result = cast(
+        CursorResult,
+        await session.execute(
+            update(ThreadORM)
+            .where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user_id)
+            .values(
+                metadata_json=jsonb_shallow_merge(ThreadORM.metadata_json, *patches),
+                updated_at=datetime.now(UTC),
+            )
+            .execution_options(synchronize_session=False)
+        ),
     )
+    # The thread was deleted (and maybe recreated by another user) since the read above.
+    if result.rowcount == 0:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+
+
+def _format_context_errors(graph_id: str, errors: list[dict[str, Any]]) -> str:
+    """One-line 422 message naming each field that failed validation."""
+    parts = [f"{'.'.join(str(p) for p in entry['loc'])}: {entry['msg']}" for entry in errors]
+    return f"Invalid context for graph '{graph_id}': " + "; ".join(parts)
+
+
+def _validate_context_against_graph(context: dict[str, Any], graph_id: str) -> None:
+    """Reject a context that is not the graph's declared ``ServerRuntime[T]`` type.
+
+    Runs before anything is persisted or enqueued, so it fails as a 422 rather than as a failed run.
+    """
+    try:
+        validate_context(context, graph_id)
+    except ContextValidationError as exc:
+        raise DetailedHTTPException(
+            422,
+            detail=_format_context_errors(graph_id, exc.errors),
+            details={"errors": exc.errors},
+        ) from exc
 
 
 def _resolve_checkpoint(request: RunCreate) -> dict[str, Any] | None:
@@ -296,7 +327,7 @@ async def _authorize_assistant_read(user: User, assistant_id: str, *, session: A
     resolved_id = resolve_assistant_id(str(assistant_id), get_langgraph_service().list_graphs())
     stmt = select(AssistantORM.assistant_id).where(
         AssistantORM.assistant_id == resolved_id,
-        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == "system"),
+        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
         auth_filter,
     )
     if await scalar_in_session(stmt, session) is None:
@@ -347,24 +378,29 @@ async def _prepare_run(
     if not isinstance(configurable, dict):
         raise HTTPException(status_code=422, detail="`config.configurable` must be a mapping")
 
-    if not context:
+    context_from_configurable = not context
+    if context_from_configurable:
         context = configurable.copy()
 
     assistant_stmt = select(AssistantORM).where(
         AssistantORM.assistant_id == resolved_assistant_id,
-        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == "system"),
+        or_(AssistantORM.user_id == user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
     )
     assistant = await session.scalar(assistant_stmt)
     if not assistant:
         raise HTTPException(404, f"Assistant '{request.assistant_id}' not found")
 
     config = _merge_jsonb(assistant.config, config)
+    if context_from_configurable:
+        context = restrict_to_declared_context(context, assistant.graph_id)
     context = _merge_jsonb(assistant.context, context)
 
     # Validate the assistant's graph exists
     available_graphs = langgraph_service.list_graphs()
     if assistant.graph_id not in available_graphs:
         raise HTTPException(404, f"Graph '{assistant.graph_id}' not found for assistant")
+
+    _validate_context_against_graph(context, assistant.graph_id)
 
     # Mark thread as busy and update metadata
     await update_thread_metadata(

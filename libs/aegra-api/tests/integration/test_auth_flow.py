@@ -374,3 +374,32 @@ class TestBrokenAuthModule:
 
         assert response.status_code == 500
         assert "anonymous" not in response.text
+
+
+class TestReservedIdentity:
+    """`system` owns the assistants built from aegra.json, so no caller may authenticate as it."""
+
+    def test_request_authenticated_as_system_is_rejected(self) -> None:
+        import sys
+
+        fixtures_path = Path(__file__).parent.parent / "fixtures"
+        if str(fixtures_path) not in sys.path:
+            sys.path.insert(0, str(fixtures_path))
+        from mock_jwt_auth import auth
+
+        backend = LangGraphAuthBackend()
+        backend.auth_instance = auth
+        app = FastAPI()
+
+        @app.get("/whoami")
+        async def whoami(user: Annotated[User, Depends(require_auth)]) -> dict[str, str]:
+            return {"identity": user.identity}
+
+        with patch("aegra_api.core.auth_deps.get_auth_backend", return_value=backend):
+            client = TestClient(app)
+            system = client.get("/whoami", headers={"Authorization": "Bearer mock-jwt-system-user-team1"})
+            alice = client.get("/whoami", headers={"Authorization": "Bearer mock-jwt-alice-user-team1"})
+
+        assert system.status_code == 401
+        assert "reserved" in system.text
+        assert alice.json() == {"identity": "alice"}

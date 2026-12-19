@@ -12,10 +12,13 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select, text
+from fastapi import HTTPException
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from aegra_api.api import threads as threads_module
 from aegra_api.api.threads import update_thread
+from aegra_api.core.auth_handlers import AuthContextWrapper
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import ThreadUpdate, User
 from aegra_api.services.run_preparation import update_thread_metadata
@@ -102,6 +105,80 @@ async def _create_thread(sessions: SessionFactory, metadata: dict[str, Any]) -> 
 async def _read_metadata(sessions: SessionFactory, thread_id: str) -> Any:
     async with sessions() as session:
         return await session.scalar(select(ThreadORM.metadata_json).where(ThreadORM.thread_id == thread_id))
+
+
+@pytest.mark.asyncio
+async def test_run_preparation_refuses_another_users_thread(sessions: SessionFactory) -> None:
+    """A thread created by another user after the route's ownership check must not take the run."""
+    thread_id = await _create_thread(sessions, {"graph_id": "victim-graph"})
+
+    async with sessions() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await update_thread_metadata(session, thread_id, assistant_id="a", graph_id="g", user_id="attacker")
+        await session.commit()
+
+    assert exc_info.value.status_code == 404
+    assert (await _read_metadata(sessions, thread_id)) == {"graph_id": "victim-graph"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("filters", [{"locked": False}, {"metadata": {"locked": False}}])
+async def test_patch_applies_auth_filter_and_preserves_handler_metadata(
+    sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch, filters: dict[str, Any]
+) -> None:
+    async def authorize(ctx: AuthContextWrapper | None, value: dict[str, Any]) -> dict[str, Any]:
+        value["metadata"]["stamped"] = True
+        return filters
+
+    monkeypatch.setattr(threads_module, "handle_event", authorize)
+    locked = await _create_thread(sessions, {"locked": True, "name": "original"})
+    unlocked = await _create_thread(sessions, {"locked": False})
+
+    async with sessions() as session:
+        with pytest.raises(HTTPException) as exc_info:
+            await update_thread(locked, ThreadUpdate(metadata={"name": "new"}), user=_user(), session=session)
+    assert exc_info.value.status_code == 404
+    assert await _read_metadata(sessions, locked) == {"locked": True, "name": "original"}
+
+    async with sessions() as session:
+        result = await update_thread(unlocked, ThreadUpdate(metadata={"locked": True}), user=_user(), session=session)
+    assert result.metadata == {"locked": True, "stamped": True}
+    assert await _read_metadata(sessions, unlocked) == result.metadata
+
+
+@pytest.mark.asyncio
+async def test_patch_returns_404_when_thread_stops_matching_before_write(
+    sessions: SessionFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def authorize(ctx: AuthContextWrapper | None, value: dict[str, Any]) -> dict[str, Any]:
+        return {"locked": False}
+
+    monkeypatch.setattr(threads_module, "handle_event", authorize)
+    thread_id = await _create_thread(sessions, {"locked": False})
+    read_done = asyncio.Event()
+    resume = asyncio.Event()
+
+    async with sessions() as client, sessions() as writer, asyncio.TaskGroup() as tasks:
+
+        async def patch_thread() -> None:
+            with pytest.raises(HTTPException) as exc_info:
+                await update_thread(
+                    thread_id,
+                    ThreadUpdate(metadata={"name": "new"}),
+                    user=_user(),
+                    session=PausedBeforeWrite(client, read_done, resume),
+                )
+            assert exc_info.value.status_code == 404
+
+        tasks.create_task(patch_thread())
+        await asyncio.wait_for(read_done.wait(), timeout=_WAIT_TIMEOUT)
+        await writer.execute(
+            update(ThreadORM).where(ThreadORM.thread_id == thread_id).values(metadata_json={"locked": True})
+        )
+        await writer.commit()
+        resume.set()
+
+    assert await _read_metadata(sessions, thread_id) == {"locked": True}
 
 
 @pytest.mark.asyncio
@@ -224,6 +301,7 @@ async def test_run_preparation_names_only_an_unnamed_thread(sessions: SessionFac
             thread_id,
             assistant_id="asst-1",
             graph_id="agent",
+            user_id=_USER_ID,
             input_data={"messages": [{"role": "human", "content": "First question"}]},
         )
         await session.commit()
@@ -236,6 +314,7 @@ async def test_run_preparation_names_only_an_unnamed_thread(sessions: SessionFac
             thread_id,
             assistant_id="asst-2",
             graph_id="other",
+            user_id=_USER_ID,
             input_data={"messages": [{"role": "human", "content": "Second question"}]},
         )
         await session.commit()

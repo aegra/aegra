@@ -55,6 +55,17 @@ jobs:
       - name: Install workspace dependencies
         run: uv sync --all-packages
 
+      - name: Check the base install without MCP
+        run: |
+          uv run --isolated --frozen --no-dev --package aegra-api python - <<'PY'
+          from importlib.util import find_spec
+
+          assert find_spec("mcp") is None
+          from aegra_api.main import app
+
+          assert not app.state.aegra_mcp_enabled
+          PY
+
       - name: Type check with ty
         run: uv run ty check libs/aegra-api/src/ libs/aegra-cli/src/
         continue-on-error: true

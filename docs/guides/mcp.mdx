@@ -9,7 +9,11 @@ Each tool is one **assistant** the caller can see — the same set `POST /assist
 
 ## Quick Start
 
-MCP is **enabled by default**. Start Aegra and connect any MCP client to:
+Install `aegra-cli[mcp]` (or `aegra-api[mcp]` for a standalone server) to include the supported MCP SDK. When upgrading an existing deployment that serves `/mcp`, add the extra to your dependency list.
+
+By default Aegra mounts the endpoint when MCP 1.30 or a later 1.x release is installed. Set `http.disable_mcp` to `true` to skip the adapter even when the SDK is installed. Set it to `false` explicitly to require the endpoint and fail startup if the SDK is missing or incompatible.
+
+Start Aegra and connect any MCP client to:
 
 ```
 http://localhost:2026/mcp
@@ -79,11 +83,11 @@ Configure Aegra auth as usual (`auth.path` in `aegra.json`). MCP does not have a
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `http.disable_mcp` | `false` | Disable the MCP endpoint at `/mcp` |
+| `http.disable_mcp` | auto | Disable the MCP endpoint at `/mcp` |
 
 ## Security Notes
 
-- MCP is on by default; disable it if you do not need it.
+- Install the MCP extra to serve this endpoint.
 - Tool visibility follows assistant search auth filters for the current user.
 - Tool execution runs the same `threads.create_run` / assistants read auth path as REST wait.
 - Origin checks follow the streamable HTTP guidance (explicit CORS allow-list + loopback), which blocks DNS rebinding against a local server.

@@ -3,6 +3,7 @@
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 import structlog
@@ -12,11 +13,11 @@ from fastapi.dependencies.utils import get_parameterless_sub_dependant
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute, APIRouter
+from packaging.specifiers import SpecifierSet
 from starlette.requests import HTTPConnection
 from starlette.routing import compile_path
 
 from aegra_api import __version__
-from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
 from aegra_api.api.assistants import router as assistants_router
 from aegra_api.api.crons import router as crons_router
 from aegra_api.api.event_streaming import router as event_streaming_router
@@ -24,7 +25,7 @@ from aegra_api.api.runs import router as runs_router
 from aegra_api.api.stateless_runs import router as stateless_runs_router
 from aegra_api.api.store import router as store_router
 from aegra_api.api.threads import router as threads_router
-from aegra_api.config import CorsConfig, HttpConfig, get_config_dir, load_http_config
+from aegra_api.config import ConfigError, CorsConfig, HttpConfig, get_config_dir, load_http_config
 from aegra_api.core.app_loader import load_custom_app
 from aegra_api.core.auth_deps import require_auth
 from aegra_api.core.auth_enforcement import apply_auth_enforcement
@@ -175,8 +176,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await thread_ttl_sweeper.start()
             stack.push_async_callback(thread_ttl_sweeper.stop)
 
-        async with mcp_lifespan():
-            yield
+        if getattr(_app.state, "aegra_mcp_enabled", False) is True:
+            from aegra_api.adapters.mcp_adapter import mcp_lifespan
+
+            await stack.enter_async_context(mcp_lifespan())
+        yield
 
 
 # Define core exception handlers
@@ -469,6 +473,25 @@ def _include_core_routers(app: FastAPI) -> None:
     apply_auth_enforcement(app)
 
 
+def _mcp_enabled(http_config: HttpConfig | None) -> bool:
+    """Honor explicit configuration and auto-detect the optional SDK otherwise."""
+    disabled = (http_config or {}).get("disable_mcp")
+    if disabled:
+        return False
+    try:
+        sdk_version = version("mcp")
+    except PackageNotFoundError:
+        sdk_version = None
+    if sdk_version and sdk_version in SpecifierSet(">=1.30,<2"):
+        return True
+
+    message = "Install aegra-api[mcp] or aegra-cli[mcp] to enable /mcp."
+    if disabled is False:
+        raise ConfigError(message)
+    logger.info("Skipping MCP adapter. " + message)
+    return False
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -529,8 +552,10 @@ def create_app() -> FastAPI:
 
         application.get("/")(root_handler)
 
-    # Mount MCP adapter unless disabled
-    if not (http_config or {}).get("disable_mcp", False):
+    application.state.aegra_mcp_enabled = _mcp_enabled(http_config)
+    if application.state.aegra_mcp_enabled:
+        from aegra_api.adapters.mcp_adapter import mount_mcp
+
         mount_mcp(application, cors_config=cors_config)
 
     setup_prometheus_metrics(application)

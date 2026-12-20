@@ -175,3 +175,51 @@ def test_graph_loads_as_standalone_aegra_module() -> None:
         sys.modules.pop(spec.name, None)
     assert hasattr(mod, "graph")
     assert mod.BattleTrainingContext().mcp_url == DEFAULT_MCP_URL
+
+
+def test_sse_multiline_event_and_matching_id() -> None:
+    sse_payload = (
+        'event: message\n'
+        'data: {"jsonrpc":"2.0","id":7,\n'
+        'data: "result":{"tools":[{"name":"get_ladder"}]}}\n\n'
+        'event: message\n'
+        'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progress":1}}\n\n'
+    )
+    parsed = _parse_mcp_response(sse_payload, "text/event-stream", expected_id=7)
+    assert parsed["id"] == 7
+    assert parsed["result"]["tools"][0]["name"] == "get_ladder"
+
+
+def test_request_rejects_empty_202_response() -> None:
+    def _empty_202(url: str, payload: dict[str, Any], session_id: str | None, timeout: float) -> tuple[int, dict[str, str], str]:
+        del url, payload, session_id, timeout
+        return 202, {"content-type": "application/json"}, ""
+
+    async def _run() -> None:
+        client = BattleTrainingMCPClient(transport=_empty_202)
+        await client.initialize()
+
+    with pytest.raises(MCPError, match="empty/accepted response"):
+        asyncio.run(_run())
+
+
+def test_list_tools_follows_next_cursor() -> None:
+    def _paginated(url: str, payload: dict[str, Any], session_id: str | None, timeout: float) -> tuple[int, dict[str, str], str]:
+        del url, session_id, timeout
+        method = payload["method"]
+        if method == "initialize":
+            return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"serverInfo": {"name": "mock"}}})
+        if method == "notifications/initialized":
+            return 202, {}, ""
+        if method == "tools/list":
+            cursor = (payload.get("params") or {}).get("cursor")
+            if cursor is None:
+                return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": [{"name": "get_ladder"}], "nextCursor": "p2"}})
+            return 200, {"content-type": "application/json"}, json.dumps({"jsonrpc": "2.0", "id": payload["id"], "result": {"tools": [{"name": "get_status"}]}})
+        raise AssertionError(f"Unexpected method {method}")
+
+    async def _run() -> list[str]:
+        async with BattleTrainingMCPClient(transport=_paginated) as client:
+            return [t.name for t in await client.list_tools()]
+
+    assert asyncio.run(_run()) == ["get_ladder", "get_status"]

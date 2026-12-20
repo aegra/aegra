@@ -19,7 +19,7 @@ This example demonstrates how to connect an Aegra graph factory (`@asynccontextm
 ## Running Unit Tests
 
 ```bash
-python -m unittest examples/battle_training_mcp/test_battle_training_mcp.py
+python -m pytest examples/battle_training_mcp/test_battle_training_mcp.py
 ```
 
 ## Live Verification

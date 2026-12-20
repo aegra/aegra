@@ -46,31 +46,62 @@ class MCPToolSpec:
         )
 
 
-def _parse_mcp_response(raw_body: str, content_type: str) -> dict[str, Any]:
+def _extract_sse_events(text: str) -> list[str]:
+    """Split an SSE payload into complete event data strings."""
+    events: list[str] = []
+    data_lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.rstrip("\r")
+        if stripped == "":
+            if data_lines:
+                events.append("\n".join(data_lines))
+                data_lines = []
+            continue
+        if stripped.startswith("data:"):
+            data_lines.append(stripped[5:].removeprefix(" "))
+    if data_lines:
+        events.append("\n".join(data_lines))
+    return events
+
+
+def _parse_mcp_response(
+    raw_body: str,
+    content_type: str,
+    *,
+    expected_id: int | str | None = None,
+) -> dict[str, Any]:
     """Parse either an ``application/json`` body or a ``text/event-stream`` payload."""
     text = raw_body.strip()
     if not text:
-        return {}
+        raise MCPError("MCP server returned an empty response body")
 
     if "text/event-stream" in content_type.lower() or text.startswith(("event:", "data:")):
-        last_payload: dict[str, Any] | None = None
-        for line in text.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("data:"):
-                continue
-            data_str = stripped[len("data:") :].strip()
+        matched: dict[str, Any] | None = None
+        fallback: dict[str, Any] | None = None
+        for event_data in _extract_sse_events(text):
+            data_str = event_data.strip()
             if not data_str or data_str == "[DONE]":
                 continue
             parsed = json.loads(data_str)
-            if isinstance(parsed, dict):
-                last_payload = parsed
-        if last_payload is None:
-            raise MCPError("Streamable HTTP SSE response contained no JSON-RPC data payload")
-        return last_payload
+            if not isinstance(parsed, dict):
+                continue
+            has_outcome = "result" in parsed or "error" in parsed
+            if expected_id is not None:
+                if parsed.get("id") == expected_id and has_outcome:
+                    matched = parsed
+                    break
+            elif has_outcome:
+                fallback = parsed
+        chosen = matched if expected_id is not None else fallback
+        if chosen is None:
+            raise MCPError("Streamable HTTP SSE response contained no matching JSON-RPC payload")
+        return chosen
 
     parsed = json.loads(text)
     if not isinstance(parsed, dict):
         raise MCPError(f"Expected JSON object from MCP server, got {type(parsed).__name__}")
+    if expected_id is not None and parsed.get("id") != expected_id:
+        raise MCPError(f"Mismatched JSON-RPC response id: expected {expected_id}, got {parsed.get('id')}")
     return parsed
 
 
@@ -163,10 +194,18 @@ class BattleTrainingMCPClient:
         if session_id:
             self.session_id = session_id
 
-        if notify or status == 202 or not raw_body.strip():
+        if notify:
             return {}
+        if status == 202 or not raw_body.strip():
+            raise MCPError(
+                f"MCP server returned empty/accepted response (HTTP {status}) for request {method}"
+            )
 
-        parsed = _parse_mcp_response(raw_body, resp_headers.get("content-type", ""))
+        parsed = _parse_mcp_response(
+            raw_body,
+            resp_headers.get("content-type", ""),
+            expected_id=payload.get("id"),
+        )
         if "error" in parsed and parsed["error"] is not None:
             raise MCPError(f"JSON-RPC error in {method}: {parsed['error']}")
         result = parsed.get("result")
@@ -187,13 +226,24 @@ class BattleTrainingMCPClient:
         self.initialized = True
         return result
 
-    async def list_tools(self) -> list[MCPToolSpec]:
+    async def list_tools(self, *, max_pages: int = 50) -> list[MCPToolSpec]:
         """Discover all read-only tools exposed by the Battle Training MCP server."""
         if not self.initialized:
             await self.initialize()
-        result = await self._rpc("tools/list", {})
-        raw_tools = result.get("tools") or []
-        return [MCPToolSpec.from_dict(item) for item in raw_tools if isinstance(item, dict)]
+        specs: list[MCPToolSpec] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(max_pages):
+            params: dict[str, Any] = {"cursor": cursor} if cursor is not None else {}
+            result = await self._rpc("tools/list", params)
+            raw_tools = result.get("tools") or []
+            specs.extend(MCPToolSpec.from_dict(item) for item in raw_tools if isinstance(item, dict))
+            next_cursor = result.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor or next_cursor in seen_cursors:
+                break
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        return specs
 
     async def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Invoke a read-only MCP tool by name and return the structured result."""

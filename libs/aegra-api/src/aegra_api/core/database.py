@@ -3,6 +3,7 @@
 import structlog
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
+from psycopg import AsyncConnection
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -11,6 +12,21 @@ from aegra_api.config import load_store_config
 from aegra_api.settings import settings
 
 logger = structlog.get_logger(__name__)
+
+
+async def _setup_schema(checkpointer: AsyncPostgresSaver, store: AsyncPostgresStore) -> None:
+    await checkpointer.setup()
+    await store.setup()
+
+
+async def upgrade_langgraph_schema() -> None:
+    """Apply LangGraph migrations from the CLI without opening the application pools."""
+    store_config = load_store_config()
+    index = store_config.get("index") if store_config else None
+    async with await AsyncConnection.connect(
+        settings.db.database_url_sync, autocommit=True, prepare_threshold=None, row_factory=dict_row
+    ) as conn:
+        await _setup_schema(AsyncPostgresSaver(conn=conn), AsyncPostgresStore(conn=conn, index=index))
 
 
 class DatabaseManager:
@@ -85,14 +101,14 @@ class DatabaseManager:
         logger.info(f"Initializing LangGraph components with shared pool (max {lg_max} conns)...")
 
         self._checkpointer = AsyncPostgresSaver(conn=self.lg_pool)
-        await self._checkpointer.setup()  # Ensure tables exist
 
         # Load store configuration for semantic search (if configured)
         store_config = load_store_config()
         index_config = store_config.get("index") if store_config else None
 
         self._store = AsyncPostgresStore(conn=self.lg_pool, index=index_config)
-        await self._store.setup()  # Ensure tables exist
+        if settings.app.RUN_MIGRATIONS_ON_STARTUP:
+            await _setup_schema(self._checkpointer, self._store)
 
         if index_config:
             embed_model = index_config.get("embed", "unknown")

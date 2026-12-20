@@ -77,6 +77,16 @@ class TestDatabaseManager:
                 "load_store_config": mock_load_store_config,
             }
 
+    async def test_startup_without_migrations_opens_components_without_ddl(self, db_manager, mock_db_deps):
+        with patch.object(settings.app, "RUN_MIGRATIONS_ON_STARTUP", False):
+            await db_manager.initialize()
+
+        mock_db_deps["pool_instance"].open.assert_awaited_once()
+        assert db_manager.get_checkpointer() is mock_db_deps["saver_instance"]
+        assert db_manager.get_store() is mock_db_deps["store_instance"]
+        mock_db_deps["saver_instance"].setup.assert_not_awaited()
+        mock_db_deps["store_instance"].setup.assert_not_awaited()
+
     async def test_initialize_success(self, db_manager, mock_db_deps):
         """Test successful initialization checking against ACTUAL settings."""
 

@@ -16,6 +16,7 @@ would freeze ``settings`` to defaults before the user's .env loads,
 breaking ``aegra db <cmd>`` against any non-default database.
 """
 
+import asyncio
 import sys
 from collections.abc import Callable
 from io import StringIO
@@ -94,8 +95,7 @@ def db(env_file: str | None) -> None:
 def upgrade() -> None:
     """Apply all pending migrations.
 
-    Runs 'alembic upgrade head' to apply all pending migrations
-    and bring the database schema up to date.
+    Upgrade Alembic, then apply LangGraph checkpointer and store migrations.
 
     Example:
 
@@ -109,19 +109,18 @@ def upgrade() -> None:
         )
     )
 
-    from aegra_api.core.migrations import get_alembic_config
-    from alembic import command
-
-    cfg = get_alembic_config()
+    from aegra_api.core.database import upgrade_langgraph_schema
+    from aegra_api.core.migrations import run_migrations
 
     def run() -> None:
-        command.upgrade(cfg, "head")
+        run_migrations()
+        asyncio.run(upgrade_langgraph_schema())
 
     _run_alembic(
         "upgrade",
         run,
         success_msg="Database upgraded successfully!",
-        error_prefix="Alembic upgrade",
+        error_prefix="Database upgrade",
     )
 
 

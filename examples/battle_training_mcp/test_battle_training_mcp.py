@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
-import unittest
+import sys
+from pathlib import Path
 from typing import Any
 
-from examples.battle_training_mcp.graph import BattleTrainingContext, _resolve_context
+import pytest
+
+from examples.battle_training_mcp.graph import (
+    BattleTrainingContext,
+    _resolve_context,
+    _validate_mcp_url,
+)
 from examples.battle_training_mcp.mcp_client import (
     DEFAULT_MCP_URL,
     BattleTrainingMCPClient,
@@ -86,62 +94,84 @@ class _FakeTransport:
         return 404, {"content-type": "application/json"}, json.dumps({"error": "unknown method"})
 
 
-class BattleTrainingMCPClientTests(unittest.TestCase):
-    def test_full_handshake_and_get_ladder_json(self) -> None:
-        transport = _FakeTransport(sse=False)
+def test_full_handshake_and_get_ladder_json() -> None:
+    transport = _FakeTransport(sse=False)
 
-        async def _run() -> tuple[list[MCPToolSpec], dict[str, Any]]:
-            async with BattleTrainingMCPClient(transport=transport) as client:
-                self.assertTrue(client.initialized)
-                self.assertEqual(client.session_id, "sess-test-123")
-                tools = await client.list_tools()
-                ladder = await client.get_ladder(limit=5)
-                return tools, ladder
+    async def _run() -> tuple[list[MCPToolSpec], dict[str, Any]]:
+        async with BattleTrainingMCPClient(transport=transport) as client:
+            assert client.initialized is True
+            assert client.session_id == "sess-test-123"
+            tools = await client.list_tools()
+            ladder = await client.get_ladder(limit=5)
+            return tools, ladder
 
-        tools, ladder = asyncio.run(_run())
-        self.assertEqual(
-            [c["method"] for c in transport.calls],
-            [
-                "initialize",
-                "notifications/initialized",
-                "tools/list",
-                "tools/call",
-            ],
-        )
-        self.assertEqual(transport.session_ids, [None, "sess-test-123", "sess-test-123", "sess-test-123"])
-        self.assertEqual(len(tools), 1)
-        self.assertEqual(tools[0].name, "get_ladder")
-        self.assertIn("content", ladder)
-
-    def test_sse_response_parsing(self) -> None:
-        transport = _FakeTransport(sse=True)
-
-        async def _run() -> str | None:
-            async with BattleTrainingMCPClient(transport=transport) as client:
-                return client.session_id
-
-        self.assertEqual(asyncio.run(_run()), "sess-test-123")
-
-    def test_empty_sse_raises_mcp_error(self) -> None:
-        with self.assertRaises(MCPError):
-            _parse_mcp_response("event: ping\ndata: [DONE]\n\n", "text/event-stream")
-
-    def test_context_defaults_and_resolution(self) -> None:
-        ctx = BattleTrainingContext()
-        self.assertEqual(ctx.mcp_url, DEFAULT_MCP_URL)
-        self.assertTrue(ctx.enable_mcp)
-
-        class _ExecRuntime:
-            def __init__(self) -> None:
-                self.context = {"ladder_limit": 3, "enable_mcp": False}
-
-        class _ServerRuntime:
-            execution_runtime = _ExecRuntime()
-
-        resolved = _resolve_context(_ServerRuntime())  # type: ignore[arg-type]
-        self.assertEqual(resolved.ladder_limit, 3)
-        self.assertFalse(resolved.enable_mcp)
+    tools, ladder = asyncio.run(_run())
+    assert [c["method"] for c in transport.calls] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "tools/call",
+    ]
+    assert transport.session_ids == [None, "sess-test-123", "sess-test-123", "sess-test-123"]
+    assert len(tools) == 1
+    assert tools[0].name == "get_ladder"
+    assert "content" in ladder
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_sse_response_parsing() -> None:
+    transport = _FakeTransport(sse=True)
+
+    async def _run() -> str | None:
+        async with BattleTrainingMCPClient(transport=transport) as client:
+            return client.session_id
+
+    assert asyncio.run(_run()) == "sess-test-123"
+
+
+def test_empty_sse_raises_mcp_error() -> None:
+    with pytest.raises(MCPError):
+        _parse_mcp_response("event: ping\ndata: [DONE]\n\n", "text/event-stream")
+
+
+def test_context_defaults_and_resolution() -> None:
+    ctx = BattleTrainingContext()
+    assert ctx.mcp_url == DEFAULT_MCP_URL
+    assert ctx.enable_mcp is True
+
+    class _ExecRuntime:
+        def __init__(self) -> None:
+            self.context = {"ladder_limit": 3, "enable_mcp": False}
+
+    class _ServerRuntime:
+        execution_runtime = _ExecRuntime()
+
+    resolved = _resolve_context(_ServerRuntime())  # type: ignore[arg-type]
+    assert resolved.ladder_limit == 3
+    assert resolved.enable_mcp is False
+
+
+def test_validate_mcp_url_blocks_ssrf() -> None:
+    assert _validate_mcp_url(DEFAULT_MCP_URL) == DEFAULT_MCP_URL
+    for bad_url in (
+        "http://api.battle.training/mcp",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/mcp",
+        "https://evil.example/mcp",
+    ):
+        with pytest.raises(ValueError, match="Unsupported mcp_url"):
+            _validate_mcp_url(bad_url)
+
+
+def test_graph_loads_as_standalone_aegra_module() -> None:
+    """Verify Aegra file-path loading (aegra_graphs.<name>) without package context."""
+    graph_path = Path(__file__).with_name("graph.py")
+    spec = importlib.util.spec_from_file_location("aegra_graphs.battle_training_mcp", graph_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop(spec.name, None)
+    assert hasattr(mod, "graph")
+    assert mod.BattleTrainingContext().mcp_url == DEFAULT_MCP_URL

@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 # Adjust the import path to match your project structure
-from aegra_api.core.database import DatabaseManager
+from aegra_api.core.database import DatabaseManager, upgrade_langgraph_schema
 from aegra_api.settings import settings
 
 
@@ -77,7 +77,9 @@ class TestDatabaseManager:
                 "load_store_config": mock_load_store_config,
             }
 
-    async def test_startup_without_migrations_opens_components_without_ddl(self, db_manager, mock_db_deps):
+    async def test_startup_without_migrations_opens_components_without_ddl(
+        self, db_manager: DatabaseManager, mock_db_deps: dict[str, Any]
+    ) -> None:
         with patch.object(settings.app, "RUN_MIGRATIONS_ON_STARTUP", False):
             await db_manager.initialize()
 
@@ -336,3 +338,26 @@ class TestDatabaseManager:
         assert db_manager.lg_pool is None
         assert db_manager._checkpointer is None
         assert db_manager._store is None
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_upgrade_closes_connection_on_setup_failure() -> None:
+    with (
+        patch("aegra_api.core.database.AsyncConnection.connect", new_callable=AsyncMock) as connect,
+        patch("aegra_api.core.database.load_store_config", return_value=None),
+        patch("aegra_api.core.database.AsyncPostgresSaver") as saver,
+        patch("aegra_api.core.database.AsyncPostgresStore") as store,
+    ):
+        conn = connect.return_value.__aenter__.return_value
+        saver.return_value.setup = AsyncMock()
+        store.return_value.setup = AsyncMock(side_effect=RuntimeError("setup failed"))
+        with pytest.raises(RuntimeError, match="setup failed"):
+            await upgrade_langgraph_schema()
+
+        assert connect.await_args.args == (settings.db.database_url_sync,)
+        assert connect.await_args.kwargs["autocommit"] is True
+        saver.assert_called_once_with(conn=conn)
+        store.assert_called_once_with(conn=conn, index=None)
+        saver.return_value.setup.assert_awaited_once_with()
+        connect.return_value.__aexit__.assert_awaited_once()

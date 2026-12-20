@@ -111,10 +111,11 @@ def upgrade() -> None:
 
     from aegra_api.core.database import upgrade_langgraph_schema
     from aegra_api.core.migrations import run_migrations
+    from aegra_api.utils.event_loop import selector_loop_factory
 
     def run() -> None:
         run_migrations()
-        asyncio.run(upgrade_langgraph_schema())
+        asyncio.run(upgrade_langgraph_schema(), loop_factory=selector_loop_factory)
 
     _run_alembic(
         "upgrade",

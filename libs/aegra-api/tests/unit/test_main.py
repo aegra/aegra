@@ -541,3 +541,30 @@ async def test_redis_connect_failure_logs_url_without_credentials(
     assert logged_url == "redis+sentinel://a.example:26379,b.example:26379"
     assert "datapw" not in str(mock_logger.error.call_args)
     assert "sentpw" not in str(mock_logger.error.call_args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sdk_version", [None, "1.29.0", "2.3.0"])
+def test_mcp_unavailable(monkeypatch, sdk_version):
+    def sdk_metadata(name):
+        if sdk_version is None:
+            raise main_module.PackageNotFoundError(name)
+        return sdk_version
+
+    monkeypatch.setattr(main_module, "version", sdk_metadata)
+    assert not main_module._mcp_enabled(None)
+    with pytest.raises(ConfigError, match="aegra-api"):
+        main_module._mcp_enabled({"disable_mcp": False})
+
+
+@pytest.mark.unit
+def test_mcp_disabled_skips_sdk_lookup(monkeypatch):
+    monkeypatch.setattr(main_module, "version", lambda name: pytest.fail("unexpected SDK lookup"))
+    assert not main_module._mcp_enabled({"disable_mcp": True})
+
+
+@pytest.mark.unit
+def test_mcp_installed_by_default(monkeypatch):
+    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+    assert main_module._mcp_enabled(None)
+    assert main_module._mcp_enabled({"disable_mcp": False})

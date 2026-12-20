@@ -545,8 +545,8 @@ async def test_redis_connect_failure_logs_url_without_credentials(
 
 @pytest.mark.unit
 @pytest.mark.parametrize("sdk_version", [None, "1.29.0", "2.3.0"])
-def test_mcp_unavailable(monkeypatch, sdk_version):
-    def sdk_metadata(name):
+def test_mcp_unavailable(monkeypatch: pytest.MonkeyPatch, sdk_version: str | None) -> None:
+    def sdk_metadata(name: str) -> str:
         if sdk_version is None:
             raise main_module.PackageNotFoundError(name)
         return sdk_version
@@ -558,13 +558,39 @@ def test_mcp_unavailable(monkeypatch, sdk_version):
 
 
 @pytest.mark.unit
-def test_mcp_disabled_skips_sdk_lookup(monkeypatch):
+def test_mcp_disabled_skips_sdk_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main_module, "version", lambda name: pytest.fail("unexpected SDK lookup"))
     assert not main_module._mcp_enabled({"disable_mcp": True})
 
 
 @pytest.mark.unit
-def test_mcp_installed_by_default(monkeypatch):
+def test_mcp_installed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
     assert main_module._mcp_enabled(None)
     assert main_module._mcp_enabled({"disable_mcp": False})
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_mcp_route_and_session_share_lifespan(
+    monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str], enabled: bool
+) -> None:
+    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+    monkeypatch.setattr(main_module, "load_http_config", lambda: {"disable_mcp": not enabled})
+    with (
+        patch("aegra_api.adapters.mcp_adapter._session_manager", None),
+        patch("aegra_api.adapters.mcp_adapter._mcp_server", None),
+        patch("aegra_api.adapters.mcp_adapter.StreamableHTTPSessionManager") as manager,
+    ):
+        app = main_module.create_app()
+        assert any(getattr(route, "path", None) == "/mcp" for route in app.routes) is enabled
+        session = manager.return_value.run.return_value
+        async with main_module.lifespan(app):
+            if enabled:
+                session.__aenter__.assert_awaited_once()
+                session.__aexit__.assert_not_awaited()
+            else:
+                manager.assert_not_called()
+        if enabled:
+            session.__aexit__.assert_awaited_once()

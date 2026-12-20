@@ -67,6 +67,7 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
 
 setup_logging()
 logger = structlog.getLogger(__name__)
+_MCP_INSTALL_HINT = "Install aegra-api[mcp] or aegra-cli[mcp] to enable /mcp."
 
 # Default CORS headers required for LangGraph SDK stream reconnection
 DEFAULT_EXPOSE_HEADERS = ["Content-Location", "Location"]
@@ -177,7 +178,10 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             stack.push_async_callback(thread_ttl_sweeper.stop)
 
         if getattr(_app.state, "aegra_mcp_enabled", False) is True:
-            from aegra_api.adapters.mcp_adapter import mcp_lifespan
+            try:
+                from aegra_api.adapters.mcp_adapter import mcp_lifespan
+            except ImportError as exc:
+                raise ConfigError(_MCP_INSTALL_HINT) from exc
 
             await stack.enter_async_context(mcp_lifespan())
         yield
@@ -485,10 +489,9 @@ def _mcp_enabled(http_config: HttpConfig | None) -> bool:
     if sdk_version and sdk_version in SpecifierSet(">=1.30,<2"):
         return True
 
-    message = "Install aegra-api[mcp] or aegra-cli[mcp] to enable /mcp."
     if disabled is False:
-        raise ConfigError(message)
-    logger.info("Skipping MCP adapter. " + message)
+        raise ConfigError(_MCP_INSTALL_HINT)
+    logger.info("Skipping MCP adapter. " + _MCP_INSTALL_HINT)
     return False
 
 
@@ -554,7 +557,10 @@ def create_app() -> FastAPI:
 
     application.state.aegra_mcp_enabled = _mcp_enabled(http_config)
     if application.state.aegra_mcp_enabled:
-        from aegra_api.adapters.mcp_adapter import mount_mcp
+        try:
+            from aegra_api.adapters.mcp_adapter import mount_mcp
+        except ImportError as exc:
+            raise ConfigError(_MCP_INSTALL_HINT) from exc
 
         mount_mcp(application, cors_config=cors_config)
 

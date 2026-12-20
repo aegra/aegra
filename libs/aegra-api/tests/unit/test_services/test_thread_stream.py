@@ -297,6 +297,32 @@ class TestJoining:
         finally:
             await reader.close()
 
+    async def test_expired_run_that_ended_before_the_cursor_run_started_is_not_a_gap(
+        self, manager: BrokerManager
+    ) -> None:
+        later = _T0 + timedelta(seconds=3)
+        runs = _Runs(
+            ("run-1", "success", _T0, _T0 + timedelta(seconds=1)),
+            ("run-2", "success", later, later + timedelta(seconds=1)),
+        )
+        cursor = _BASE0 + 3_000_000 + 16 + 1  # run-2's run_done
+        reader = _Reader(_stream(runs, ["run_modes"], cursor=cursor))
+        try:
+            assert await reader.quiet()
+        finally:
+            await reader.close()
+
+    async def test_expired_run_that_ended_after_the_cursor_run_started_is_a_gap(self, manager: BrokerManager) -> None:
+        later = _T0 + timedelta(seconds=3)
+        runs = _Runs(
+            ("run-1", "success", _T0, _T0 + timedelta(seconds=5)),
+            ("run-2", "success", later, later + timedelta(seconds=1)),
+        )
+        cursor = _BASE0 + 3_000_000 + 16 + 1  # run-2's run_done
+        frames = await _take(_stream(runs, ["run_modes"], cursor=cursor), 1)
+
+        assert frames == [{"event": "gap", "data": {"reason": "expired"}}]
+
     async def test_finished_runs_read_from_history_leave_no_broker(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(("run-1", "success", _T0)), ["lifecycle"], cursor=0))
         try:

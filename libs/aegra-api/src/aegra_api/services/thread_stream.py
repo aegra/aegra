@@ -155,7 +155,7 @@ class ThreadStream:
         self._known_runs: set[str] = set()
         self._newest_created_at: datetime | None = None
         self._gap_sent = False
-        self._read_to_its_end: str | None = None
+        self._read_to_its_end: ThreadStreamRun | None = None
 
     async def open(self) -> None:
         """Read the thread's runs and their stored events; call it before the response starts.
@@ -172,7 +172,7 @@ class ThreadStream:
             if tail is not None:
                 self._joined.append(tail)
 
-    def _run_read_to_its_end(self, runs: list[ThreadStreamRun]) -> str | None:
+    def _run_read_to_its_end(self, runs: list[ThreadStreamRun]) -> ThreadStreamRun | None:
         """The run whose ``run_done`` is the cursor: once its events expire it must not look lost.
 
         Ids of overlapping runs can coincide, so this only holds back a gap, never events.
@@ -182,7 +182,7 @@ class ThreadStream:
         for run in reversed(runs):
             base = _micros(run.created_at)
             if base is not None and base <= self._cursor:
-                return run.run_id if (self._cursor - base) % _SEQ_SLOTS_PER_EVENT == _RUN_DONE_SLOT else None
+                return run if (self._cursor - base) % _SEQ_SLOTS_PER_EVENT == _RUN_DONE_SLOT else None
         return None
 
     async def stream(self) -> AsyncGenerator[str, None]:
@@ -238,6 +238,20 @@ class ThreadStream:
             return False
         ended = _micros(run.updated_at + _CLOCK_SKEW)
         return ended is not None and ended <= self._cursor
+
+    def _read_before_cursor(self, run: ThreadStreamRun) -> bool:
+        """Whether a finished run with no stored events was read before the cursor.
+
+        Only a ``run_done`` cursor proves it: the cursor's own run, or a run that ended before
+        that run was created. A run that overlapped it on an instance whose clock was behind
+        by more than its length can still pass, and then its missed events go unreported.
+        """
+        read = self._read_to_its_end
+        if read is None:
+            return False
+        if run.run_id == read.run_id:
+            return True
+        return run.updated_at is not None and read.created_at is not None and run.updated_at <= read.created_at
 
     def _start(self, key: str, follower: Awaitable[None]) -> None:
         task = asyncio.create_task(self._guard(key, follower))
@@ -299,8 +313,8 @@ class ThreadStream:
             if terminal and made_here:
                 broker_manager.remove_broker(run_id)
         if initial and terminal and not stored:
-            # Discovery let it through, so it may have ended after the cursor: only its run_done proves otherwise.
-            if run_id != self._read_to_its_end:
+            # Discovery let it through, so it may have ended after the cursor.
+            if not self._read_before_cursor(run):
                 self._report_gap()
             return None
 

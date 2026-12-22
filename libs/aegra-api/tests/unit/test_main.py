@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 
@@ -624,16 +625,33 @@ def test_create_app_gives_install_hint_when_mcp_adapter_import_fails(monkeypatch
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.usefixtures("broken_mcp_adapter")
-async def test_lifespan_gives_install_hint_and_cleans_up_when_mcp_adapter_import_fails(
-    lifespan_events: list[str],
-) -> None:
-    app = FastAPI()
-    app.state.aegra_mcp_enabled = True
+@pytest.mark.usefixtures("lifespan_events")
+async def test_mcp_responds_when_lifespan_runs_on_an_embedding_app(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An outer app that mounts Aegra and runs its lifespan must also start the MCP session manager."""
+    monkeypatch.setattr(main_module, "load_http_config", lambda: None)
+    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._session_manager", None)
+    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._mcp_server", None)
+    outer = FastAPI()
+    outer.mount("/", main_module.create_app())
+    transport = httpx.ASGITransport(app=outer, raise_app_exceptions=False)
 
-    with pytest.raises(ConfigError, match=re.escape("aegra-api[mcp]")) as exc_info:
-        async with main_module.lifespan(app):
-            pytest.fail("startup should not complete")
+    async with (
+        main_module.lifespan(outer),
+        httpx.AsyncClient(transport=transport, base_url="http://localhost") as client,
+    ):
+        response = await client.post(
+            "/mcp",
+            headers={"Accept": "application/json, text/event-stream"},
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "1"},
+                },
+            },
+        )
 
-    assert isinstance(exc_info.value.__cause__, ImportError)
-    assert lifespan_events[-1] == "db.close"
+    assert response.status_code == 200, response.text

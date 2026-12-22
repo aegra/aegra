@@ -301,6 +301,75 @@ async def test_sdk_tool_agent_streams_content_blocks_and_tool_calls() -> None:
     assert "content-block-delta" in blocks
     assert "message-finish" in blocks
     assert tool_call_seen, "no tool-call content reached the stream"
+    _assert_messages_carry_node_and_run_id(events)
+
+
+def _assert_messages_carry_node_and_run_id(events: list[dict]) -> None:
+    """The SDK keys messages by namespace, node and run_id; one model call per run_id."""
+    messages = [event for event in events if event.get("method") == "messages"]
+    assert messages, "no messages events on the stream"
+    for event in messages:
+        params = event["params"]
+        assert params.get("node") in ("call_model", "tools"), f"bad params.node: {params}"
+        run_id = params["data"].get("run_id")
+        assert isinstance(run_id, str) and run_id, f"missing params.data.run_id: {params}"
+    run_ids = {event["params"]["data"]["run_id"] for event in messages}
+    assert len(run_ids) >= 2, f"every model call shared one run_id: {run_ids}"
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_replayed_messages_keep_node_and_run_id() -> None:
+    """A stream opened after the run finished replays the broker; routing fields must survive it."""
+    if not await _v2_enabled():
+        pytest.skip("FF_V2_EVENT_STREAMING is disabled on the server under test")
+
+    assistant_id = await _ensure_graph("stress_tool_agent")
+    client = get_client(url=_base_url())
+    thread = await client.threads.create()
+    thread_id = thread["thread_id"]
+    async with httpx.AsyncClient(base_url=_base_url(), timeout=60.0) as http:
+        started = await http.post(
+            f"/threads/{thread_id}/commands",
+            json={
+                "id": 1,
+                "method": "run.start",
+                "params": {
+                    "assistant_id": assistant_id,
+                    "input": {"messages": [{"role": "user", "content": "Process steps 1 and 2."}]},
+                },
+            },
+        )
+        assert started.status_code == 200
+        await client.runs.join(thread_id, started.json()["result"]["run_id"])
+        events = await _read_until_terminal(http, thread_id, {"channels": ["messages", "lifecycle"]})
+
+    elog("replayed messages events", sum(1 for e in events if e.get("method") == "messages"))
+    _assert_messages_carry_node_and_run_id(events)
+
+
+async def _read_until_terminal(http: httpx.AsyncClient, thread_id: str, body: dict[str, Any]) -> list[dict]:
+    """Raw v2 envelopes from one stream connection, up to the root terminal lifecycle."""
+    events: list[dict] = []
+    async with http.stream("POST", f"/threads/{thread_id}/stream/events", json=body) as resp:
+        assert resp.status_code == 200
+        buffer = ""
+        async for chunk in resp.aiter_text():
+            buffer += chunk
+            parsed, buffer = _parse_sse_frames(buffer)
+            events.extend(frame["data"] for frame in parsed)
+            if any(_is_root_terminal(frame["data"]) for frame in parsed):
+                return events
+    return events
+
+
+def _is_root_terminal(event: dict) -> bool:
+    params = event.get("params", {})
+    return (
+        event.get("method") == "lifecycle"
+        and not params.get("namespace")
+        and params.get("data", {}).get("event") in ("completed", "failed", "interrupted")
+    )
 
 
 @pytest.mark.e2e

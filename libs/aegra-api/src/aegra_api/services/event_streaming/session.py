@@ -174,10 +174,16 @@ class ThreadEventSession:
         method, payload = _unwrap(raw_event)
         if method is None:
             return []
-        return self._emit(self._channel_events(method, payload), event_id)
+        return self._emit(self._channel_events(method, payload), event_id, node=_source_node(payload))
 
-    def _emit(self, channel_events: list[_ChannelEvent], event_id: str) -> list[dict[str, Any]]:
-        """Filter + seq a batch of channel events into wire envelopes."""
+    def _emit(
+        self, channel_events: list[_ChannelEvent], event_id: str, *, node: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Filter + seq a batch of channel events into wire envelopes.
+
+        ``node`` is the graph node that produced the source event; every event
+        projected from it carries the same node.
+        """
         envelopes: list[dict[str, Any]] = []
         for index, (channel, data, namespace) in enumerate(channel_events):
             # seq counts before channel filtering — absolute cursor, so a
@@ -196,6 +202,7 @@ class ThreadEventSession:
                     namespace=namespace,
                     seq=self._seq,
                     event_id=f"{event_id}:{index}",
+                    node=node,
                 )
             )
         return envelopes
@@ -414,6 +421,13 @@ def _unwrap(raw_event: Any) -> tuple[str | None, Any]:
     if isinstance(raw_event, (tuple, list)) and len(raw_event) == 2:
         return raw_event[0], raw_event[1]
     return None, None
+
+
+def _source_node(payload: Any) -> str | None:
+    """``params.node`` of a native producer event; ``None`` for terminal payloads or when unset."""
+    params = payload.get("params") if isinstance(payload, dict) else None
+    node = params.get("node") if isinstance(params, dict) else None
+    return node if isinstance(node, str) and node else None
 
 
 def _has_state(value: Any) -> bool:

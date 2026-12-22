@@ -25,7 +25,9 @@ from aegra_api.services.run_executor import (
     _timeout_cancellations,
     execute_run,
 )
+from aegra_api.services.thread_state_service import ThreadValues
 from aegra_api.services.webhook_delivery import RunOutcome, report_run
+from tests.fixtures.langgraph import make_snapshot
 
 
 async def _empty_async_gen():  # type: ignore[no-untyped-def]
@@ -155,6 +157,7 @@ class TestExecuteRunCancelledError:
             error="Job exceeded maximum execution time",
             error_type="TimeoutError",
             webhook_job=job,
+            thread_values=None,
         )
         mock_streaming.signal_run_error.assert_awaited_once_with(
             "run-1",
@@ -238,6 +241,54 @@ class TestStreamNativeV2InterruptDetection:
     async def test_no_interrupt_when_absent(self) -> None:
         event = {"params": {"data": {"messages": []}}}
         assert await self._run(("values", event)) is False
+
+
+class TestStreamNativeV2Output:
+    """The last native ``values`` payload is the run output, whatever its JSON type."""
+
+    @staticmethod
+    async def _result(*events: tuple[str, dict[str, Any]]) -> _GraphResult:
+        result = _GraphResult()
+        with (
+            patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
+            patch.object(run_executor_module, "broker_manager") as bm,
+            patch.object(run_executor_module, "streaming_service") as ss,
+        ):
+            bm.allocate_event_id = AsyncMock(return_value="run-1_event_1")
+            ss.put_to_broker = AsyncMock()
+            await _stream_native_v2(_make_job(), MagicMock(), 6, {}, result)
+        return result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("final", [7, 0, False, "", "done", [], [1, 2]])
+    async def test_scalar_root_output_is_kept_as_is(self, final: Any) -> None:
+        result = await self._result(("values", {"params": {"data": 6}}), ("values", {"params": {"data": final}}))
+
+        assert result.data == final
+        assert type(result.data) is type(final)
+        assert result.state is None
+
+    @pytest.mark.asyncio
+    async def test_object_output_is_both_output_and_state(self) -> None:
+        result = await self._result(("values", {"params": {"data": {"count": 2}}}))
+
+        assert result.data == {"count": 2}
+        assert result.state == {"count": 2}
+
+    @pytest.mark.asyncio
+    async def test_values_event_without_data_keeps_the_previous_output(self) -> None:
+        result = await self._result(
+            ("values", {"params": {"data": 7}}), ("values", {"params": {"interrupts": [{"id": "i1"}]}})
+        )
+
+        assert result.data == 7
+        assert result.has_interrupt is True
+
+    @pytest.mark.asyncio
+    async def test_non_values_events_do_not_set_output(self) -> None:
+        result = await self._result(("updates", {"params": {"data": {"add": 7}}}))
+
+        assert result.data == {}
 
 
 class TestDurabilityForwarding:
@@ -1011,7 +1062,7 @@ class TestStreamGraphResult:
     async def test_webhook_run_reports_checkpointed_state_without_values_events(self) -> None:
         # The client only streamed updates; the webhook still gets the final state.
         result, graph = await self._stream(
-            _webhook_job(), ("updates", {"step": {"count": 3}}), state=MagicMock(values={"count": 3})
+            _webhook_job(), ("updates", {"step": {"count": 3}}), state=make_snapshot({"count": 3}, {})
         )
 
         assert result.state == {"count": 3}
@@ -1019,11 +1070,34 @@ class TestStreamGraphResult:
         assert config["configurable"]["thread_id"] == "thread-1"
         assert "checkpoint_id" not in config["configurable"]
 
-    async def test_run_without_webhook_skips_the_state_read(self) -> None:
-        result, graph = await self._stream(_make_job(), ("values", {"count": 1}))
+    async def test_run_without_webhook_reads_state_for_the_cache_only(self) -> None:
+        checkpoint = {"configurable": {"checkpoint_id": "cp-2"}}
+        result, graph = await self._stream(
+            _make_job(), ("values", {"count": 1}), state=make_snapshot({"count": 2}, checkpoint)
+        )
 
-        graph.aget_state.assert_not_awaited()
+        graph.aget_state.assert_awaited_once()
         assert result.state == {"count": 1}
+        assert result.thread_values == ThreadValues(values={"count": 2}, interrupts={}, checkpoint_id="cp-2")
+
+    async def test_failed_run_still_reads_the_latest_checkpoint_for_the_cache(self) -> None:
+        checkpoint = {"configurable": {"checkpoint_id": "cp-3"}}
+        result, graph = await self._stream(
+            _make_job(),
+            ("values", {"count": 1}),
+            error=RuntimeError("mid-run failure"),
+            state=make_snapshot({"count": 1}, checkpoint),
+        )
+
+        graph.aget_state.assert_awaited_once()
+        assert result.thread_values == ThreadValues(values={"count": 1}, interrupts={}, checkpoint_id="cp-3")
+
+    async def test_unreadable_checkpoint_leaves_thread_values_unset(self) -> None:
+        result, _graph = await self._stream(
+            _make_job(), ("values", {"count": 1}), state_error=ValueError("No checkpointer set")
+        )
+
+        assert result.thread_values is None
 
     async def test_interrupt_notice_is_not_taken_for_state(self) -> None:
         interrupt = {"__interrupt__": [{"value": "approve?", "id": "i1"}]}
@@ -1042,3 +1116,48 @@ class TestStreamGraphResult:
 
         graph.aget_state.assert_awaited_once()
         assert result.state == {"count": 2}
+
+
+def _stream_with_thread_values(
+    thread_values: ThreadValues, *, interrupt: bool = False, error: BaseException | None = None
+) -> Callable[[RunJob, _GraphResult], Awaitable[_GraphResult]]:
+    """A ``_stream_graph`` stand-in that captures *thread_values*, then optionally fails."""
+
+    async def _fake(_job: RunJob, result: _GraphResult) -> _GraphResult:
+        result.has_interrupt = interrupt
+        result.thread_values = thread_values
+        if error is not None:
+            raise error
+        return result
+
+    return _fake
+
+
+class TestExecuteRunThreadValues:
+    """Every finalized run hands the latest checkpoint to finalize_run for the thread cache."""
+
+    _VALUES = ThreadValues(values={"count": 4}, interrupts={}, checkpoint_id="cp-4")
+
+    @pytest.mark.parametrize(
+        ("interrupt", "error", "timeout", "status"),
+        [
+            (False, None, False, "success"),
+            (True, None, False, "interrupted"),
+            (False, RuntimeError("graph exploded"), False, "error"),
+            (False, asyncio.CancelledError(), True, "error"),
+            (False, asyncio.CancelledError(), False, "interrupted"),
+        ],
+    )
+    async def test_finalize_receives_thread_values_however_the_run_ends(
+        self, interrupt: bool, error: BaseException | None, timeout: bool, status: str
+    ) -> None:
+        stream = _stream_with_thread_values(self._VALUES, interrupt=interrupt, error=error)
+        if timeout:
+            _timeout_cancellations.add("run-1")
+        try:
+            _notify, finalize, _job = await TestExecuteRunWebhook._execute(stream)
+        finally:
+            _timeout_cancellations.discard("run-1")
+
+        assert finalize.await_args.kwargs["status"] == status
+        assert finalize.await_args.kwargs["thread_values"] is self._VALUES

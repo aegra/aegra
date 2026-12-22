@@ -24,6 +24,14 @@ class TestBuildEvent:
         evt = build_event("values", {"x": 1}, namespace=["sub", "graph"], seq=2)
         assert evt["params"]["namespace"] == ["sub", "graph"]
 
+    def test_node_is_carried_in_params(self) -> None:
+        evt = build_event("messages", {"event": "message-start"}, seq=1, node="model")
+        assert evt["params"]["node"] == "model"
+
+    def test_node_omitted_when_none(self) -> None:
+        evt = build_event("messages", {"event": "message-start"}, seq=1)
+        assert "node" not in evt["params"]
+
     def test_event_id_omitted_when_none(self) -> None:
         evt = build_event("values", {"x": 1}, seq=1)
         assert "event_id" not in evt

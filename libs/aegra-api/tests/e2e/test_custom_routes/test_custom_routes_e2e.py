@@ -59,6 +59,7 @@ def test_openapi_includes_custom_routes():
     assert "/custom/whoami" in paths, "Custom whoami route should be in OpenAPI spec"
     assert "/custom/public" in paths, "Custom public route should be in OpenAPI spec"
     assert "/custom/protected" in paths, "Custom protected route should be in OpenAPI spec"
+    assert "/custom/extensions" in paths, "Custom extensions route should be in OpenAPI spec"
 
     elog(
         "OpenAPI spec verification",
@@ -67,3 +68,14 @@ def test_openapi_includes_custom_routes():
             "total_paths": len(paths),
         },
     )
+
+
+@pytest.mark.e2e
+def test_custom_route_reads_extensions_from_config() -> None:
+    """Custom routes read the application-owned `extensions` section of aegra.json"""
+    response = httpx.get(f"{get_server_url()}/custom/extensions", timeout=10.0)
+
+    assert response.status_code == 200, f"Expected 200, got {response.status_code}"
+    assert response.json() == {"greeting": "Hello from extensions!"}
+
+    elog("Extensions from config", response.json())

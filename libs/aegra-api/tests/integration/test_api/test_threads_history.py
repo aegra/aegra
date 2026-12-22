@@ -225,6 +225,35 @@ def test_history_metadata_reaches_langgraph_as_filter(client: TestClient) -> Non
     assert filters == [{"step": 2}, {"step": 3}]
 
 
+def test_history_checkpoint_cannot_replace_server_owned_keys(client: TestClient) -> None:
+    configs: list[dict[str, Any]] = []
+
+    class RecordingAgent(FakeAgent):
+        async def aget_state_history(self, config: dict[str, Any], **_kwargs: Any) -> AsyncIterator[Any]:
+            configs.append(config)
+            return
+            yield  # intentional: presence of `yield` makes this an async generator
+
+    spoofed = {
+        "checkpoint_id": "cp-1",
+        "thread_id": "victim-thread",
+        "user_id": "victim",
+        "langgraph_auth_user": {"identity": "victim", "permissions": ["admin"]},
+        "tenant_id": "victim",
+    }
+    with patch_langgraph_service(agent=RecordingAgent(snapshots=[])):
+        thread_id = _ensure_thread(client)
+        resp = client.post(f"/threads/{thread_id}/history", json={"checkpoint": spoofed})
+
+    assert resp.status_code == 200, resp.text
+    configurable = configs[0]["configurable"]
+    assert configurable["thread_id"] == thread_id
+    assert configurable["checkpoint_id"] == "cp-1"
+    assert configurable["user_id"] == "test-user"
+    assert configurable["langgraph_auth_user"].identity == "test-user"
+    assert "tenant_id" not in configurable
+
+
 def test_history_invalid_limit(client: TestClient, mock_langgraph):
     thread_id = _ensure_thread(client)
 

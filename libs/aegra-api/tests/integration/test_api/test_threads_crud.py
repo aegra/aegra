@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage
 from langgraph.types import StateSnapshot
 from psycopg import Error as PsycopgError
 from sqlalchemy import Select, Update
@@ -24,6 +25,7 @@ from tests.fixtures.database import (
     apply_thread_metadata_merge,
     override_get_session_dep,
 )
+from tests.fixtures.langgraph import make_snapshot, make_task
 from tests.fixtures.session_fixtures import BasicSession, ThreadSession, override_session_dependency
 from tests.fixtures.test_helpers import DummyRun, DummyThread
 
@@ -1152,7 +1154,7 @@ class TestThreadStateCheckpoint:
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
 
         class Session(DummySessionBase):
-            async def scalar(self, _stmt):
+            async def scalar(self, _stmt: Any) -> Any:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
@@ -1162,9 +1164,10 @@ class TestThreadStateCheckpoint:
         mock_agent = AsyncMock()
 
         mock_snapshot = Mock(spec=StateSnapshot)
-        mock_snapshot.values = {"foo": "bar"}
+        mock_snapshot.values = {"foo": "bar", "messages": [HumanMessage(content="outer")]}
         mock_snapshot.next = []
-        mock_snapshot.tasks = []
+        child = make_snapshot({"messages": [HumanMessage(content="inner")]}, {"configurable": {}})
+        mock_snapshot.tasks = [make_task(state=child)]
         mock_snapshot.interrupts = []
         mock_snapshot.metadata = {}
         mock_snapshot.config = {"configurable": {"checkpoint_id": "cp-target"}}
@@ -1177,11 +1180,13 @@ class TestThreadStateCheckpoint:
             mock_service = mock_get_service.return_value
             mock_service.get_graph = create_get_graph_mock(return_value=mock_agent)
 
-            resp = client.get("/threads/test-123/state/cp-target")
+            resp = client.get("/threads/test-123/state/cp-target?subgraphs=true")
             assert resp.status_code == 200
             state = resp.json()
             assert state["checkpoint"]["checkpoint_id"] == "cp-target"
             assert state["values"]["foo"] == "bar"
+            assert state["values"]["messages"][0]["role"] == "human"
+            assert state["tasks"][0]["state"]["values"]["messages"][0]["role"] == "human"
 
 
 class TestThreadStateCheckpointPost:

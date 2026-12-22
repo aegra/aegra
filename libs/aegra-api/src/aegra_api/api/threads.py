@@ -117,9 +117,16 @@ def _resolve_sort(request: ThreadSearchRequest) -> tuple[Any, bool]:
 def _state_response(state: ThreadState) -> ThreadState:
     """Add message roles at the HTTP boundary, keeping the cached snapshot unchanged."""
     values = with_message_roles(state.values)
-    if values is state.values:
+    tasks = state.tasks
+    for index, task in enumerate(state.tasks):
+        child = task.get("state")
+        if isinstance(child, ThreadState):
+            if tasks is state.tasks:
+                tasks = state.tasks.copy()
+            tasks[index] = {**task, "state": _state_response(child)}
+    if values is state.values and tasks is state.tasks:
         return state
-    return state.model_copy(update={"values": values})
+    return state.model_copy(update={"values": values, "tasks": tasks})
 
 
 def _serialize_thread_summary(thread_orm: ThreadORM, default_metadata: dict[str, Any] | None = None) -> ThreadSummary:

@@ -1,6 +1,7 @@
 """Unit tests for ThreadStateService."""
 
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
@@ -56,7 +57,7 @@ def test_convert_snapshot_to_thread_state_basic():
 
 
 @pytest.mark.parametrize("output", [0, [], False, "hello", [1, 2]])
-def test_run_serializes_non_object_output(output) -> None:
+def test_run_serializes_non_object_output(output: Any) -> None:
     run = Run.model_construct(output=output)
     assert run.model_dump(mode="json", include={"output"}, warnings="error") == {"output": output}
 
@@ -64,7 +65,7 @@ def test_run_serializes_non_object_output(output) -> None:
 @pytest.mark.parametrize(
     "message", [HumanMessage(content="hi"), SystemMessage(content="hi"), ToolMessage(content="hi", tool_call_id="1")]
 )
-def test_message_roles_round_trip(message) -> None:
+def test_message_roles_round_trip(message: HumanMessage | SystemMessage | ToolMessage) -> None:
     response = with_message_roles({"messages": [message]})
     request = RunCreate(assistant_id="a", input=response)
     assert convert_to_messages(request.input["messages"]) == [message]

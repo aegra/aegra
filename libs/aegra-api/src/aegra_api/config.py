@@ -35,7 +35,7 @@ class HttpConfig(TypedDict, total=False):
     disable_webhooks: bool
     """Stop run-completion webhook calls; requests that set a webhook get a 422"""
     disable_mcp: bool
-    """Disable MCP (Model Context Protocol) endpoint. Default: False (enabled)."""
+    """True disables /mcp, False requires a compatible MCP SDK. Omitted: enabled when the SDK is installed."""
 
 
 class WebhookUrlPolicyConfig(TypedDict, total=False):

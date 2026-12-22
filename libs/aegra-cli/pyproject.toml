@@ -28,7 +28,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["aegra-api[mcp]~=0.14.0"]
+# Unpinned: the core aegra-api dependency already sets the version for both.
+mcp = ["aegra-api[mcp]"]
 debug = ["debugpy>=1.8"]
 
 [project.scripts]

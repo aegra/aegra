@@ -491,7 +491,11 @@ def _mcp_enabled(http_config: HttpConfig | None) -> bool:
 
     if disabled is False:
         raise ConfigError(_MCP_INSTALL_HINT)
-    logger.info("Skipping MCP adapter. " + _MCP_INSTALL_HINT)
+    logger.warning(
+        "MCP endpoint /mcp is not being served: no compatible MCP SDK is installed. "
+        + _MCP_INSTALL_HINT
+        + " Set http.disable_mcp to true to silence this warning."
+    )
     return False
 
 

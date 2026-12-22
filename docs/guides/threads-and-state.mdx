@@ -111,6 +111,8 @@ print(state["interrupts"])
 print(state["checkpoint"]["checkpoint_id"])
 ```
 
+Tasks returned by thread state and checkpoint history endpoints include a `path` field when LangGraph provides a non-null task path. Tuple paths are serialized as JSON arrays, including nested tuples. For example, a `Send` task may have a path of `["__pregel_push", 1, false]`. The LangGraph SDK uses these paths to reconstruct subagent history.
+
 ## Updating thread state
 
 You can modify thread state directly, for example to inject data or correct values:

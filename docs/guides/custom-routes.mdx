@@ -157,6 +157,29 @@ Without `allow_origin_regex`, the default is `allow_origins: ["*"]` with `allow_
 
 Note: the `allow_credentials` default only recognizes an exact `["*"]` or `"*"`. A wildcard mixed with other concrete origins (e.g. `["*", "https://example.com"]`) currently still defaults `allow_credentials` to `true`, even though Starlette treats that list as allow-all — [tracked in #633](https://github.com/aegra/aegra/issues/633). Set `allow_credentials` explicitly if you use a mixed list.
 
+## Application settings
+
+Keep your custom routes' own settings in the same config file, under the reserved `extensions` key, and read them with `get_extensions()`:
+
+```json
+{
+  "http": { "app": "./custom_routes.py:app" },
+  "extensions": {
+    "my_app": { "greeting": "Hello!" }
+  }
+}
+```
+
+```python
+from aegra_api.config import get_extensions
+
+@app.get("/custom/greeting")
+async def greeting() -> dict[str, str]:
+    return {"message": get_extensions().get("my_app", {}).get("greeting", "Hi")}
+```
+
+Aegra never interprets anything under `extensions`. See the [configuration reference](/reference/configuration#extensions) for details.
+
 ## Configuration reference
 
 | Option | Type | Default | Description |

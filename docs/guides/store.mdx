@@ -88,7 +88,7 @@ Items written without a `ttl` get `default_ttl` (in minutes). Pass `ttl` to set 
 
 ```python
 await client.store.put_item(
-    namespace=["users", "alice", "scratch"],
+    ["users", "alice", "scratch"],
     key="draft",
     value={"text": "..."},
     ttl=60,  # expires in an hour
@@ -99,7 +99,7 @@ By default every read restarts the clock (`refresh_on_read`). Pass `refresh_ttl=
 
 ```python
 item = await client.store.get_item(
-    namespace=["users", "alice", "scratch"],
+    ["users", "alice", "scratch"],
     key="draft",
     refresh_ttl=False,
 )

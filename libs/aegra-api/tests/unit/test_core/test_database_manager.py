@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 # Adjust the import path to match your project structure
-from aegra_api.core.database import DatabaseManager
+from aegra_api.core.database import _STORE_SWEEPER_STOP_TIMEOUT_SECONDS, DatabaseManager
 from aegra_api.settings import settings
 
 
@@ -266,7 +266,7 @@ class TestDatabaseManager:
     ) -> None:
         order: list[str] = []
         store = mock_db_deps["store_instance"]
-        store.stop_ttl_sweeper.side_effect = lambda: order.append("sweeper")
+        store.stop_ttl_sweeper.side_effect = lambda **_: order.append("sweeper")
         mock_db_deps["pool_instance"].close.side_effect = lambda: order.append("pool")
         mock_db_deps["load_store_config"].return_value = {"ttl": {}}
         await db_manager.initialize()
@@ -274,6 +274,7 @@ class TestDatabaseManager:
         await db_manager.close()
 
         assert order == ["sweeper", "pool"]
+        store.stop_ttl_sweeper.assert_awaited_once_with(timeout=_STORE_SWEEPER_STOP_TIMEOUT_SECONDS)
 
     @staticmethod
     def _assert_released(manager: DatabaseManager, deps: dict[str, Any]) -> None:

@@ -12,6 +12,9 @@ from aegra_api.settings import settings
 
 logger = structlog.get_logger(__name__)
 
+# Bounded so a sweep blocked on a row lock cannot hang shutdown; on timeout the sweep task is cancelled.
+_STORE_SWEEPER_STOP_TIMEOUT_SECONDS = 5.0
+
 
 class DatabaseManager:
     """Manages database connections and LangGraph persistence components"""
@@ -125,7 +128,7 @@ class DatabaseManager:
             try:
                 # Stopped before the pool closes: a sweep in flight would otherwise hit a closed pool.
                 if store:
-                    await store.stop_ttl_sweeper()
+                    await store.stop_ttl_sweeper(timeout=_STORE_SWEEPER_STOP_TIMEOUT_SECONDS)
             finally:
                 if engine:
                     await engine.dispose()

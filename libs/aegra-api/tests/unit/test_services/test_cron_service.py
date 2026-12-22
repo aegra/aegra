@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy.dialects import postgresql
 
 from aegra_api.models.crons import (
     CronCountRequest,
@@ -1139,7 +1140,9 @@ class TestGetDueCrons:
         self,
         cron_service: CronService,
         mock_session: AsyncMock,
+        mock_langgraph_service: Mock,
     ) -> None:
+        mock_langgraph_service.list_graphs.return_value = {" ": "test.py"}
         due = [_make_cron_orm(cron_id="c1"), _make_cron_orm(cron_id="c2")]
         # Phase 1: SELECT cron_id FOR UPDATE SKIP LOCKED -> rows yielding (cron_id,)
         ids_result = Mock()
@@ -1151,6 +1154,10 @@ class TestGetDueCrons:
 
         result = await cron_service.get_due_crons()
         assert len(result) == 2
+        claim = mock_session.execute.await_args_list[0].args[0]
+        sql = str(claim.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+        assert "assistant.graph_id IN (' ')" in sql
+        assert "FOR UPDATE OF crons SKIP LOCKED" in sql
         assert mock_session.execute.await_count == 2
         mock_session.commit.assert_awaited_once()
 

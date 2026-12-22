@@ -552,7 +552,10 @@ def test_mcp_unavailable(monkeypatch: pytest.MonkeyPatch, sdk_version: str | Non
         return sdk_version
 
     monkeypatch.setattr(main_module, "version", sdk_metadata)
-    assert not main_module._mcp_enabled(None)
+    with patch.object(main_module, "logger") as mock_logger:
+        assert not main_module._mcp_enabled(None)
+    mock_logger.warning.assert_called_once()
+    assert "aegra-api[mcp]" in mock_logger.warning.call_args.args[0]
     with pytest.raises(ConfigError, match="aegra-api"):
         main_module._mcp_enabled({"disable_mcp": False})
 
@@ -560,7 +563,9 @@ def test_mcp_unavailable(monkeypatch: pytest.MonkeyPatch, sdk_version: str | Non
 @pytest.mark.unit
 def test_mcp_disabled_skips_sdk_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main_module, "version", lambda name: pytest.fail("unexpected SDK lookup"))
-    assert not main_module._mcp_enabled({"disable_mcp": True})
+    with patch.object(main_module, "logger") as mock_logger:
+        assert not main_module._mcp_enabled({"disable_mcp": True})
+    mock_logger.warning.assert_not_called()
 
 
 @pytest.mark.unit

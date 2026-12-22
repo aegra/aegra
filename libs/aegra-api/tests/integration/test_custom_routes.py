@@ -9,6 +9,13 @@ from fastapi.testclient import TestClient
 
 from aegra_api.config import load_http_config
 from aegra_api.core.app_loader import load_custom_app
+from aegra_api.settings import settings
+
+
+@pytest.fixture(autouse=True)
+def _discover_config_from_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the config from the test's working directory, not an `AEGRA_CONFIG` set in the environment."""
+    monkeypatch.setattr(settings.app, "AEGRA_CONFIG", None)
 
 
 @pytest.fixture

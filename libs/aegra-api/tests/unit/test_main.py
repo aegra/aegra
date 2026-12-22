@@ -2,11 +2,14 @@
 
 import importlib
 import json
+import re
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import FastAPI
 
 import aegra_api.main as main_module
 from aegra_api.config import ConfigError
@@ -599,3 +602,38 @@ async def test_mcp_route_and_session_share_lifespan(
                 manager.assert_not_called()
         if enabled:
             session.__aexit__.assert_awaited_once()
+
+
+@pytest.fixture
+def broken_mcp_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report a compatible SDK while making the adapter module fail to import."""
+    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+    monkeypatch.setitem(sys.modules, "aegra_api.adapters.mcp_adapter", None)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("broken_mcp_adapter")
+def test_create_app_gives_install_hint_when_mcp_adapter_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "load_http_config", lambda: None)
+
+    with pytest.raises(ConfigError, match=re.escape("aegra-api[mcp]")) as exc_info:
+        main_module.create_app()
+
+    assert isinstance(exc_info.value.__cause__, ImportError)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("broken_mcp_adapter")
+async def test_lifespan_gives_install_hint_and_cleans_up_when_mcp_adapter_import_fails(
+    lifespan_events: list[str],
+) -> None:
+    app = FastAPI()
+    app.state.aegra_mcp_enabled = True
+
+    with pytest.raises(ConfigError, match=re.escape("aegra-api[mcp]")) as exc_info:
+        async with main_module.lifespan(app):
+            pytest.fail("startup should not complete")
+
+    assert isinstance(exc_info.value.__cause__, ImportError)
+    assert lifespan_events[-1] == "db.close"

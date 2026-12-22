@@ -5147,6 +5147,18 @@
             "title": "Command",
             "description": "Command for resuming interrupted runs with state updates or navigation"
           },
+          "strict_resume": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strict Resume",
+            "description": "Accepted for SDK compatibility. Aegra does not advertise strict_resume in /info, so this flag does not change how interrupts are resumed."
+          },
           "interrupt_before": {
             "anyOf": [
               {

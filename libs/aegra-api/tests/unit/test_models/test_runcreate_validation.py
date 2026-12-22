@@ -287,6 +287,7 @@ class TestRunCreateUnknownKeys:
             "stream_mode": "values",
             "stream_subgraphs": False,
             "stream_resumable": False,
+            "strict_resume": True,
         }
 
         RunCreate.model_validate(body)

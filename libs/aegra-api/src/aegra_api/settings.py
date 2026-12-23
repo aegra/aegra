@@ -553,6 +553,11 @@ class RedisSettings(EnvBase):
             _parse_sentinel_url(self.REDIS_URL)
         return self
 
+    # Values-mode events hold the whole graph state, so deployments need
+    # control over replay bounds to fit their Redis memory budget.
+    REDIS_REPLAY_TTL_SECONDS: int = Field(default=600, gt=0)
+    REDIS_REPLAY_MAX_EVENTS: int = Field(default=10_000, gt=0)
+
 
 class WorkerSettings(EnvBase):
     """Worker configuration for background graph execution.

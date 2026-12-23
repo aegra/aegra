@@ -1,12 +1,45 @@
 """Route merging utilities for combining custom apps with Aegra core routes"""
 
-from collections.abc import Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 
 import structlog
 from fastapi import FastAPI
+from starlette.applications import Starlette
+from starlette.routing import Mount, Route
+from starlette.types import ASGIApp
 
 logger = structlog.get_logger(__name__)
+
+
+class McpRoute(Route):
+    """An MCP endpoint with a lifespan bound to its own session manager."""
+
+    def __init__(self, endpoint: ASGIApp, lifespan: Callable[[], AbstractAsyncContextManager[None]]) -> None:
+        super().__init__(
+            "/mcp",
+            endpoint=endpoint,
+            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        )
+        self.lifespan = lifespan
+
+
+@asynccontextmanager
+async def mcp_lifespan(app: Starlette) -> AsyncIterator[None]:
+    """Start the MCP sessions served by this app and its mounts."""
+    async with AsyncExitStack() as stack:
+        pending = list(reversed(app.routes))
+        seen: set[int] = set()
+        while pending:
+            route = pending.pop()
+            if id(route) in seen:
+                continue
+            seen.add(id(route))
+            if isinstance(route, McpRoute):
+                await stack.enter_async_context(route.lifespan())
+            elif isinstance(route, Mount):
+                pending.extend(reversed(route.routes))
+        yield
 
 
 def merge_lifespans(user_app: FastAPI, core_lifespan: Callable) -> FastAPI:

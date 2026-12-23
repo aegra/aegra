@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 
 import aegra_api.main as main_module
-from aegra_api.config import ConfigError
+from aegra_api.config import ConfigError, HttpConfig
 from aegra_api.core import auth_middleware
 from aegra_api.observability.base import get_observability_manager
 from aegra_api.services import run_preparation, webhook_policy
@@ -581,28 +581,26 @@ def test_mcp_installed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-@pytest.mark.parametrize("enabled", [True, False])
-async def test_mcp_route_and_session_share_lifespan(
-    monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str], enabled: bool
-) -> None:
+@pytest.mark.usefixtures("lifespan_events")
+async def test_mcp_session_starts_only_for_the_app_that_mounted_it(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
-    monkeypatch.setattr(main_module, "load_http_config", lambda: {"disable_mcp": not enabled})
-    with (
-        patch("aegra_api.adapters.mcp_adapter._session_manager", None),
-        patch("aegra_api.adapters.mcp_adapter._mcp_server", None),
-        patch("aegra_api.adapters.mcp_adapter.StreamableHTTPSessionManager") as manager,
-    ):
-        app = main_module.create_app()
-        assert any(getattr(route, "path", None) == "/mcp" for route in app.routes) is enabled
+    config: HttpConfig = {"disable_mcp": False}
+    monkeypatch.setattr(main_module, "load_http_config", lambda: config)
+    with patch("aegra_api.adapters.mcp_adapter.StreamableHTTPSessionManager") as manager:
+        enabled = main_module.create_app()
+        config["disable_mcp"] = True
+        disabled = main_module.create_app()
+        manager.assert_called_once()
+        assert any(getattr(route, "path", None) == "/mcp" for route in enabled.routes)
+        assert all(getattr(route, "path", None) != "/mcp" for route in disabled.routes)
+
         session = manager.return_value.run.return_value
-        async with main_module.lifespan(app):
-            if enabled:
-                session.__aenter__.assert_awaited_once()
-                session.__aexit__.assert_not_awaited()
-            else:
-                manager.assert_not_called()
-        if enabled:
-            session.__aexit__.assert_awaited_once()
+        async with main_module.lifespan(disabled):
+            session.__aenter__.assert_not_awaited()
+        async with main_module.lifespan(enabled):
+            session.__aenter__.assert_awaited_once()
+            session.__aexit__.assert_not_awaited()
+        session.__aexit__.assert_awaited_once()
 
 
 @pytest.fixture
@@ -626,32 +624,42 @@ def test_create_app_gives_install_hint_when_mcp_adapter_import_fails(monkeypatch
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("lifespan_events")
-async def test_mcp_responds_when_lifespan_runs_on_an_embedding_app(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An outer app that mounts Aegra and runs its lifespan must also start the MCP session manager."""
+@pytest.mark.parametrize("multiple_mounts", [False, True], ids=["root-mount", "multiple-mounts"])
+async def test_mcp_responds_when_lifespan_runs_on_an_embedding_app(
+    monkeypatch: pytest.MonkeyPatch, multiple_mounts: bool
+) -> None:
     monkeypatch.setattr(main_module, "load_http_config", lambda: None)
-    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._session_manager", None)
-    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._mcp_server", None)
     outer = FastAPI()
-    outer.mount("/", main_module.create_app())
+    first = main_module.create_app()
+    if multiple_mounts:
+        nested = FastAPI()
+        nested.mount("/first", first)
+        nested.mount("/second", main_module.create_app())
+        outer.mount("/apps", nested)
+        outer.mount("/alias", first)
+        paths = ["/apps/first/mcp", "/apps/second/mcp", "/alias/mcp"]
+    else:
+        outer.mount("/", first)
+        paths = ["/mcp"]
     transport = httpx.ASGITransport(app=outer, raise_app_exceptions=False)
 
     async with (
         main_module.lifespan(outer),
         httpx.AsyncClient(transport=transport, base_url="http://localhost") as client,
     ):
-        response = await client.post(
-            "/mcp",
-            headers={"Accept": "application/json, text/event-stream"},
-            json={
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2025-06-18",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "1"},
+        for path in paths:
+            response = await client.post(
+                path,
+                headers={"Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
                 },
-            },
-        )
-
-    assert response.status_code == 200, response.text
+            )
+            assert response.status_code == 200, response.text

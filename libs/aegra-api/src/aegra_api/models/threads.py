@@ -254,8 +254,6 @@ class ThreadSearchRequest(BaseModel):
 
 
 class ThreadCountRequest(BaseModel):
-    """Request model for thread count"""
-
     metadata: dict[str, Any] | None = Field(None, description="Metadata filters")
     values: dict[str, Any] | None = Field(
         None,

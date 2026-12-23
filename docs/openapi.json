@@ -1647,7 +1647,7 @@
           "Threads"
         ],
         "summary": "Count Threads",
-        "description": "Count threads matching filters.\n\nArgs:\n    request: Thread count filter parameters (status, metadata, values).\n    user: The authenticated user making the request.\n    session: Database async session.\n\nReturns:\n    The integer count of matching threads owned by the user.",
+        "description": "Count matching threads using the same authorization and filters as thread search.",
         "operationId": "count_threads_threads_count_post",
         "requestBody": {
           "content": {
@@ -5947,8 +5947,7 @@
           }
         },
         "type": "object",
-        "title": "ThreadCountRequest",
-        "description": "Request model for thread count"
+        "title": "ThreadCountRequest"
       },
       "ThreadCreate": {
         "properties": {

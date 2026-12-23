@@ -1112,16 +1112,7 @@ async def count_threads(
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> int:
-    """Count threads matching filters.
-
-    Args:
-        request: Thread count filter parameters (status, metadata, values).
-        user: The authenticated user making the request.
-        session: Database async session.
-
-    Returns:
-        The integer count of matching threads owned by the user.
-    """
+    """Count matching threads using the same authorization and filters as thread search."""
     ctx = build_auth_context(user, "threads", "search")
     value = request.model_dump(exclude_none=True)
     filters = await handle_event(ctx, value)

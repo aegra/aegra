@@ -754,6 +754,32 @@ class TestSearchThreads:
         assert "limit" in resp.text
 
 
+class _ThreadCountSession(ThreadSession):
+    async def scalar(self, stmt: Any) -> int:
+        """Filter threads based on whereclause conditions in the statement."""
+        if stmt is None or not hasattr(stmt, "whereclause") or stmt.whereclause is None:
+            return len(self.threads)
+
+        clauses = getattr(stmt.whereclause, "clauses", [stmt.whereclause])
+        filtered = list(self.threads)
+        for clause in clauses:
+            left_name = getattr(getattr(clause, "left", None), "key", None) or str(getattr(clause, "left", ""))
+            right_val = getattr(getattr(clause, "right", None), "value", None)
+
+            if "status" in left_name and right_val is not None:
+                filtered = [t for t in filtered if getattr(t, "status", None) == right_val]
+            elif left_name in {"metadata_json", "values_json"} and isinstance(right_val, dict):
+                filtered = [
+                    t
+                    for t in filtered
+                    if isinstance(getattr(t, left_name, None), dict)
+                    and all(getattr(t, left_name, {}).get(k) == v for k, v in right_val.items())
+                ]
+            elif "user_id" in left_name and right_val is not None:
+                filtered = [t for t in filtered if getattr(t, "user_id", None) == right_val]
+        return len(filtered)
+
+
 class TestCountThreads:
     """Test POST /threads/count endpoint."""
 
@@ -769,7 +795,7 @@ class TestCountThreads:
         ]
 
         threads[0].values_json = {"phase": "ready"}
-        override_session_dependency(app, ThreadSession, threads=threads)
+        override_session_dependency(app, _ThreadCountSession, threads=threads)
         return make_client(app)
 
     def test_count_threads_no_filters(self: Self, client: TestClient) -> None:

@@ -1,6 +1,7 @@
 """Integration tests for assistants CRUD operations"""
 
 import secrets
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -833,7 +834,7 @@ class TestGetAssistantSubgraphs:
 class TestGetAssistantSubgraphByNamespace:
     """Test GET /assistants/{assistant_id}/subgraphs/{namespace}"""
 
-    def test_get_assistant_subgraph_by_namespace(self, client, mock_assistant_service) -> None:
+    def test_get_assistant_subgraph_by_namespace(self, client: TestClient, mock_assistant_service: AsyncMock) -> None:
         """Test getting specific subgraph by namespace"""
         subgraphs = {
             "subgraph_1": {
@@ -850,7 +851,9 @@ class TestGetAssistantSubgraphByNamespace:
         assert "subgraph_1" in data
         mock_assistant_service.get_assistant_subgraph.assert_called_once_with("test-assistant-123", "subgraph_1", False)
 
-    def test_get_assistant_subgraph_by_namespace_with_recurse(self, client, mock_assistant_service) -> None:
+    def test_get_assistant_subgraph_by_namespace_with_recurse(
+        self, client: TestClient, mock_assistant_service: AsyncMock
+    ) -> None:
         """Test getting specific subgraph by namespace with recurse=true"""
         subgraphs = {
             "subgraph_1": {"nodes": []},
@@ -865,7 +868,9 @@ class TestGetAssistantSubgraphByNamespace:
         assert "subgraph_1" in data
         mock_assistant_service.get_assistant_subgraph.assert_called_once_with("test-assistant-123", "subgraph_1", True)
 
-    def test_get_assistant_subgraph_by_namespace_not_found(self, client, mock_assistant_service) -> None:
+    def test_get_assistant_subgraph_by_namespace_not_found(
+        self, client: TestClient, mock_assistant_service: AsyncMock
+    ) -> None:
         """Test 404 when namespace is not found"""
         mock_assistant_service.get_assistant_subgraph.side_effect = HTTPException(
             status_code=404, detail="Subgraph namespace 'missing' not found"

@@ -243,6 +243,29 @@ class TestDevCommand:
                 port_idx = call_args.index("--port")
                 assert call_args[port_idx + 1] == "3000"
 
+    @pytest.mark.parametrize(
+        ("dotenv", "expected"),
+        [("", "true"), ("RECOVER_ORPHANED_RUNS_ON_STARTUP=false\n", "false")],
+    )
+    def test_dev_turns_on_orphan_recovery_unless_set(
+        self, cli_runner: CliRunner, tmp_path: Path, dotenv: str, expected: str
+    ) -> None:
+        """The dev server is the only instance: it may end runs its last process left running."""
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            Path(".env").write_text(dotenv)
+
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch("aegra_cli.cli.subprocess.Popen") as mock_popen,
+            ):
+                os.environ.pop("RECOVER_ORPHANED_RUNS_ON_STARTUP", None)
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check"])
+
+                assert result.exit_code == 0, result.output
+                assert os.environ["RECOVER_ORPHANED_RUNS_ON_STARTUP"] == expected
+
     def test_dev_port_from_env_var(self, cli_runner: CliRunner, tmp_path: Path) -> None:
         """Test that dev command picks up PORT from env var when no CLI flag is passed."""
         with cli_runner.isolated_filesystem(temp_dir=tmp_path):

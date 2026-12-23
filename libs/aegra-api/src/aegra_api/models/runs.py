@@ -15,7 +15,8 @@ from pydantic import (
 )
 from pydantic.config import JsonDict
 
-from aegra_api.utils.status_compat import validate_run_status
+from aegra_api.models.enums import MULTITASK_DEFAULT, MultitaskStrategy
+from aegra_api.utils.status_compat import public_run_status, validate_run_status
 
 logger = structlog.getLogger(__name__)
 
@@ -96,9 +97,14 @@ class RunCreate(BaseModel):
         description="Behavior after stateless run completes: 'delete' (default) removes the ephemeral thread, 'keep' preserves it.",
     )
 
-    multitask_strategy: str | None = Field(
+    multitask_strategy: MultitaskStrategy | None = Field(
         None,
-        description="Strategy for handling concurrent runs on same thread: 'reject', 'interrupt', 'rollback', or 'enqueue'.",
+        description="How to handle a new run when the thread already has an active run. "
+        "'enqueue' (default) queues it to run after; 'reject' returns 409; "
+        "'interrupt' cancels the active run then starts this one; 'rollback' cancels the active "
+        "run (kept as interrupted) and forks this run from the checkpoint preceding it, reverting "
+        "that run's writes. With no active run every strategy simply starts the run. None defaults "
+        "to 'enqueue'.",
     )
     webhook: str | None = Field(
         None,
@@ -260,7 +266,8 @@ class RunsCancel(BaseModel):
 class Run(BaseModel):
     """Run entity model
 
-    Status values: pending, running, error, success, timeout, interrupted
+    Status values: pending, running, error, success, timeout, interrupted.
+    A run parked behind another (internal 'queued') is reported as 'pending'.
     """
 
     model_config = ConfigDict(from_attributes=True)
@@ -269,7 +276,8 @@ class Run(BaseModel):
     thread_id: str = Field(..., description="Thread this run belongs to.")
     assistant_id: str = Field(..., description="Assistant that is executing this run.")
     status: str = Field(
-        "pending", description="Current run status: pending, running, error, success, timeout, or interrupted."
+        "pending",
+        description="Current run status: pending (includes runs enqueued behind another run), running, error, success, timeout, or interrupted.",
     )
     input: Any = Field(None, description="Input provided to the run: any JSON value. None for checkpoint-only resume.")
     output: Any = Field(
@@ -285,6 +293,9 @@ class Run(BaseModel):
     user_id: str = Field(..., description="Identifier of the user who owns this run.")
     created_at: datetime = Field(..., description="Timestamp when the run was created.")
     updated_at: datetime = Field(..., description="Timestamp when the run was last updated.")
+    multitask_strategy: MultitaskStrategy = Field(
+        MULTITASK_DEFAULT, description="How the run was admitted against the thread's other runs (see RunCreate)."
+    )
 
     @field_validator("status", mode="before")
     @classmethod
@@ -292,7 +303,7 @@ class Run(BaseModel):
         """Validate status conforms to API specification."""
         if not isinstance(v, str):
             raise ValueError(f"Status must be a string, got {type(v)}")
-        return validate_run_status(v)
+        return validate_run_status(public_run_status(v))
 
 
 def _drop_required(schema: JsonDict) -> None:
@@ -320,6 +331,7 @@ RunSelectField = Literal[
     "user_id",
     "created_at",
     "updated_at",
+    "multitask_strategy",
 ]
 
 

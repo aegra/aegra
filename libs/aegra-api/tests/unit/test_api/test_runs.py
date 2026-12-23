@@ -29,7 +29,7 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import Run, RunCreate, RunStatus, User
 from aegra_api.models.runs import RunSelectField
 from aegra_api.services.graph_factory import _FACTORY_CONTEXT_TYPES
-from aegra_api.services.run_preparation import _apply_create_run_auth
+from aegra_api.services.run_preparation import Admission, _apply_create_run_auth
 
 
 class TestRunsEndpoints:
@@ -103,6 +103,10 @@ class TestRunsEndpoints:
 
             # DB setup: first scalar = thread ownership check (None = new thread), second = assistant
             mock_session.scalar.side_effect = [None, sample_assistant]
+            # No in-flight run on the thread → multitask gate lets this run start now.
+            no_active = MagicMock()
+            no_active.all.return_value = []
+            mock_session.scalars.return_value = no_active
 
             result = await create_run(thread_id, request, mock_user, mock_session)
 
@@ -319,6 +323,49 @@ class TestRunsEndpoints:
             {"status": "success", "run_id": "run-0", "created_at": "2026-11-01T00:00:00+00:00"}
         ]
 
+    @pytest.mark.asyncio
+    async def test_list_runs_with_select_reports_a_parked_run_as_pending(
+        self, mock_user: User, mock_session: AsyncMock
+    ) -> None:
+        row = RunORM(run_id="run-0", thread_id="t", assistant_id="agent", user_id=mock_user.identity, status="queued")
+        mock_result = MagicMock()
+        mock_result.all.return_value = [row]
+        mock_session.scalars.return_value = mock_result
+
+        response = await list_runs(
+            "t", limit=10, offset=0, status=None, fields=["run_id", "status"], user=mock_user, session=mock_session
+        )
+
+        # The internal park state never reaches the wire, with or without ``select``.
+        assert json.loads(response.body) == [{"run_id": "run-0", "status": "pending"}]
+
+    @pytest.mark.asyncio
+    async def test_list_runs_with_select_reads_multitask_strategy_from_its_column(
+        self, mock_user: User, mock_session: AsyncMock
+    ) -> None:
+        row = RunORM(
+            run_id="run-0",
+            thread_id="t",
+            assistant_id="agent",
+            user_id=mock_user.identity,
+            status="success",
+            execution_params={"behavior": {"multitask_strategy": "rollback"}},
+        )
+        mock_result = MagicMock()
+        mock_result.all.return_value = [row]
+        mock_session.scalars.return_value = mock_result
+
+        response = await list_runs(
+            "t", limit=10, offset=0, status=None, fields=["multitask_strategy"], user=mock_user, session=mock_session
+        )
+
+        stmt = mock_session.scalars.await_args.args[0]
+        selected = str(stmt.compile(dialect=postgresql.dialect())).split("FROM")[0]
+        # Derived from execution_params, so that column is the one loaded (plus the primary key).
+        assert "runs.execution_params" in selected
+        assert "runs.output" not in selected
+        assert json.loads(response.body) == [{"multitask_strategy": "rollback"}]
+
     def test_run_select_fields_cover_every_run_field(self) -> None:
         assert set(get_args(RunSelectField)) == set(Run.model_fields)
 
@@ -364,8 +411,12 @@ class TestRunsEndpoints:
                 mock_session, run_id, thread_id, user_id=mock_user.identity, webhook_job=None
             )
             mock_interrupt.assert_called_once_with(run_id)
-            mock_session.execute.assert_not_awaited()
-            mock_session.commit.assert_not_awaited()
+            # A live worker owns it: the only write is the stop stamp, so a lost pub/sub message or a
+            # task ignoring it still ends the run (heartbeat, reaper, timeout sweep).
+            stamp = mock_session.execute.await_args.args[0]
+            mock_session.execute.assert_awaited_once()
+            assert "_interrupt_requested_at" in str(stamp.compile(compile_kwargs={"literal_binds": True}))
+            mock_session.commit.assert_awaited_once()
             assert result.run_id == run_id
 
     @pytest.mark.asyncio
@@ -757,6 +808,12 @@ class TestCreateRunContextValidation:
             patch("aegra_api.services.run_preparation.set_thread_status", new_callable=AsyncMock) as mock_status,
             patch("aegra_api.services.run_preparation.executor.submit", new_callable=AsyncMock) as mock_submit,
             patch("aegra_api.api.runs.active_runs", {}),
+            # An idle thread: these tests are about the context, not about admission.
+            patch(
+                "aegra_api.services.run_preparation._apply_multitask_strategy",
+                new_callable=AsyncMock,
+                return_value=Admission(should_run=True, cancel_ids=[], rollback_target=None, ended=[]),
+            ),
         ):
             mock_lg_service.return_value.list_graphs.return_value = ["test-graph"]
             mock_session.scalar.side_effect = [None, assistant]

@@ -5,7 +5,6 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from langgraph_sdk.errors import BadRequestError
 
 from aegra_api.settings import settings
 from tests.e2e._utils import elog, get_e2e_client
@@ -221,8 +220,7 @@ async def test_threads_count_e2e() -> None:
         count_busy = await client.threads.count(status="busy", metadata={"search_test_tag": tag})
         assert count_busy == 0
 
-        with pytest.raises(BadRequestError):
-            await client.threads.count(values={"test_state": "val"})
+        assert await client.threads.count(metadata={"search_test_tag": tag}, values={"test_state": "val"}) == 0
     finally:
         for tid in created:
             await client.threads.delete(tid)
@@ -260,3 +258,12 @@ async def test_search_returns_422_when_limit_exceeds_cap_e2e() -> None:
         )
     assert resp.status_code == 422, resp.text
     assert "limit" in resp.text
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_search_returns_422_for_select_config_e2e() -> None:
+    """Thread config stays off search results, so selecting it fails instead of returning nothing."""
+    async with AsyncClient(base_url=settings.app.SERVER_URL, timeout=30.0) as http_client:
+        resp = await http_client.post("/threads/search", json={"limit": 10, "select": ["thread_id", "config"]})
+    assert resp.status_code == 422, resp.text

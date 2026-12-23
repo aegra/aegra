@@ -3,13 +3,13 @@ title: "Configuration"
 description: "Complete reference for the aegra.json configuration file."
 ---
 
-Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, the semantic store, and checkpointer retention (thread TTL).
+Aegra uses a JSON configuration file (`aegra.json`) to define graphs, authentication, HTTP settings, MCP behavior, the semantic store, checkpointer settings (thread TTL and the default checkpoint durability), and run-completion webhooks. It can also carry your application's own settings under `extensions`.
 
 ## Config file resolution
 
 Aegra resolves configuration files in this order:
 
-1. **`AEGRA_CONFIG` environment variable** — absolute or relative path
+1. **`AEGRA_CONFIG` environment variable** — absolute or relative path. A file it names must exist, or the server does not start; only the default `aegra.json` falls through to the next steps
 2. **`aegra.json`** in the current working directory
 3. **`langgraph.json`** in the current working directory (compatibility fallback)
 
@@ -39,6 +39,7 @@ aegra dev
     "enable_custom_route_auth": false,
     "cors": {
       "allow_origins": ["https://example.com"],
+      "allow_origin_regex": "^https://[a-z0-9-]+\\.example\\.com$",
       "allow_credentials": true
     }
   },
@@ -55,7 +56,11 @@ aegra dev
       "default_ttl": 43200,
       "sweep_interval_minutes": 5,
       "sweep_limit": 10000
-    }
+    },
+    "durability": "async"
+  },
+  "extensions": {
+    "my_app": { "default_graph_id": "agent" }
   }
 }
 ```
@@ -88,15 +93,24 @@ Define your LangGraph agents.
 {
   "graphs": {
     "agent": "./src/react_agent/graph.py:graph",
-    "custom_agent": "./src/custom/graph.py:my_graph"
+    "custom_agent": {
+      "path": "./src/custom/graph.py:my_graph",
+      "description": "Handles custom workflows"
+    }
   }
 }
 ```
 
+Each value can be a string import path or an object with a required `path` and optional `description`. The string form remains supported for backwards compatibility.
+
 | Field | Type | Description |
 |-------|------|-------------|
 | Key | `string` | Graph ID (used in API calls to identify the graph) |
-| Value | `string` | Import path in format `./path/to/file.py:variable` |
+| Value | `string \| object` | String import path or graph configuration object |
+| `path` | `string` | Required in object form; import path in format `./path/to/file.py:variable` |
+| `description` | `string \| null` | Optional. Used as the description of the graph's default assistant. |
+
+The default assistant's description is synchronized on startup when this value changes. Only system-owned assistants are synchronized; a user-created assistant with the same ID is left unchanged. If omitted or `null`, it falls back to `Default assistant for graph '<graph_id>'`. An empty string is preserved as an explicit description.
 
 The variable can be:
 
@@ -188,6 +202,8 @@ async def graph(runtime: ServerRuntime[MyContext]):
 
 Use `runtime.execution_runtime` to check whether the factory is being called for actual execution (returns the execution runtime with `.context`) or for introspection like schema extraction (returns `None`).
 
+Declaring `ServerRuntime[T]` makes `T` the contract for the run context. Aegra validates the run's context — the request's `context` (or `config.configurable` when `context` is absent) merged over the assistant's stored context — against `T` when the run is created, and rejects a context `T` cannot accept with `422` naming the offending fields. No run is created. `model_config = ConfigDict(extra="forbid")` on `T` therefore rejects unexpected keys, and fields with defaults keep a context permissive. A dataclass `T` is built as `T(**context)`, so like any dataclass it checks which keys it gets but not their types. When the context comes from `config.configurable`, keys `T` does not declare are dropped first, since `configurable` also carries keys the server sets, such as `thread_id`. A factory annotated with plain `ServerRuntime` declares no shape and receives whatever context the request carries, as a raw dict.
+
 **When to use which:**
 
 | Need | Use | Works with |
@@ -235,9 +251,9 @@ Configure custom routes and CORS.
   "http": {
     "app": "./custom_routes.py:app",
     "enable_custom_route_auth": false,
+    "disable_mcp": false,
     "cors": {
-      "allow_origins": ["https://example.com"],
-      "allow_credentials": true
+      "allow_origin_regex": "^https://[a-z0-9-]+\\.example\\.com$"
     }
   }
 }
@@ -246,11 +262,25 @@ Configure custom routes and CORS.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `app` | `string` | `None` | Import path to custom FastAPI app |
-| `enable_custom_route_auth` | `bool` | `false` | Apply Aegra auth to all custom routes |
-| `cors.allow_origins` | `list[str]` | `["*"]` | Allowed CORS origins |
-| `cors.allow_credentials` | `bool` | `false` when origins is `["*"]`, `true` otherwise | Allow credentials in CORS requests |
+| `enable_custom_route_auth` | `bool` | `false` | Require Aegra auth on every FastAPI route in the custom app. See [custom routes](/guides/custom-routes#authentication-on-custom-routes) for what it covers |
+| `disable_mcp` | `bool` | `false` | Disable the MCP (Model Context Protocol) endpoint at `/mcp` |
+| `cors.allow_origins` | `list[str]` | `["*"]` (`[]` if `allow_origin_regex` is set) | Allowed CORS origins |
+| `cors.allow_origin_regex` | `string` | `None` | Regular expression for additional allowed origins; when present without `allow_origins`, the origin-list default is `[]` |
+| `cors.allow_credentials` | `bool` | `false` with a regex or wildcard origins, `true` with concrete origins and no regex | Allow credentials in CORS requests |
+| `disable_webhooks` | `bool` | `false` | Stop all run-completion webhook calls. Requests that set `webhook` get a `422`. See [webhooks](/guides/webhooks#disable-webhooks) |
+
+When `allow_origin_regex` is non-null, it is passed to Starlette's `CORSMiddleware` and matched against the complete origin. If `allow_origins` is also provided, either the list or regex can authorize an origin. An explicit `allow_origins: ["*"]` remains a wildcard. An empty string still counts as configured; it does not match normal non-empty origins.
+
+The [MCP endpoint](/guides/mcp) reads the same `allow_origins` and `allow_origin_regex` for its Origin check, but not the `["*"]` default: only origins you list, loopback, and requests without an Origin reach `/mcp`.
+
+Note: the `allow_credentials` default only recognizes an exact `["*"]` or `"*"`. A wildcard mixed with other concrete origins (e.g. `["*", "https://example.com"]`) currently still defaults `allow_credentials` to `true`, even though Starlette treats that list as allow-all — [tracked in #633](https://github.com/aegra/aegra/issues/633). Set `allow_credentials` explicitly if you use a mixed list.
 
 See [custom routes guide](/guides/custom-routes) for details.
+
+### `disable_mcp`
+- **Type:** `boolean`
+- **Default:** `false`
+- Disable the MCP (Model Context Protocol) endpoint at `/mcp`. When enabled (default), assistants the caller can see are exposed as MCP tools. See the [MCP guide](/guides/mcp).
 
 ## `store`
 
@@ -280,9 +310,12 @@ See [semantic store guide](/guides/semantic-store) for details.
 
 ## `checkpointer`
 
-Configure thread retention (TTL). When a `ttl` block is present, every newly
-created thread gets an expiry, and a background sweep deletes or compacts
-expired threads.
+Configure thread retention (TTL) and the default checkpoint durability.
+
+### `ttl`
+
+When a `ttl` block is present, every newly created thread gets an expiry, and
+a background sweep deletes or compacts expired threads.
 
 ```json
 {
@@ -299,7 +332,7 @@ expired threads.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `ttl.strategy` | `string` | `delete` | `delete` removes the thread, its runs/crons, and all checkpoint data. `keep_latest` prunes checkpoint history but keeps the thread and its latest state, then re-arms the TTL (periodic compaction). |
+| `ttl.strategy` | `string` | `delete` | `delete` removes the thread, its runs/crons, and all checkpoint data. `keep_latest` prunes checkpoint history but keeps the thread and its latest state, then re-arms the TTL (periodic compaction). Threads using a `DeltaChannel` are skipped, since their state needs the older checkpoints. |
 | `ttl.default_ttl` | `number` | `43200` | Default thread TTL in minutes (43200 = 30 days), applied to threads created after TTL is enabled. |
 | `ttl.sweep_interval_minutes` | `number` | `5` | How often the background sweep runs. |
 | `ttl.sweep_limit` | `integer` | `10000` | Max threads processed per sweep iteration. |
@@ -308,10 +341,107 @@ Notes:
 
 - Threads with pending or running runs are skipped and swept once their runs settle.
 - Deleting an expired thread cascades to its runs and thread-bound crons.
-- Individual threads can override the default via the `ttl` field on `POST /threads`; expired threads can be cleaned immediately with `POST /threads/prune`. See the [threads guide](/guides/threads-and-state#thread-ttl).
+- Individual threads can override the default via the `ttl` field on `POST /threads`; expired threads can be cleaned immediately with `POST /threads/prune`, and `client.threads.prune(thread_ids, strategy=...)` prunes the listed threads on demand. See the [threads guide](/guides/threads-and-state#thread-ttl).
 - The `AEGRA_THREAD_TTL` environment variable replaces this block entirely when set — see [environment variables](/reference/environment-variables#thread-ttl).
 
 If neither `checkpointer.ttl` nor `AEGRA_THREAD_TTL` is configured, threads never expire.
+
+### `durability`
+
+Sets when checkpoints are written for runs that do not choose a mode themselves.
+
+```json
+{
+  "checkpointer": {
+    "durability": "exit"
+  }
+}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `durability` | `string` | unset | `sync`, `async`, or `exit`. `AEGRA_CHECKPOINT_DURABILITY` overrides it. With neither set, runs keep LangGraph's default, `async`. |
+
+Resolution order for each run:
+
+1. The run's `durability` field (or the deprecated `checkpoint_during`).
+2. The `AEGRA_CHECKPOINT_DURABILITY` environment variable.
+3. `checkpointer.durability` in `aegra.json`.
+4. LangGraph's default.
+
+An invalid value stops the server at startup. LangGraph Platform has no server-wide durability setting, so this key is specific to Aegra. See [checkpoint durability](/guides/threads-and-state#checkpoint-durability) for what each mode trades off.
+
+## `webhooks`
+
+Configure the POST Aegra sends when a run with `webhook` set finishes. The keys match LangGraph's `webhooks` block.
+
+```json
+{
+  "webhooks": {
+    "env_prefix": "LG_WEBHOOK_",
+    "headers": {
+      "Authorization": "Bearer ${{ env.LG_WEBHOOK_TOKEN }}"
+    },
+    "url": {
+      "allowed_domains": ["hooks.example.com", "*.internal.example.com"],
+      "require_https": true,
+      "allowed_ports": [443],
+      "max_url_length": 2048,
+      "disable_loopback": true,
+      "disable_private_ips": false
+    },
+    "allowed_fields": ["run_id", "thread_id", "status", "values", "error"]
+  }
+}
+```
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `env_prefix` | `string` | `"LG_WEBHOOK_"` | Environment variables referenced from `headers` must start with this prefix |
+| `headers` | `dict[str, str]` | `{}` | Headers sent with every webhook call. Values can contain `${{ env.NAME }}` |
+| `url.require_https` | `bool` | `true` (`false` without a `url` block) | Reject `http://` webhook URLs |
+| `url.allowed_domains` | `list[str]` | `[]` (any host) | Exact hosts or `*.example.com` subdomain wildcards. Exact entries skip the address checks |
+| `url.allowed_ports` | `list[int]` | `[]` (any port) | Allowed ports; a URL without one uses 443 or 80 |
+| `url.max_url_length` | `integer` | `2048` (`4096` without a `url` block) | Longest accepted webhook URL |
+| `url.disable_loopback` | `bool` | `true` | Block `localhost`, `host.docker.internal`, and loopback addresses |
+| `url.disable_private_ips` | `bool` | `false` | Block private (RFC 1918, `100.64.0.0/10`, `fc00::/7`) addresses |
+| `allowed_fields` | `list[str]` | all fields | Top-level payload keys to send |
+
+The policy applies when a run or cron is created (a violation returns `422`) and again before every call. A header that references an unset variable, an unknown key, or an invalid value stops the server at startup. See [webhooks](/guides/webhooks) for the payload, retries, and the addresses that are always blocked.
+
+## `extensions`
+
+Reserved for your application's own settings, such as those read by custom routes, auth handlers, or graph factories.
+
+```json
+{
+  "graphs": { "agent": "./src/agent/graph.py:graph" },
+  "http": { "app": "./src/app.py:app" },
+  "extensions": {
+    "my_app": { "default_graph_id": "agent" }
+  }
+}
+```
+
+Aegra guarantees that:
+
+- It never interprets or validates anything under `extensions`. The contents belong to your application, which is responsible for validating them.
+- It never adds keys of its own under `extensions`, so your keys can't collide with future Aegra settings.
+
+Nest your settings under a key named after your application, as above, so that several libraries can share the section.
+
+Read the section with `get_extensions()`. It returns the `extensions` object from the config file Aegra resolved (`AEGRA_CONFIG`, `aegra.json`, or `langgraph.json`), so it always matches the rest of the configuration:
+
+```python
+from aegra_api.config import get_extensions
+
+settings = get_extensions().get("my_app", {})
+default_graph_id = settings.get("default_graph_id", "agent")
+```
+
+`get_extensions()` returns an empty dict when no config file is found, the file has no `extensions` key, or its value is not a JSON object (a warning is logged in that last case). It reads the file on each call, so cache the result if you call it on a hot path.
+
+Put application settings under `extensions` rather than in other top-level keys of your own: Aegra may reject unknown top-level keys in a future release.
 
 ## Common configurations
 

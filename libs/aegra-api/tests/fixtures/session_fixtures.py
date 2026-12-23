@@ -49,12 +49,12 @@ class ThreadSession(BasicSession):
 
             if "status" in left_name and right_val is not None:
                 filtered = [t for t in filtered if getattr(t, "status", None) == right_val]
-            elif "metadata_json" in left_name and isinstance(right_val, dict):
+            elif left_name in {"metadata_json", "values_json"} and isinstance(right_val, dict):
                 filtered = [
                     t
                     for t in filtered
-                    if isinstance(getattr(t, "metadata_json", None), dict)
-                    and all(getattr(t, "metadata_json", {}).get(k) == v for k, v in right_val.items())
+                    if isinstance(getattr(t, left_name, None), dict)
+                    and all(getattr(t, left_name, {}).get(k) == v for k, v in right_val.items())
                 ]
             elif "user_id" in left_name and right_val is not None:
                 filtered = [t for t in filtered if getattr(t, "user_id", None) == right_val]

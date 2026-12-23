@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 from uuid import uuid4
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 import structlog
 from croniter import croniter
@@ -16,6 +16,8 @@ from fastapi import Depends, HTTPException
 from sqlalchemy import CursorResult, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.constants import SYSTEM_USER_ID
+from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Cron as CronORM
 from aegra_api.core.orm import get_session
@@ -28,6 +30,7 @@ from aegra_api.models.crons import (
     OnRunCompleted,
 )
 from aegra_api.services.langgraph_service import LangGraphService, get_langgraph_service
+from aegra_api.services.webhook_policy import ensure_webhook_allowed
 from aegra_api.settings import settings
 from aegra_api.utils.assistants import resolve_assistant_id
 
@@ -53,6 +56,9 @@ def _build_payload(request: CronCreate | CronUpdate) -> dict[str, Any]:
         "stream_mode",
         "stream_subgraphs",
         "timezone",
+        "durability",
+        "checkpoint_during",
+        "stream_resumable",
     ):
         value = getattr(request, field, None)
         if value is not None:
@@ -91,7 +97,7 @@ def _resolve_timezone(timezone: str | None) -> ZoneInfo | None:
         return None
     try:
         return ZoneInfo(timezone)
-    except (ZoneInfoNotFoundError, KeyError):
+    except (KeyError, ValueError):
         logger.warning("Invalid stored timezone, falling back to UTC", timezone=timezone)
         return None
 
@@ -226,8 +232,10 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
+
+        await ensure_webhook_allowed(request.webhook)
 
         # Per-user cap to prevent one tenant from exhausting the scheduler.
         max_per_user = settings.cron.CRON_MAX_PER_USER
@@ -250,7 +258,7 @@ class CronService:
         assistant = await self.session.scalar(
             select(AssistantORM).where(
                 AssistantORM.assistant_id == resolved_assistant_id,
-                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == "system"),
+                or_(AssistantORM.user_id == user_identity, AssistantORM.user_id == SYSTEM_USER_ID),
             )
         )
         if not assistant:
@@ -304,6 +312,8 @@ class CronService:
         user_identity: str,
     ) -> CronResponse:
         """Update an existing cron job and return the updated ``CronResponse``."""
+        # Before the row lock: the check can wait on DNS.
+        await ensure_webhook_allowed(request.webhook)
         cron = await self._get_cron_or_404(cron_id, user_identity, lock=True)
 
         values: dict[str, Any] = {"updated_at": datetime.now(UTC)}
@@ -312,7 +322,7 @@ class CronService:
         if request.timezone is not None:
             try:
                 ZoneInfo(request.timezone)
-            except (ZoneInfoNotFoundError, KeyError):
+            except (KeyError, ValueError):
                 raise HTTPException(422, f"Invalid timezone: {request.timezone}")
 
         # Schedule
@@ -327,7 +337,8 @@ class CronService:
             values["schedule"] = request.schedule
 
         # Simple scalar fields
-        if request.end_time is not None:
+        # The SDK sends an explicit null for end_time=None to clear the end time; omitting it keeps it.
+        if "end_time" in request.model_fields_set:
             values["end_time"] = request.end_time
         if request.on_run_completed is not None:
             values["on_run_completed"] = request.on_run_completed
@@ -342,6 +353,10 @@ class CronService:
         new_payload = _build_payload(request)
         if new_payload:
             existing_payload.update(new_payload)
+            values["payload"] = existing_payload
+        # An explicit null stops the cron calling its webhook; an omitted field leaves it as is.
+        if "webhook" in request.model_fields_set and request.webhook is None:
+            existing_payload.pop("webhook", None)
             values["payload"] = existing_payload
 
         # Recompute next_run when schedule/timezone changes OR when re-enabling
@@ -375,9 +390,9 @@ class CronService:
         logger.info("Updated cron job", cron_id=cron_id)
         return _cron_to_response(updated)
 
-    async def delete_cron(self, cron_id: str, user_identity: str) -> None:
-        """Delete a cron job."""
-        cron = await self._get_cron_or_404(cron_id, user_identity, lock=True)
+    async def delete_cron(self, cron_id: str, user_identity: str, *, filters: dict[str, Any] | None = None) -> None:
+        """Delete a cron job. A crons.delete handler filter that excludes it makes it a 404."""
+        cron = await self._get_cron_or_404(cron_id, user_identity, lock=True, filters=filters)
         await self.session.delete(cron)
         await self.session.commit()
         logger.info("Deleted cron job", cron_id=cron_id)
@@ -386,15 +401,21 @@ class CronService:
         self,
         request: CronSearchRequest,
         user_identity: str,
+        *,
+        filters: dict[str, Any] | None = None,
     ) -> list[CronResponse]:
         """Search cron jobs with filters, pagination, and sorting."""
         stmt = select(CronORM).where(CronORM.user_id == user_identity)
+        if (auth_filter := build_metadata_filter(CronORM.metadata_dict, filters)) is not None:
+            stmt = stmt.where(auth_filter)
 
         if request.assistant_id is not None:
             resolved_assistant_id = self._resolve_assistant_identifier(request.assistant_id)
             stmt = stmt.where(CronORM.assistant_id == resolved_assistant_id)
         if request.thread_id is not None:
             stmt = stmt.where(CronORM.thread_id == request.thread_id)
+        if request.metadata:
+            stmt = stmt.where(CronORM.metadata_dict.op("@>")(request.metadata))
         if request.enabled is not None:
             stmt = stmt.where(CronORM.enabled == request.enabled)
 
@@ -419,15 +440,21 @@ class CronService:
         self,
         request: CronCountRequest,
         user_identity: str,
+        *,
+        filters: dict[str, Any] | None = None,
     ) -> int:
         """Count cron jobs matching filters."""
         stmt = select(func.count()).select_from(CronORM).where(CronORM.user_id == user_identity)
+        if (auth_filter := build_metadata_filter(CronORM.metadata_dict, filters)) is not None:
+            stmt = stmt.where(auth_filter)
 
         if request.assistant_id is not None:
             resolved_assistant_id = self._resolve_assistant_identifier(request.assistant_id)
             stmt = stmt.where(CronORM.assistant_id == resolved_assistant_id)
         if request.thread_id is not None:
             stmt = stmt.where(CronORM.thread_id == request.thread_id)
+        if request.metadata:
+            stmt = stmt.where(CronORM.metadata_dict.op("@>")(request.metadata))
 
         total = await self.session.scalar(stmt)
         return total or 0
@@ -507,6 +534,10 @@ class CronService:
             )
         await self.session.commit()
 
+    async def get_owned_cron(self, cron_id: str, user_identity: str) -> CronORM:
+        """The caller's cron, or 404."""
+        return await self._get_cron_or_404(cron_id, user_identity)
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
@@ -517,13 +548,16 @@ class CronService:
         user_identity: str,
         *,
         lock: bool = False,
+        filters: dict[str, Any] | None = None,
     ) -> CronORM:
-        """Return the user's cron row or raise a 404 when it does not exist.
+        """Return the user's cron row or raise a 404 when it does not exist or *filters* excludes it.
 
         When *lock* is True the row is selected ``FOR UPDATE`` so concurrent
         scheduler ticks cannot race the API write.
         """
         stmt = select(CronORM).where(CronORM.cron_id == cron_id, CronORM.user_id == user_identity)
+        if (auth_filter := build_metadata_filter(CronORM.metadata_dict, filters)) is not None:
+            stmt = stmt.where(auth_filter)
         if lock:
             stmt = stmt.with_for_update()
         cron = await self.session.scalar(stmt)

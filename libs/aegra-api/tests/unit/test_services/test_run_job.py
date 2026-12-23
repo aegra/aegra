@@ -1,5 +1,8 @@
 """Tests for RunJob Pydantic model and serialization."""
 
+from datetime import UTC, datetime
+from typing import Any
+
 import pytest
 from pydantic import ValidationError
 
@@ -40,6 +43,13 @@ class TestRunExecution:
         assert execution.input_data == {"key": "value"}
         assert execution.stream_mode == ["values", "updates"]
         assert execution.command == {"resume": True}
+
+    def test_durability_defaults_to_none(self) -> None:
+        assert RunExecution().durability is None
+
+    def test_rejects_unknown_durability(self) -> None:
+        with pytest.raises(ValidationError):
+            RunExecution.model_validate({"durability": "eventually"})
 
 
 class TestRunBehavior:
@@ -84,6 +94,8 @@ class TestRunJob:
         class FakeORM:
             run_id = "run-1"
             thread_id = "thread-1"
+            assistant_id = None
+            created_at = None
             execution_params = sample_job.to_execution_params()
 
         restored = RunJob.from_run_orm(FakeORM())
@@ -110,6 +122,8 @@ class TestRunJob:
         class FakeORM:
             run_id = "r1"
             thread_id = "t1"
+            assistant_id = None
+            created_at = None
             execution_params = params
 
         restored = RunJob.from_run_orm(FakeORM())
@@ -138,6 +152,8 @@ class TestRunJob:
         class FakeORM:
             run_id = "r1"
             thread_id = "t1"
+            assistant_id = None
+            created_at = None
             execution_params = params
 
         restored = RunJob.from_run_orm(FakeORM())
@@ -149,6 +165,8 @@ class TestRunJob:
         class LegacyORM:
             run_id = "r1"
             thread_id = "t1"
+            assistant_id = None
+            created_at = None
             execution_params = {
                 "graph_id": "g1",
                 "user": {"identity": "u1", "is_authenticated": True, "permissions": []},
@@ -171,3 +189,79 @@ class TestRunJob:
 
         restored = RunJob.from_run_orm(LegacyORM())
         assert restored.run_metadata == {}
+        # Queued before durability existed: the worker keeps LangGraph's default.
+        assert restored.execution.durability is None
+
+    def test_durability_survives_the_worker_round_trip(self) -> None:
+        """Redis workers rebuild the job from execution_params, so the mode must be in them."""
+        job = RunJob(
+            identity=RunIdentity(run_id="r1", thread_id="t1", graph_id="g1"),
+            user=User(identity="u1"),
+            execution=RunExecution(input_data={"x": 1}, durability="exit"),
+        )
+        params = job.to_execution_params()
+        assert params["execution"]["durability"] == "exit"
+
+        class FakeORM:
+            run_id = "r1"
+            thread_id = "t1"
+            assistant_id = None
+            created_at = None
+            execution_params = params
+
+        assert RunJob.from_run_orm(FakeORM()).execution.durability == "exit"
+
+    @pytest.mark.parametrize("input_data", [["a", "b"], "hello", 7, False])
+    def test_non_dict_input_survives_the_worker_round_trip(self, input_data: Any) -> None:
+        """Run input is any JSON value, and Redis workers rebuild it from execution_params."""
+        job = RunJob(
+            identity=RunIdentity(run_id="r1", thread_id="t1", graph_id="g1"),
+            user=User(identity="u1"),
+            execution=RunExecution(input_data=input_data),
+        )
+
+        class FakeORM:
+            run_id = "r1"
+            thread_id = "t1"
+            assistant_id = None
+            created_at = None
+            execution_params = job.to_execution_params()
+
+        restored = RunJob.from_run_orm(FakeORM()).execution.input_data
+
+        assert restored == input_data
+        assert type(restored) is type(input_data)
+
+    def test_webhook_survives_the_worker_round_trip(self) -> None:
+        """Redis workers deliver the completion webhook, so the URL must be in execution_params."""
+        created_at = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+        job = RunJob(
+            identity=RunIdentity(run_id="r1", thread_id="t1", graph_id="g1"),
+            user=User(identity="u1"),
+            behavior=RunBehavior(webhook="https://hooks.example.com/runs?token=t"),
+        )
+        params = job.to_execution_params()
+
+        class FakeORM:
+            run_id = "r1"
+            thread_id = "t1"
+            assistant_id = "a1"
+            created_at = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+            execution_params = params
+
+        restored = RunJob.from_run_orm(FakeORM())
+
+        assert params["behavior"]["webhook"] == "https://hooks.example.com/runs?token=t"
+        assert restored.behavior.webhook == "https://hooks.example.com/runs?token=t"
+        # Row columns, not copies in the JSONB.
+        assert restored.identity.assistant_id == "a1"
+        assert restored.identity.created_at == created_at
+        assert "assistant_id" not in params
+        assert "created_at" not in params
+
+    def test_rows_queued_before_webhooks_have_none(self) -> None:
+        behavior = RunBehavior.model_validate(
+            {"interrupt_before": None, "interrupt_after": None, "multitask_strategy": None, "subgraphs": False}
+        )
+
+        assert behavior.webhook is None

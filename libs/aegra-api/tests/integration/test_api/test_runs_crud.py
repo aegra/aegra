@@ -1,9 +1,18 @@
 """Integration tests for runs CRUD operations"""
 
+from typing import Any, get_args
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from aegra_api.core.orm import Run as RunORM
+from aegra_api.core.orm import Thread as ThreadORM
+from aegra_api.models import runs as runs_models
+from aegra_api.models.runs import RunSelectField
 from tests.fixtures.clients import create_test_app, make_client
-from tests.fixtures.database import DummySessionBase
+from tests.fixtures.database import DummyScalarResult, DummySessionBase
 from tests.fixtures.session_fixtures import BasicSession, override_session_dependency
 from tests.fixtures.test_helpers import DummyRun, DummyThread
 
@@ -347,6 +356,96 @@ class TestCancelRun:
             mock_streaming.signal_run_cancelled.assert_awaited_once_with("test-run-123")
 
 
+class TestCancelRuns:
+    """Test POST /runs/cancel (bulk cancel used by the SDK's cancel_many)."""
+
+    @staticmethod
+    def _app_with_runs(runs: list[Any], thread_exists: bool = True) -> TestClient:
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> str | None:
+                return "test-thread-123" if thread_exists else None
+
+            async def scalars(self, _stmt: Any = None) -> DummyScalarResult:
+                return DummyScalarResult(runs)
+
+            async def commit(self) -> None:
+                pass
+
+        override_session_dependency(app, Session)
+        return make_client(app)
+
+    def test_cancel_runs_by_status_cancels_each_active_run(self) -> None:
+        runs = [_run_row(run_id="run-a", status="running"), _run_row(run_id="run-b", status="pending")]
+        client = self._app_with_runs(runs)
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
+        ):
+            mock_streaming.interrupt_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+
+            resp = client.post("/runs/cancel", json={"status": "all"}, params={"action": "interrupt"})
+
+            assert resp.status_code == 204
+            assert mock_streaming.interrupt_run.await_count == 2
+            assert mock_streaming.signal_run_cancelled.await_count == 2
+
+    def test_cancel_runs_by_ids_skips_finished_runs(self) -> None:
+        runs = [_run_row(run_id="run-a", status="running"), _run_row(run_id="run-b", status="success")]
+        client = self._app_with_runs(runs)
+
+        with (
+            patch("aegra_api.api.runs.streaming_service") as mock_streaming,
+            patch("aegra_api.api.runs.interrupt_unowned_run", new_callable=AsyncMock, return_value=True),
+        ):
+            mock_streaming.cancel_run = AsyncMock()
+            mock_streaming.signal_run_cancelled = AsyncMock()
+
+            resp = client.post(
+                "/runs/cancel",
+                json={"thread_id": "test-thread-123", "run_ids": ["run-a", "run-b"]},
+                params={"action": "cancel"},
+            )
+
+            assert resp.status_code == 204
+            mock_streaming.cancel_run.assert_awaited_once_with("run-a", emit_end_event=False)
+
+    def test_cancel_runs_by_ids_unknown_thread_is_404(self) -> None:
+        client = self._app_with_runs([], thread_exists=False)
+
+        resp = client.post("/runs/cancel", json={"thread_id": "missing", "run_ids": ["run-a"]})
+
+        assert resp.status_code == 404
+
+    def test_cancel_runs_without_selector_is_422(self) -> None:
+        client = self._app_with_runs([])
+
+        resp = client.post("/runs/cancel", json={})
+
+        assert resp.status_code == 422
+
+    def test_cancel_runs_unsupported_action_is_422(self) -> None:
+        client = self._app_with_runs([])
+
+        resp = client.post("/runs/cancel", json={"status": "all"}, params={"action": "rollback"})
+
+        assert resp.status_code == 422
+
+    def test_cancel_runs_no_matches_is_204(self) -> None:
+        client = self._app_with_runs([])
+
+        with patch("aegra_api.api.runs.streaming_service") as mock_streaming:
+            mock_streaming.interrupt_run = AsyncMock()
+
+            resp = client.post("/runs/cancel", json={"status": "pending"})
+
+            assert resp.status_code == 204
+            mock_streaming.interrupt_run.assert_not_awaited()
+
+
 class TestDeleteRun:
     """Test DELETE /threads/{thread_id}/runs/{run_id}"""
 
@@ -451,6 +550,26 @@ class TestJoinRun:
         # Response may vary depending on run state
         assert isinstance(resp.json(), (dict, list))
 
+    @pytest.mark.parametrize("output", [0, False, "", []])
+    def test_join_returns_a_falsy_output_as_is(self, output: Any) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status="success")
+        run.output = output
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+
+        with patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(Session())):
+            resp = client.get("/threads/test-thread-123/runs/test-run-123/join")
+
+        assert resp.status_code == 200
+        assert resp.json() == output
+        assert type(resp.json()) is type(output)
+
 
 class TestStreamRun:
     """Test GET /threads/{thread_id}/runs/{run_id}/stream"""
@@ -495,6 +614,53 @@ class TestRunWithInput:
 
         # Should not be a validation error
         assert resp.status_code != 422
+
+
+class TestListRunsSelect:
+    """GET /threads/{thread_id}/runs?select=..."""
+
+    def _client(self) -> TestClient:
+        app = create_test_app(include_runs=True, include_threads=False)
+        runs = [_run_row("run-1", status="success", output_data={"messages": ["big"]})]
+
+        class Session(DummySessionBase):
+            async def scalars(self, _stmt: Any) -> Any:
+                class Result:
+                    def all(self) -> list[Any]:
+                        return runs
+
+                return Result()
+
+        override_session_dependency(app, Session)
+        return make_client(app)
+
+    def test_select_returns_only_the_requested_fields(self) -> None:
+        resp = self._client().get("/threads/test-thread-123/runs?select=run_id&select=status")
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"run_id": "run-1", "status": "success"}]
+
+    def test_without_select_rows_keep_every_field(self) -> None:
+        resp = self._client().get("/threads/test-thread-123/runs")
+
+        assert resp.status_code == 200
+        assert resp.json()[0]["output"] == {"messages": ["big"]}
+
+    @pytest.mark.parametrize("field", ["kwargs", "metadata", "not_a_field", ""])
+    def test_unknown_select_field_returns_422(self, field: str) -> None:
+        resp = self._client().get(f"/threads/test-thread-123/runs?select=run_id&select={field}")
+
+        assert resp.status_code == 422
+
+    def test_list_schema_requires_no_field_but_run_keeps_its_required_fields(self) -> None:
+        schema = self._client().get("/openapi.json").json()
+
+        ok = schema["paths"]["/threads/{thread_id}/runs"]["get"]["responses"]["200"]
+        item_ref = ok["content"]["application/json"]["schema"]["items"]["$ref"]
+        item = schema["components"]["schemas"][item_ref.rsplit("/", 1)[-1]]
+        assert "required" not in item
+        assert set(item["properties"]) == set(get_args(RunSelectField))
+        assert {"run_id", "thread_id"} <= set(schema["components"]["schemas"]["Run"]["required"])
 
 
 class TestRunStatuses:
@@ -779,17 +945,45 @@ class TestCreateRunValidation:
         )
         assert resp.status_code == 404
 
+    def test_create_run_with_only_checkpoint_id_passes_validation(self) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> None:
+                return None
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+
+        resp = client.post(
+            "/threads/test-thread-123/runs",
+            json={"assistant_id": "nonexistent", "checkpoint_id": "1ef4f797-8335-6428-8001-8a1503f9b875"},
+        )
+        # Past validation: the 404 comes from the assistant lookup.
+        assert resp.status_code == 404
+
+    def test_create_run_rejects_malformed_checkpoint_id(self) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        override_session_dependency(app, BasicSession)
+        client = make_client(app)
+
+        resp = client.post(
+            "/threads/test-thread-123/runs",
+            json={"assistant_id": "asst-123", "input": {"x": 1}, "checkpoint_id": "not-a-uuid"},
+        )
+        assert resp.status_code == 422
+
 
 class TestWaitForRunTimeouts:
     """Test wait_for_run timeout behavior.
 
-    wait_for_run now returns a StreamingResponse wrapping heartbeat_wait_body.
-    On timeout, the heartbeat generator reads the run's current output from DB
-    and yields it as the final JSON chunk.
+    wait_for_run returns a StreamingResponse wrapping heartbeat_wait_body.
+    On timeout the run never reached a terminal state, so the generator yields
+    an ``__error__`` envelope rather than whatever partial output is on the row.
     """
 
     def test_wait_for_run_timeout(self):
-        """Test that wait_for_run returns current state on timeout."""
+        """Test that wait_for_run reports the timeout instead of partial state."""
         app = create_test_app(include_runs=True, include_threads=False)
 
         # Mock assistant and run
@@ -853,4 +1047,273 @@ class TestWaitForRunTimeouts:
 
             assert resp.status_code == 200
             # StreamingResponse: body is heartbeat newlines + final JSON
-            assert resp.json() == {"partial": "data"}
+            assert resp.json()["__error__"]["error"] == "TimeoutError"
+
+
+class TestCreateRunDurability:
+    """``durability`` and ``checkpoint_during`` reach the queued job and its persisted execution_params."""
+
+    @staticmethod
+    def _create_run(body: dict[str, Any], *, server_default: str | None = None) -> tuple[Any, MagicMock, list[Any]]:
+        app = create_test_app(include_runs=True, include_threads=False)
+        thread = _thread_row()
+        assistant = _assistant_row()
+        added: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Any) -> Any:
+                stmt_str = str(stmt).lower()
+                if "from thread" in stmt_str:
+                    return thread
+                if "from assistant" in stmt_str:
+                    return assistant
+                return None
+
+            def add(self, obj: Any) -> None:
+                added.append(obj)
+
+            async def execute(self, _stmt: Any) -> Any:
+                return MagicMock(rowcount=1)
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+        mock_executor = MagicMock()
+        mock_executor.submit = AsyncMock(return_value=None)
+
+        with (
+            patch("aegra_api.services.run_preparation.executor", mock_executor),
+            patch("aegra_api.services.run_preparation.get_langgraph_service") as mock_service,
+            patch("aegra_api.services.run_preparation.get_default_durability", return_value=server_default),
+        ):
+            mock_service.return_value.list_graphs.return_value = ["test-graph"]
+            resp = client.post(
+                "/threads/test-thread-123/runs",
+                json={"assistant_id": "test-assistant-123", "input": {"message": "test"}, **body},
+            )
+        return resp, mock_executor, added
+
+    @staticmethod
+    def _persisted_durability(added: list[Any]) -> Any:
+        run_orm = next(obj for obj in added if isinstance(obj, RunORM))
+        return run_orm.execution_params["execution"]["durability"]
+
+    @pytest.mark.parametrize("mode", ["sync", "async", "exit"])
+    def test_durability_reaches_job_and_execution_params(self, mode: str) -> None:
+        resp, mock_executor, added = self._create_run({"durability": mode})
+
+        assert resp.status_code == 200
+        assert mock_executor.submit.await_args.args[0].execution.durability == mode
+        assert self._persisted_durability(added) == mode
+
+    @pytest.mark.parametrize(("checkpoint_during", "expected"), [(True, "async"), (False, "exit")])
+    def test_checkpoint_during_is_mapped(self, checkpoint_during: bool, expected: str) -> None:
+        resp, mock_executor, _added = self._create_run({"checkpoint_during": checkpoint_during})
+
+        assert resp.status_code == 200
+        assert mock_executor.submit.await_args.args[0].execution.durability == expected
+
+    def test_durability_wins_over_checkpoint_during(self) -> None:
+        resp, mock_executor, _added = self._create_run({"durability": "sync", "checkpoint_during": False})
+
+        assert resp.status_code == 200
+        assert mock_executor.submit.await_args.args[0].execution.durability == "sync"
+
+    def test_server_default_applies_when_run_sets_nothing(self) -> None:
+        resp, mock_executor, added = self._create_run({}, server_default="exit")
+
+        assert resp.status_code == 200
+        assert mock_executor.submit.await_args.args[0].execution.durability == "exit"
+        assert self._persisted_durability(added) == "exit"
+
+    def test_unset_everywhere_stays_none(self) -> None:
+        resp, mock_executor, _added = self._create_run({})
+
+        assert resp.status_code == 200
+        assert mock_executor.submit.await_args.args[0].execution.durability is None
+
+    @pytest.mark.parametrize("body", [{"durability": "eventually"}, {"checkpoint_during": "sometimes"}])
+    def test_invalid_value_is_422(self, body: dict[str, Any]) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        override_session_dependency(app, BasicSession)
+        client = make_client(app)
+
+        resp = client.post(
+            "/threads/test-thread-123/runs",
+            json={"assistant_id": "test-assistant-123", "input": {"message": "test"}, **body},
+        )
+
+        assert resp.status_code == 422
+
+
+_RUN_CREATE_PATHS = [
+    "/threads/test-thread-123/runs",
+    "/threads/test-thread-123/runs/stream",
+    "/threads/test-thread-123/runs/wait",
+]
+
+
+class TestRunFieldContract:
+    """Every SDK run field changes behavior, returns 422, or is a documented no-op (#503)."""
+
+    @staticmethod
+    def _post(
+        body: dict[str, Any],
+        *,
+        path: str = "/threads/test-thread-123/runs",
+        thread_exists: bool = True,
+        run_may_start: bool = True,
+    ) -> tuple[Any, MagicMock, list[Any]]:
+        app = create_test_app(include_runs=True, include_threads=False)
+        thread = _thread_row() if thread_exists else None
+        assistant = _assistant_row()
+        added: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Any) -> Any:
+                stmt_str = str(stmt).lower()
+                if "from thread" in stmt_str:
+                    return thread
+                if "from assistant" in stmt_str:
+                    return assistant
+                return None
+
+            def add(self, obj: Any) -> None:
+                added.append(obj)
+
+            async def execute(self, _stmt: Any) -> Any:
+                return MagicMock(rowcount=1)
+
+        override_session_dependency(app, Session)
+        client = make_client(app)
+        mock_executor = MagicMock()
+        # A started stream or wait run would block on a run that never finishes; fail instead.
+        started = None if run_may_start else AssertionError("the run must not start")
+        mock_executor.submit = AsyncMock(return_value=None, side_effect=started)
+
+        with (
+            patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(Session())),
+            patch("aegra_api.services.run_preparation.executor", mock_executor),
+            patch("aegra_api.services.run_preparation.get_langgraph_service") as mock_service,
+            patch("aegra_api.services.run_preparation.get_default_durability", return_value=None),
+        ):
+            mock_service.return_value.list_graphs.return_value = ["test-graph"]
+            resp = client.post(path, json={"assistant_id": "test-assistant-123", "input": {"message": "test"}, **body})
+        return resp, mock_executor, added
+
+    @pytest.mark.parametrize("path", _RUN_CREATE_PATHS)
+    def test_reject_on_a_missing_thread_is_404(self, path: str) -> None:
+        resp, mock_executor, added = self._post(
+            {"if_not_exists": "reject"}, path=path, thread_exists=False, run_may_start=False
+        )
+
+        assert resp.status_code == 404
+        assert "test-thread-123" in resp.text
+        mock_executor.submit.assert_not_awaited()
+        assert added == []
+
+    @pytest.mark.parametrize("body", [{}, {"if_not_exists": "create"}])
+    def test_a_missing_thread_is_created_by_default(self, body: dict[str, Any]) -> None:
+        resp, mock_executor, added = self._post(body, thread_exists=False)
+
+        assert resp.status_code == 200
+        assert [obj.thread_id for obj in added if isinstance(obj, ThreadORM)] == ["test-thread-123"]
+        mock_executor.submit.assert_awaited_once()
+
+    def test_reject_on_an_existing_thread_starts_the_run(self) -> None:
+        resp, mock_executor, _added = self._post({"if_not_exists": "reject"})
+
+        assert resp.status_code == 200
+        mock_executor.submit.assert_awaited_once()
+
+    @pytest.mark.parametrize("path", _RUN_CREATE_PATHS)
+    def test_threads_read_filter_hides_an_existing_thread(self, path: str) -> None:
+        hidden = AsyncMock(side_effect=HTTPException(404, "Thread 'test-thread-123' not found"))
+
+        with patch("aegra_api.services.run_preparation.ensure_thread_visible", hidden):
+            resp, mock_executor, added = self._post({}, path=path, run_may_start=False)
+
+        assert resp.status_code == 404
+        hidden.assert_awaited_once()
+        mock_executor.submit.assert_not_awaited()
+        assert added == []
+
+    @pytest.mark.parametrize("body", [{}, {"if_not_exists": "create"}])
+    def test_threads_read_filter_is_skipped_for_a_new_thread(self, body: dict[str, Any]) -> None:
+        hidden = AsyncMock(side_effect=HTTPException(404, "Thread 'test-thread-123' not found"))
+
+        with patch("aegra_api.services.run_preparation.ensure_thread_visible", hidden):
+            resp, mock_executor, _added = self._post(body, thread_exists=False)
+
+        assert resp.status_code == 200
+        hidden.assert_not_awaited()
+        mock_executor.submit.assert_awaited_once()
+
+    def test_unknown_if_not_exists_is_422(self) -> None:
+        resp, mock_executor, _added = self._post({"if_not_exists": "ignore"})
+
+        assert resp.status_code == 422
+        mock_executor.submit.assert_not_awaited()
+
+    @pytest.mark.parametrize("after_seconds", [1, 3600])
+    def test_delayed_start_is_422(self, after_seconds: int) -> None:
+        resp, mock_executor, _added = self._post({"after_seconds": after_seconds})
+
+        assert resp.status_code == 422
+        assert "after_seconds is not supported" in resp.text
+        mock_executor.submit.assert_not_awaited()
+
+    def test_after_seconds_zero_starts_the_run(self) -> None:
+        resp, mock_executor, _added = self._post({"after_seconds": 0})
+
+        assert resp.status_code == 200
+        mock_executor.submit.assert_awaited_once()
+
+    @pytest.mark.parametrize("value", [["a", "b"], "hello", 7, True])
+    def test_non_dict_input_is_queued_stored_and_returned(self, value: Any) -> None:
+        resp, mock_executor, added = self._post({"input": value})
+
+        assert resp.status_code == 200
+        assert resp.json()["input"] == value
+        assert mock_executor.submit.await_args.args[0].execution.input_data == value
+        run_orm = next(obj for obj in added if isinstance(obj, RunORM))
+        assert run_orm.input == value
+        assert run_orm.execution_params["execution"]["input_data"] == value
+
+    def test_inert_sdk_fields_are_accepted(self) -> None:
+        resp, mock_executor, _added = self._post(
+            {"stream_resumable": True, "feedback_keys": ["quality"], "langsmith_tracer": {"project_name": "p"}}
+        )
+
+        assert resp.status_code == 200
+        mock_executor.submit.assert_awaited_once()
+
+    def test_unknown_key_starts_the_run_and_is_logged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        logged: list[dict[str, Any]] = []
+        monkeypatch.setattr(runs_models.logger, "warning", lambda event, **fields: logged.append(fields))
+
+        resp, mock_executor, _added = self._post({"not_a_real_field": True})
+
+        assert resp.status_code == 200
+        mock_executor.submit.assert_awaited_once()
+        assert {"model": "RunCreate", "keys": ["not_a_real_field"], "count": 1} in logged
+
+
+class TestGetRunWithNonObjectOutput:
+    """A finished run whose graph returned a list or a scalar must be readable, not a 500."""
+
+    @pytest.mark.parametrize("output", [["a", "b"], "done", 7])
+    def test_get_run_returns_the_stored_output(self, output: Any) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        run = _run_row(status="success", input_data=["x"], output_data=output)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+        override_session_dependency(app, Session)
+
+        resp = make_client(app).get("/threads/test-thread-123/runs/test-run-123")
+
+        assert resp.status_code == 200
+        assert resp.json()["output"] == output
+        assert resp.json()["input"] == ["x"]

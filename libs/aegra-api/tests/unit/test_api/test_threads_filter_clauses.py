@@ -4,7 +4,6 @@ from typing import Any, Self
 from unittest.mock import AsyncMock
 
 import pytest
-from fastapi import HTTPException
 from sqlalchemy.sql.elements import BinaryExpression
 
 from aegra_api.api.threads import _build_thread_filter_clauses, count_threads
@@ -56,12 +55,11 @@ class TestBuildThreadFilterClauses:
         clauses = _build_thread_filter_clauses("usr-123", filters)
         assert len(clauses) >= 2
 
-    def test_unsupported_values_filter_raises_400(self: Self) -> None:
-        """Non-empty state values filter is explicitly rejected with HTTP 400."""
-        with pytest.raises(HTTPException) as exc_info:
-            _build_thread_filter_clauses("usr-123", {}, values={"state_key": "val"})
-        assert exc_info.value.status_code == 400
-        assert "not currently supported" in exc_info.value.detail
+    def test_values_filter_uses_cached_state(self: Self) -> None:
+        values = {"state_key": "val"}
+        clauses = _build_thread_filter_clauses("usr-123", {}, values=values)
+        assert _clause_left_name(clauses[-1]) == "values_json"
+        assert _clause_right_value(clauses[-1]) == values
 
     def test_empty_or_none_values_filter_does_not_raise(self: Self) -> None:
         """None and empty dict values filters are accepted as no-op."""

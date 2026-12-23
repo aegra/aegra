@@ -12,12 +12,16 @@ from typing import Any, cast
 
 import structlog
 from sqlalchemy import CursorResult, exists, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.serializers import GeneralSerializer
+from aegra_api.models.run_job import RunJob
+from aegra_api.services.thread_state_service import ThreadValues
+from aegra_api.services.webhook_delivery import RunOutcome, job_for_run, report_run
 from aegra_api.utils.status_compat import validate_run_status, validate_thread_status
 
 logger = structlog.getLogger(__name__)
@@ -66,6 +70,44 @@ async def set_thread_status(session: AsyncSession, thread_id: str, status: str) 
         raise ValueError(f"Thread '{thread_id}' not found")
 
 
+async def set_thread_values(
+    session: AsyncSession,
+    thread_id: str,
+    thread_values: ThreadValues,
+    *,
+    user_id: str,
+) -> None:
+    """Cache the latest checkpoint's values and interrupts on the thread row. Does not commit."""
+    cached = ThreadORM.values_checkpoint_id
+    # Checkpoint ids sort by creation time, so an older snapshot never replaces a newer one.
+    not_older = (
+        cached.is_(None)
+        if thread_values.checkpoint_id is None
+        else or_(cached.is_(None), cached <= thread_values.checkpoint_id)
+    )
+    await session.execute(
+        update(ThreadORM)
+        .where(ThreadORM.thread_id == thread_id, ThreadORM.user_id == user_id, not_older)
+        .values(
+            values_json=thread_values.values,
+            interrupts_json=thread_values.interrupts,
+            values_checkpoint_id=thread_values.checkpoint_id,
+        )
+    )
+
+
+async def store_thread_values(thread_id: str, thread_values: ThreadValues, *, user_id: str) -> None:
+    """Commit the thread cache in its own transaction; a failed write leaves the old cache in place."""
+    maker = _get_session_maker()
+    async with maker() as session:
+        try:
+            await set_thread_values(session, thread_id, thread_values, user_id=user_id)
+            await session.commit()
+        except SQLAlchemyError as exc:
+            await session.rollback()
+            logger.warning("Could not cache thread values", thread_id=thread_id, error=type(exc).__name__)
+
+
 async def set_thread_status_if_no_active_runs(
     session: AsyncSession,
     thread_ids: Collection[str],
@@ -108,8 +150,9 @@ async def interrupt_unowned_run(
     thread_id: str,
     *,
     user_id: str,
+    webhook_job: RunJob | None,
 ) -> bool:
-    """Interrupt an active run only when it has no live database owner.
+    """Interrupt an active run only when it has no live database owner, and report it.
 
     The ownership predicate is checked in the UPDATE so a worker that renews
     or claims the run concurrently cannot be overwritten by the API process.
@@ -145,6 +188,7 @@ async def interrupt_unowned_run(
 
     await set_thread_status_if_no_active_runs(session, [thread_id], "idle", user_id=user_id)
     await session.commit()
+    report_run(webhook_job, RunOutcome(status="interrupted"), run_id=run_id)
     logger.info("Interrupted unowned run", run_id=run_id, thread_id=thread_id)
     return True
 
@@ -156,13 +200,18 @@ async def finalize_run(
     user_id: str,
     status: str,
     thread_status: str,
+    webhook_job: RunJob | None,
     output: Any = None,
     error: str | None = None,
+    error_type: str = "Error",
+    thread_values: ThreadValues | None = None,
 ) -> bool:
-    """Conditionally update run and thread status in one transaction.
+    """Conditionally update run and thread status in one transaction, then report the run.
 
     Returns false when another actor has already made the run terminal. This
-    prevents an expired worker from overwriting a reconciled cancellation.
+    prevents an expired worker from overwriting a reconciled cancellation, and
+    leaves the run's webhook to that actor, so every run is reported once.
+    ``thread_values`` refreshes the thread cache in the same transaction.
     """
     validated_run = validate_run_status(status)
     validated_thread = validate_thread_status(thread_status)
@@ -193,6 +242,8 @@ async def finalize_run(
             logger.info("Skipped finalizing terminal run", run_id=run_id, status=validated_run)
             return False
 
+        if thread_values is not None:
+            await _set_thread_values_in_savepoint(session, thread_id, thread_values, user_id=user_id, run_id=run_id)
         await set_thread_status_if_no_active_runs(
             session,
             [thread_id],
@@ -200,9 +251,43 @@ async def finalize_run(
             user_id=user_id,
         )
         await session.commit()
+        webhook_error = {"error": error_type, "message": error} if error is not None else None
+        report_run(webhook_job, RunOutcome(status=validated_run, error=webhook_error), run_id=run_id)
 
     logger.info("Finalized run", run_id=run_id, status=validated_run, thread_status=validated_thread)
     return True
+
+
+async def _set_thread_values_in_savepoint(
+    session: AsyncSession,
+    thread_id: str,
+    thread_values: ThreadValues,
+    *,
+    user_id: str,
+    run_id: str,
+) -> None:
+    # A rejected cache write must not roll back the run's terminal status.
+    try:
+        async with session.begin_nested():
+            await set_thread_values(session, thread_id, thread_values, user_id=user_id)
+    except SQLAlchemyError as exc:
+        logger.warning("Could not cache thread values", run_id=run_id, thread_id=thread_id, error=type(exc).__name__)
+
+
+async def interrupt_run_before_delete(run: RunORM) -> None:
+    """Commit the cancel of an active run whose row is about to be deleted, so it is still reported.
+
+    A worker in another process would find the row gone and could neither finalize nor report the run.
+    """
+    await finalize_run(
+        run.run_id,
+        run.thread_id,
+        user_id=run.user_id,
+        status="interrupted",
+        thread_status="idle",
+        output={},
+        webhook_job=job_for_run(run),
+    )
 
 
 def _safe_serialize(output: Any, run_id: str) -> Any:

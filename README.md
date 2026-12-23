@@ -27,7 +27,7 @@
 
 Aegra is a drop-in replacement for LangSmith Deployments. Use the same LangGraph SDK, same APIs, but run it on your own infrastructure with PostgreSQL persistence.
 
-**Works with:** [Agent Chat UI](https://github.com/langchain-ai/agent-chat-ui) | [LangGraph Studio](https://github.com/langchain-ai/langgraph-studio) | [AG-UI / CopilotKit](https://github.com/CopilotKit/CopilotKit)
+**Works with:** [Agent Chat UI](https://github.com/langchain-ai/agent-chat-ui) | [LangGraph Studio](https://docs.langchain.com/langsmith/studio) | [AG-UI / CopilotKit](https://github.com/CopilotKit/CopilotKit)
 
 > **🆕 New: Agent Protocol v2 streaming.** Thread-scoped SSE with content-block events, per-subgraph lifecycle, and native human-in-the-loop resume — the wire the latest LangGraph SDKs and `useStream()` target. Enabled by default. See the [streaming guide](https://docs.aegra.dev/guides/streaming).
 
@@ -35,7 +35,7 @@ Aegra is a drop-in replacement for LangSmith Deployments. Use the same LangGraph
 
 ### Using the CLI (Recommended)
 
-**Prerequisites:** Python 3.12+, Docker (for PostgreSQL)
+**Prerequisites:** Python 3.12+, Docker or Podman (for PostgreSQL; Docker is the default)
 
 ```bash
 pip install aegra-cli
@@ -101,8 +101,10 @@ async for chunk in client.runs.stream(
 ## ✨ Features
 
 - **[Agent Protocol](https://github.com/langchain-ai/agent-protocol) compliant** - Works with Agent Chat UI, LangGraph Studio, CopilotKit
+- **[MCP support](https://modelcontextprotocol.io/)** - Use deployed agents as tools in Claude Desktop, Cursor, and any MCP client
 - **[Worker architecture](https://docs.aegra.dev/guides/worker-architecture)** - Redis job queue with 30 concurrent runs per instance, lease-based crash recovery, and horizontal scaling across multiple instances
 - **[Scheduled cron jobs](https://docs.aegra.dev/guides/cron)** - Trigger runs on a schedule with standard 5-field or seconds-level 6-field expressions, IANA timezone support, and multi-instance safe `SKIP LOCKED` claim
+- **[Webhooks](https://docs.aegra.dev/guides/webhooks)** - Get a POST with the result when a run or a cron-fired run finishes, with LangGraph-compatible payloads and an SSRF-safe URL policy
 - **[Human-in-the-loop](https://docs.aegra.dev/guides/human-in-the-loop)** - Approval gates and user intervention points
 - **[Streaming](https://docs.aegra.dev/guides/streaming)** - Real-time SSE streaming with cross-instance pub/sub and automatic reconnection with event replay. Supports both the legacy run-scoped stream and **Agent Protocol v2** thread-scoped streaming (content-block events, per-subgraph lifecycle, HITL resume) for the latest LangGraph SDKs and `useStream()`
 - **[Persistent state](https://docs.aegra.dev/guides/threads-and-state)** - PostgreSQL checkpoints via LangGraph
@@ -119,8 +121,8 @@ aegra init ./my-agent   # Create at path (still prompts for template)
 
 aegra dev               # Start development server (hot reload + auto PostgreSQL)
 aegra serve             # Start production server (no reload)
-aegra up                # Build and start all Docker services
-aegra down              # Stop Docker services
+aegra up                # Build and start Compose services (Docker by default, or Podman)
+aegra down              # Stop Compose services
 
 aegra version           # Show version info
 ```
@@ -136,6 +138,7 @@ aegra version           # Show version info
 | [Authentication](https://docs.aegra.dev/guides/authentication) | JWT, OAuth, Firebase, or custom auth handlers |
 | [Worker Architecture](https://docs.aegra.dev/guides/worker-architecture) | Redis job queue, crash recovery, horizontal scaling |
 | [Scheduled cron jobs](https://docs.aegra.dev/guides/cron) | Trigger runs on a schedule with timezone support and multi-instance safe claim |
+| [Webhooks](https://docs.aegra.dev/guides/webhooks) | Get notified when runs and cron-fired runs finish |
 | [Streaming](https://docs.aegra.dev/guides/streaming) | 8 SSE stream modes with reconnection |
 | [Store](https://docs.aegra.dev/guides/store) | Key-value and semantic search storage |
 | [Observability](https://docs.aegra.dev/guides/observability) | Fan-out tracing to Langfuse, Phoenix, or any OTLP backend |

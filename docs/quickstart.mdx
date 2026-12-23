@@ -6,7 +6,7 @@ description: "Get a running Aegra server in under 5 minutes."
 ## Prerequisites
 
 - Python 3.12+
-- Docker (for PostgreSQL)
+- Docker or Podman (for PostgreSQL). With `AEGRA_CONTAINER_RUNTIME` unset, Aegra uses a running Docker daemon, then Podman if it is installed, then Docker if it is installed but stopped. Set the variable to `docker` or `podman` to choose directly.
 
 ## Create a project
 
@@ -83,7 +83,7 @@ Aegra implements the [Agent Protocol](https://github.com/langchain-ai/agent-prot
   <Card title="Agent Chat UI" icon="comments" href="https://github.com/langchain-ai/agent-chat-ui">
     Open-source chat interface for agent interactions.
   </Card>
-  <Card title="LangGraph Studio" icon="desktop" href="https://github.com/langchain-ai/langgraph-studio">
+  <Card title="LangGraph Studio" icon="desktop" href="https://docs.langchain.com/langsmith/studio">
     Visual graph debugger and testing tool.
   </Card>
   <Card title="CopilotKit" icon="wand-magic-sparkles" href="https://github.com/CopilotKit/CopilotKit">

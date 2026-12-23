@@ -3,7 +3,7 @@
   "info": {
     "title": "Aegra",
     "description": "Production-ready Agent Protocol server",
-    "version": "0.10.5"
+    "version": "0.14.0"
   },
   "paths": {
     "/info": {
@@ -572,7 +572,7 @@
           "Assistants"
         ],
         "summary": "Get Assistant Schemas",
-        "description": "Get the JSON schemas for an assistant's graph.\n\nReturns the input, output, state, and config schemas derived from the\nunderlying graph's type annotations.",
+        "description": "Get the JSON schemas for an assistant's graph.\n\nReturns ``graph_id`` and the input, output, state, config and context\nschemas derived from the graph's type annotations. A schema the server\ncould not derive is ``null``; the key is always present.",
         "operationId": "get_assistant_schemas_assistants__assistant_id__schemas_get",
         "parameters": [
           {
@@ -778,7 +778,7 @@
           "Threads"
         ],
         "summary": "List Threads",
-        "description": "List all threads owned by the authenticated user.\n\nReturns every thread without filtering. Use the search endpoint for\nfiltered queries.",
+        "description": "List all threads owned by the authenticated user.\n\nReturns every thread without filtering or state values. Use the search\nendpoint for filtered, paginated queries that include each thread's values.",
         "operationId": "list_threads_threads_get",
         "responses": {
           "200": {
@@ -1552,8 +1552,25 @@
           "Threads"
         ],
         "summary": "Prune Threads",
-        "description": "Immediately apply TTL policies to the caller's expired threads.\n\nThreads whose TTL has expired are deleted (strategy `delete`) or have\ntheir checkpoint history compacted (strategy `keep_latest`). Threads with\nactive runs are skipped and handled once their runs settle.",
+        "description": "Prune threads by ID, or apply TTL policies to the caller's expired threads.\n\nWith a body, each listed thread is deleted (strategy `delete`) or has its\ncheckpoint history compacted (strategy `keep_latest`). Without a body,\nthreads whose TTL has expired get their own TTL strategy. Threads with\nactive runs are skipped either way.",
         "operationId": "prune_threads_threads_prune_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ThreadPruneRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Request"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Successful Response",
@@ -1561,6 +1578,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ThreadPruneResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             }
@@ -1574,7 +1601,7 @@
           "Threads"
         ],
         "summary": "Search Threads",
-        "description": "Search threads with filters.\n\nFilter by status or metadata key-value pairs. Results are paginated via\n`limit` and `offset` and ordered by creation time (newest first).",
+        "description": "Search threads with filters.\n\nFilter by IDs, status, metadata or state values. Results are paginated via\n`limit` and `offset` and ordered by creation time (newest first). Use\n`select` to return only some fields and `extract` to read single paths\nout of each thread's values, metadata or interrupts.",
         "operationId": "search_threads_threads_search_post",
         "requestBody": {
           "content": {
@@ -1593,20 +1620,10 @@
               "application/json": {
                 "schema": {
                   "items": {
-                    "$ref": "#/components/schemas/Thread"
+                    "$ref": "#/components/schemas/ThreadSearchItem"
                   },
                   "type": "array",
                   "title": "Response Search Threads Threads Search Post"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentProtocolError"
                 }
               }
             }
@@ -1650,16 +1667,6 @@
                 "schema": {
                   "type": "integer",
                   "title": "Response Count Threads Threads Count Post"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Invalid request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentProtocolError"
                 }
               }
             }
@@ -1754,7 +1761,7 @@
           "Thread Runs"
         ],
         "summary": "List Runs",
-        "description": "List runs for a thread.\n\nReturns runs ordered by creation time (newest first). Use `status` to\nfilter and `limit`/`offset` to paginate.",
+        "description": "List runs for a thread.\n\nReturns runs ordered by creation time (newest first). Use `status` to\nfilter, `limit`/`offset` to paginate and `select` to return only some fields.",
         "operationId": "list_runs_threads__thread_id__runs_get",
         "parameters": [
           {
@@ -1809,6 +1816,41 @@
               "title": "Status"
             },
             "description": "Filter by run status (e.g. pending, running, success, error, interrupted)"
+          },
+          {
+            "name": "select",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "run_id",
+                      "thread_id",
+                      "assistant_id",
+                      "status",
+                      "input",
+                      "output",
+                      "error_message",
+                      "config",
+                      "context",
+                      "user_id",
+                      "created_at",
+                      "updated_at"
+                    ],
+                    "type": "string"
+                  }
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Run fields to return. Omit to return every field. Leave out `output` to skip loading each run's final state.",
+              "title": "Select"
+            },
+            "description": "Run fields to return. Omit to return every field. Leave out `output` to skip loading each run's final state."
           }
         ],
         "responses": {
@@ -1819,7 +1861,7 @@
                 "schema": {
                   "type": "array",
                   "items": {
-                    "$ref": "#/components/schemas/Run"
+                    "$ref": "#/components/schemas/RunListItem"
                   },
                   "title": "Response List Runs Threads  Thread Id  Runs Get"
                 }
@@ -2130,7 +2172,7 @@
           "Thread Runs"
         ],
         "summary": "Join Run",
-        "description": "Wait for a run to complete and return its output.\n\nReturns a chunked ``application/json`` response. While the run is still\nexecuting, the server sends periodic ``\\n`` heartbeat bytes to keep the\nconnection alive through proxies and load balancers (AWS ALB, Cloudflare,\netc.). The final chunk is the JSON result. Leading whitespace is ignored\nby JSON parsers, so clients can parse the concatenated body normally.\n\nIf the run is already in a terminal state, the output is returned\nimmediately with no heartbeat overhead.\n\nSessions are managed manually (not via ``Depends``) to avoid holding a\npool connection during the long wait.",
+        "description": "Wait for a run to complete and return its output.\n\nReturns a chunked ``application/json`` response. While the run is still\nexecuting, the server sends periodic ``\\n`` heartbeat bytes to keep the\nconnection alive through proxies and load balancers (AWS ALB, Cloudflare,\netc.). The final chunk is the JSON result. Leading whitespace is ignored\nby JSON parsers, so clients can parse the concatenated body normally.\n\nIf the run is already in a terminal state, the output is returned\nimmediately with no heartbeat overhead.\n\nA run that failed, or that the wait gave up on, returns\n``{\"__error__\": {\"error\": ..., \"message\": ...}}`` instead of an output.\n``langgraph_sdk``'s ``runs.join`` hands that body back as-is, unlike\n``runs.wait``, which inspects the key and raises.\n\nSessions are managed manually (not via ``Depends``) to avoid holding a\npool connection during the long wait.",
         "operationId": "join_run_threads__thread_id__runs__run_id__join_get",
         "parameters": [
           {
@@ -2190,7 +2232,7 @@
           "Thread Runs"
         ],
         "summary": "Wait For Run",
-        "description": "Create a run, execute it, and wait for completion.\n\nReturns a chunked ``application/json`` response with periodic ``\\n``\nheartbeat bytes to keep the connection alive. The final chunk is the\nJSON result. Uses ``BG_JOB_TIMEOUT_SECS`` (default 1 hour) as the\nsafety-net timeout.\n\nSessions are managed manually (not via ``Depends``) to avoid holding a\npool connection during the long wait.",
+        "description": "Create a run, execute it, and wait for completion.\n\nReturns a chunked ``application/json`` response with periodic ``\\n``\nheartbeat bytes to keep the connection alive. The final chunk is the\nJSON result. Uses ``BG_JOB_TIMEOUT_SECS`` (default 1 hour) as the\nsafety-net timeout.\n\nA run that failed, or that the wait gave up on, returns\n``{\"__error__\": {\"error\": ..., \"message\": ...}}`` instead of an output;\nthe LangGraph SDK reads that key and raises.\n\nSessions are managed manually (not via ``Depends``) to avoid holding a\npool connection during the long wait.",
         "operationId": "wait_for_run_threads__thread_id__runs_wait_post",
         "parameters": [
           {
@@ -2360,7 +2402,7 @@
           "Thread Runs"
         ],
         "summary": "Cancel Run Endpoint",
-        "description": "Cancel or interrupt a running execution.\n\nUse `action=cancel` to hard-cancel the run immediately, or\n`action=interrupt` to cooperatively interrupt (the graph can handle the\ninterrupt and save partial state). Set `wait=1` to wait up to 10 seconds\nfor the background task to settle before returning the updated run. The\nresponse may still report `pending` or `running` if the timeout expires.\nWithout `wait=1`, a live-owned run is cancelled asynchronously, so the\nresponse may still report `pending` or `running`.",
+        "description": "Cancel a running execution.\n\n`action=cancel` and `action=interrupt` are currently aliases: both stop\nthe run immediately and finalize it as interrupted. Neither action\nprovides cooperative graph-level handling or guarantees saved partial\nstate. Set `wait=1` to wait up to 10 seconds\nfor the background task to settle before returning the updated run. The\nresponse may still report `pending` or `running` if the timeout expires.\nWithout `wait=1`, a live-owned run is cancelled asynchronously, so the\nresponse may still report `pending` or `running`.",
         "operationId": "cancel_run_endpoint_threads__thread_id__runs__run_id__cancel_post",
         "parameters": [
           {
@@ -2405,11 +2447,11 @@
                 "interrupt"
               ],
               "type": "string",
-              "description": "Cancellation strategy: 'cancel' for hard cancel, 'interrupt' for cooperative interrupt.",
+              "description": "Accepted for compatibility: 'cancel' and 'interrupt' both stop the run immediately and finalize it as interrupted.",
               "default": "cancel",
               "title": "Action"
             },
-            "description": "Cancellation strategy: 'cancel' for hard cancel, 'interrupt' for cooperative interrupt."
+            "description": "Accepted for compatibility: 'cancel' and 'interrupt' both stop the run immediately and finalize it as interrupted."
           }
         ],
         "responses": {
@@ -2422,6 +2464,69 @@
                 }
               }
             }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentProtocolError"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/runs/cancel": {
+      "post": {
+        "tags": [
+          "Thread Runs"
+        ],
+        "summary": "Cancel Runs",
+        "description": "Cancel several runs at once, by status or by thread_id plus run_ids.\n\nRuns the caller does not own or that already finished are skipped. The\nthread must exist for the run_ids form; unknown run ids are ignored.",
+        "operationId": "cancel_runs_runs_cancel_post",
+        "parameters": [
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "cancel",
+                "interrupt"
+              ],
+              "type": "string",
+              "description": "Accepted for compatibility: 'cancel' and 'interrupt' both stop the run immediately and finalize it as interrupted.",
+              "default": "interrupt",
+              "title": "Action"
+            },
+            "description": "Accepted for compatibility: 'cancel' and 'interrupt' both stop the run immediately and finalize it as interrupted."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RunsCancel"
+              }
+            }
+          }
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
           },
           "404": {
             "description": "Resource not found",
@@ -3381,40 +3486,88 @@
       },
       "AgentSchemas": {
         "properties": {
+          "graph_id": {
+            "type": "string",
+            "title": "Graph Id",
+            "description": "Identifier of the graph these schemas describe."
+          },
           "input_schema": {
-            "additionalProperties": true,
-            "type": "object",
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Input Schema",
             "description": "JSON Schema for agent inputs"
           },
           "output_schema": {
-            "additionalProperties": true,
-            "type": "object",
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Output Schema",
             "description": "JSON Schema for agent outputs"
           },
           "state_schema": {
-            "additionalProperties": true,
-            "type": "object",
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "State Schema",
             "description": "JSON Schema for agent state"
           },
           "config_schema": {
-            "additionalProperties": true,
-            "type": "object",
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
             "title": "Config Schema",
             "description": "JSON Schema for agent config"
+          },
+          "context_schema": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Schema",
+            "description": "JSON Schema for the graph's run context"
           }
         },
         "type": "object",
         "required": [
+          "graph_id",
           "input_schema",
           "output_schema",
           "state_schema",
-          "config_schema"
+          "config_schema",
+          "context_schema"
         ],
         "title": "AgentSchemas",
-        "description": "Agent schema definitions for client integration"
+        "description": "Agent schema definitions for client integration.\n\nMirrors ``langgraph_sdk.schema.GraphSchema``. A schema the server could not\nderive from the graph is ``null``."
       },
       "Assistant": {
         "properties": {
@@ -3504,14 +3657,17 @@
           "assistant_id": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 255,
+                "minLength": 1,
+                "pattern": "\\S"
               },
               {
                 "type": "null"
               }
             ],
             "title": "Assistant Id",
-            "description": "Unique assistant identifier (auto-generated if not provided)"
+            "description": "Optional client-provided assistant ID. Omit or null to let the server generate a UUID. When set, 1-255 characters and not blank (must fit PostgreSQL btree keys uncompressed)."
           },
           "name": {
             "anyOf": [
@@ -3747,16 +3903,9 @@
       "AssistantUpdate": {
         "properties": {
           "name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
+            "type": "string",
             "title": "Name",
-            "description": "The name of the assistant (auto-generated if not provided)"
+            "description": "The name of the assistant. Unchanged when omitted."
           },
           "description": {
             "anyOf": [
@@ -3768,7 +3917,7 @@
               }
             ],
             "title": "Description",
-            "description": "The description of the assistant. Defaults to null."
+            "description": "The description of the assistant. Unchanged when omitted."
           },
           "config": {
             "anyOf": [
@@ -3781,13 +3930,12 @@
               }
             ],
             "title": "Config",
-            "description": "Configuration to use for the graph."
+            "description": "Configuration to use for the graph. Unchanged when omitted."
           },
           "graph_id": {
             "type": "string",
             "title": "Graph Id",
-            "description": "The ID of the graph",
-            "default": "agent"
+            "description": "The ID of the graph. Unchanged when omitted."
           },
           "context": {
             "anyOf": [
@@ -3800,7 +3948,7 @@
               }
             ],
             "title": "Context",
-            "description": "The context to use for the graph. Useful when graph is configurable."
+            "description": "The context to use for the graph. Useful when graph is configurable. Unchanged when omitted."
           },
           "metadata": {
             "anyOf": [
@@ -3813,12 +3961,12 @@
               }
             ],
             "title": "Metadata",
-            "description": "Metadata to use for searching and filtering assistants."
+            "description": "Metadata to merge into the assistant's existing metadata."
           }
         },
         "type": "object",
         "title": "AssistantUpdate",
-        "description": "Request model for creating assistants"
+        "description": "Request model for partially updating assistants.\n\nEvery field is optional and defaults to ``None`` so that an omitted field\nis distinguishable from an explicit one via ``model_dump(exclude_unset=True)``:\nomitting ``config`` keeps the stored config, sending ``{\"config\": {}}`` clears it.\n\nA null clears ``description`` and reads as empty for the other dict fields.\n``name`` and ``graph_id`` back NOT NULL columns and refuse one."
       },
       "Body_set_assistant_latest_assistants__assistant_id__latest_post": {
         "properties": {
@@ -3857,6 +4005,18 @@
               }
             ],
             "title": "Thread Id"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata"
           }
         },
         "type": "object",
@@ -4053,6 +4213,44 @@
               }
             ],
             "title": "Timezone"
+          },
+          "durability": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sync",
+                  "async",
+                  "exit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durability"
+          },
+          "checkpoint_during": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint During"
+          },
+          "stream_resumable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stream Resumable"
           }
         },
         "type": "object",
@@ -4199,6 +4397,18 @@
               }
             ],
             "title": "Thread Id"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata"
           },
           "enabled": {
             "anyOf": [
@@ -4450,6 +4660,33 @@
               }
             ],
             "title": "Timezone"
+          },
+          "durability": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sync",
+                  "async",
+                  "exit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durability"
+          },
+          "stream_resumable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stream Resumable"
           }
         },
         "type": "object",
@@ -4628,30 +4865,12 @@
             "default": "pending"
           },
           "input": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Input",
-            "description": "Input data provided to the run. None for checkpoint-only resume."
+            "description": "Input provided to the run: any JSON value. None for checkpoint-only resume."
           },
           "output": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Output",
-            "description": "Final output produced by the run, or null if not yet complete."
+            "description": "Final output produced by the run: any JSON value, or null if not yet complete."
           },
           "error_message": {
             "anyOf": [
@@ -4729,17 +4948,8 @@
             "description": "Assistant to execute"
           },
           "input": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Input",
-            "description": "Input data for the run. Optional when resuming from a checkpoint."
+            "description": "Input for the graph: any JSON value. Optional when resuming from a checkpoint."
           },
           "config": {
             "anyOf": [
@@ -4779,6 +4989,48 @@
             ],
             "title": "Checkpoint",
             "description": "Checkpoint configuration (e.g., {'checkpoint_id': '...', 'checkpoint_ns': ''})"
+          },
+          "checkpoint_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint Id",
+            "description": "Checkpoint to run from. Short form of checkpoint={'checkpoint_id': ...}; 'checkpoint' wins if both set."
+          },
+          "durability": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "sync",
+                  "async",
+                  "exit"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Durability",
+            "description": "When checkpoints are persisted: 'sync' before each next step starts, 'async' in the background while the next step runs (LangGraph default), 'exit' only once, when the run ends. Overrides the server default (checkpointer.durability)."
+          },
+          "checkpoint_during": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checkpoint During",
+            "description": "Deprecated alias for durability: true means 'async', false means 'exit'. 'durability' wins if both are set."
           },
           "stream": {
             "type": "boolean",
@@ -4843,6 +5095,87 @@
             ],
             "title": "Multitask Strategy",
             "description": "Strategy for handling concurrent runs on same thread: 'reject', 'interrupt', 'rollback', or 'enqueue'."
+          },
+          "webhook": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook",
+            "description": "Absolute http(s) URL that receives a POST with the run, its final values and any error once the run reaches a terminal status. Must pass the server's webhooks.url policy; a URL the server will not call returns 422."
+          },
+          "if_not_exists": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "create",
+                  "reject"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "If Not Exists",
+            "description": "What to do when the thread does not exist: 'create' (default) creates it, 'reject' returns 404. LangGraph Platform defaults to 'reject'. A stateless run always gets its own thread, so the field has no effect there."
+          },
+          "after_seconds": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "After Seconds",
+            "description": "Delayed start is not supported yet: runs start at once, and a value above 0 returns 422."
+          },
+          "stream_resumable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stream Resumable",
+            "description": "Accepted for SDK compatibility and changes nothing: every stream can be rejoined with Last-Event-ID while the server keeps the run's replay buffer."
+          },
+          "feedback_keys": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Feedback Keys",
+            "description": "Accepted and ignored: LangSmith feedback keys. Aegra traces through OpenTelemetry."
+          },
+          "langsmith_tracer": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Langsmith Tracer",
+            "description": "Accepted and ignored: LangSmith project routing. Aegra traces through OpenTelemetry."
           },
           "command": {
             "anyOf": [
@@ -4927,6 +5260,97 @@
         "title": "RunCreate",
         "description": "Request model for creating runs"
       },
+      "RunListItem": {
+        "properties": {
+          "run_id": {
+            "type": "string",
+            "title": "Run Id",
+            "description": "Unique identifier for the run."
+          },
+          "thread_id": {
+            "type": "string",
+            "title": "Thread Id",
+            "description": "Thread this run belongs to."
+          },
+          "assistant_id": {
+            "type": "string",
+            "title": "Assistant Id",
+            "description": "Assistant that is executing this run."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Current run status: pending, running, error, success, timeout, or interrupted.",
+            "default": "pending"
+          },
+          "input": {
+            "title": "Input",
+            "description": "Input provided to the run: any JSON value. None for checkpoint-only resume."
+          },
+          "output": {
+            "title": "Output",
+            "description": "Final output produced by the run: any JSON value, or null if not yet complete."
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message",
+            "description": "Error message if the run failed."
+          },
+          "config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config",
+            "description": "Configuration passed to the graph at runtime."
+          },
+          "context": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context",
+            "description": "Context variables available during execution."
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Identifier of the user who owns this run."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Timestamp when the run was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At",
+            "description": "Timestamp when the run was last updated."
+          }
+        },
+        "type": "object",
+        "title": "RunListItem",
+        "description": "A run in the thread runs list. With `select`, only the selected fields are present."
+      },
       "RunStatus": {
         "properties": {
           "run_id": {
@@ -4959,6 +5383,57 @@
         ],
         "title": "RunStatus",
         "description": "Simple run status response"
+      },
+      "RunsCancel": {
+        "properties": {
+          "status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "pending",
+                  "running",
+                  "all"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status",
+            "description": "Cancel every active run of the caller in this status. 'all' means pending and running."
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id",
+            "description": "Thread that owns the runs listed in run_ids."
+          },
+          "run_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Ids",
+            "description": "Runs to cancel; requires thread_id."
+          }
+        },
+        "type": "object",
+        "title": "RunsCancel",
+        "description": "Selector for ``POST /runs/cancel``: a status filter, or thread_id plus run_ids."
       },
       "StoreDeleteRequest": {
         "properties": {
@@ -5298,6 +5773,31 @@
             "format": "date-time",
             "title": "Updated At",
             "description": "Timestamp when the thread was last updated."
+          },
+          "values": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Values",
+            "description": "State values of the latest checkpoint, refreshed when a run ends or the state is updated. Null until then."
+          },
+          "interrupts": {
+            "additionalProperties": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Interrupts",
+            "description": "Pending interrupts of the latest checkpoint, keyed by the id of the task that raised them."
           }
         },
         "type": "object",
@@ -5308,7 +5808,7 @@
           "updated_at"
         ],
         "title": "Thread",
-        "description": "Thread entity model\n\nStatus values: idle, busy, interrupted, error"
+        "description": "Thread entity model, with the latest checkpoint's values and interrupts"
       },
       "ThreadCheckpoint": {
         "properties": {
@@ -5431,7 +5931,7 @@
               }
             ],
             "title": "Values",
-            "description": "State values filter (SDK compatibility; filtering by values is not supported and returns 400)"
+            "description": "Only count threads whose latest values contain these key-value pairs."
           },
           "status": {
             "anyOf": [
@@ -5481,14 +5981,17 @@
           "threadId": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 255,
+                "minLength": 1,
+                "pattern": "\\S"
               },
               {
                 "type": "null"
               }
             ],
             "title": "Threadid",
-            "description": "Optional client-provided thread ID for idempotent creation"
+            "description": "Optional client-provided thread ID for idempotent creation. Omit or null to let the server generate a UUID. When set, 1\u2013255 characters and not blank (must fit PostgreSQL btree keys uncompressed)."
           },
           "ifExists": {
             "anyOf": [
@@ -5612,7 +6115,7 @@
         "properties": {
           "threads": {
             "items": {
-              "$ref": "#/components/schemas/Thread"
+              "$ref": "#/components/schemas/ThreadSummary"
             },
             "type": "array",
             "title": "Threads"
@@ -5630,24 +6133,137 @@
         "title": "ThreadList",
         "description": "Response model for listing threads"
       },
+      "ThreadPruneRequest": {
+        "properties": {
+          "thread_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Thread Ids",
+            "description": "Threads to prune. Ids the caller cannot see are skipped."
+          },
+          "strategy": {
+            "type": "string",
+            "enum": [
+              "delete",
+              "keep_latest"
+            ],
+            "title": "Strategy",
+            "description": "'delete' removes the threads entirely; 'keep_latest' keeps each thread and its latest state.",
+            "default": "delete"
+          }
+        },
+        "type": "object",
+        "required": [
+          "thread_ids"
+        ],
+        "title": "ThreadPruneRequest",
+        "description": "Request body for POST /threads/prune"
+      },
       "ThreadPruneResponse": {
         "properties": {
+          "pruned_count": {
+            "type": "integer",
+            "title": "Pruned Count",
+            "description": "Threads deleted or pruned by this request",
+            "default": 0
+          },
           "deleted": {
             "type": "integer",
             "title": "Deleted",
-            "description": "Expired threads fully deleted (strategy 'delete')",
+            "description": "Threads fully deleted (strategy 'delete')",
             "default": 0
           },
           "pruned": {
             "type": "integer",
             "title": "Pruned",
-            "description": "Expired threads whose history was pruned (strategy 'keep_latest')",
+            "description": "Threads whose history was pruned (strategy 'keep_latest')",
             "default": 0
           }
         },
         "type": "object",
         "title": "ThreadPruneResponse",
         "description": "Response model for POST /threads/prune"
+      },
+      "ThreadSearchItem": {
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "title": "Thread Id",
+            "description": "Unique identifier for the thread."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Current thread status: idle, busy, interrupted, or error.",
+            "default": "idle"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata",
+            "description": "Arbitrary metadata attached to the thread."
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Identifier of the user who owns this thread."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Timestamp when the thread was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At",
+            "description": "Timestamp when the thread was last updated."
+          },
+          "values": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Values",
+            "description": "State values of the latest checkpoint, refreshed when a run ends or the state is updated. Null until then."
+          },
+          "interrupts": {
+            "additionalProperties": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Interrupts",
+            "description": "Pending interrupts of the latest checkpoint, keyed by the id of the task that raised them."
+          },
+          "extracted": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extracted",
+            "description": "Values read by the request's `extract` paths, keyed by alias. Present only with `extract`."
+          }
+        },
+        "type": "object",
+        "title": "ThreadSearchItem",
+        "description": "A thread in search results. With `select`, only the selected fields are present."
       },
       "ThreadSearchRequest": {
         "properties": {
@@ -5664,19 +6280,6 @@
             "title": "Metadata",
             "description": "Metadata filters"
           },
-          "values": {
-            "anyOf": [
-              {
-                "additionalProperties": true,
-                "type": "object"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Values",
-            "description": "State values filter (SDK compatibility; filtering by values is not supported and returns 400)"
-          },
           "status": {
             "anyOf": [
               {
@@ -5688,6 +6291,73 @@
             ],
             "title": "Status",
             "description": "Thread status filter (idle, busy, interrupted, error)"
+          },
+          "values": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Values",
+            "description": "State values filter: threads whose latest values contain these key-value pairs."
+          },
+          "ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ids",
+            "description": "Only threads with these IDs. An empty list filters nothing."
+          },
+          "select": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "thread_id",
+                    "status",
+                    "metadata",
+                    "created_at",
+                    "updated_at",
+                    "values",
+                    "interrupts"
+                  ]
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Select",
+            "description": "Thread fields to return. Omit, or send an empty list, to return every field."
+          },
+          "extract": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Extract",
+            "description": "Up to 10 paths to read from each thread, keyed by alias, e.g. `{\"last_message\": \"values.messages[-1]\"}`. Paths start at `values`, `metadata`, `interrupts` and use `.key` and `[index]` steps; negative indexes count from the end. Results go under `extracted`; a path that is missing reads null."
           },
           "limit": {
             "anyOf": [
@@ -5976,6 +6646,53 @@
         ],
         "title": "ThreadStateUpdateResponse",
         "description": "Response model for thread state update"
+      },
+      "ThreadSummary": {
+        "properties": {
+          "thread_id": {
+            "type": "string",
+            "title": "Thread Id",
+            "description": "Unique identifier for the thread."
+          },
+          "status": {
+            "type": "string",
+            "title": "Status",
+            "description": "Current thread status: idle, busy, interrupted, or error.",
+            "default": "idle"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata",
+            "description": "Arbitrary metadata attached to the thread."
+          },
+          "user_id": {
+            "type": "string",
+            "title": "User Id",
+            "description": "Identifier of the user who owns this thread."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At",
+            "description": "Timestamp when the thread was created."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At",
+            "description": "Timestamp when the thread was last updated."
+          }
+        },
+        "type": "object",
+        "required": [
+          "thread_id",
+          "user_id",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ThreadSummary",
+        "description": "Thread entity without its state, for the unpaginated GET /threads listing\n\nStatus values: idle, busy, interrupted, error"
       },
       "ThreadTTLSpec": {
         "properties": {

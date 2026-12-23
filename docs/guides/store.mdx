@@ -65,9 +65,13 @@ for item in results["items"]:
     print(f"{item['namespace']}/{item['key']}: {item['value']}")
 ```
 
+Search `filter` conditions whose values are objects support only `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, and `$lte`. Unsupported operators return **422 Unprocessable Entity**.
+
 `limit` uses the same `MAX_SEARCH_LIMIT` cap as thread search (default 1000). Omitted or null `limit` uses `min(20, MAX_SEARCH_LIMIT)`.
 
 ## Namespaces
+
+For PUT `/store/items`, POST `/store/items/search`, and POST `/store/namespaces`, client-supplied namespace labels must be non-empty and must not contain periods (`.`); invalid labels return **422 Unprocessable Entity**. An empty namespace list (`[]`) remains valid. These restrictions apply to the `namespace`, `namespace_prefix`, `prefix`, and `suffix` request fields on those endpoints. GET and DELETE `/store/items` instead split periods and remove empty namespace parts.
 
 Namespaces organize your data hierarchically. They work like directory paths:
 
@@ -204,17 +208,21 @@ results = await client.store.search_items(
 Your agents can access the store within graph nodes via LangGraph's built-in store injection. Items stored via the API are available to the graph, and vice versa.
 
 ```python
+from langchain_core.runnables import RunnableConfig
 from langgraph.store.base import BaseStore
 
 
-def my_node(state, *, store: BaseStore):
+def my_node(state, config: RunnableConfig, *, store: BaseStore):
     """The store is automatically injected by LangGraph."""
+    # Take the user from the config Aegra sets, never from graph input the client controls
+    user_id = config["configurable"]["langgraph_auth_user_id"]
+
     # Read from the store
-    items = store.search(("users", state["user_id"], "preferences"))
+    items = store.search(("users", user_id, "preferences"))
     prefs = items[0].value if items else {}
 
     # Write to the store
-    store.put(("users", state["user_id"], "history"), key="last_query", value={"q": state["query"]})
+    store.put(("users", user_id, "history"), key="last_query", value={"q": state["query"]})
 
     return {"preferences": prefs}
 ```

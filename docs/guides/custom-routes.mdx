@@ -3,7 +3,7 @@ title: "Custom routes"
 description: "Add your own FastAPI endpoints alongside the Agent Protocol API."
 ---
 
-Aegra lets you mount a custom FastAPI app alongside the core Agent Protocol endpoints. Use this for webhooks, admin panels, health dashboards, or any other HTTP endpoints your application needs.
+Aegra lets you mount a custom FastAPI app alongside the core Agent Protocol endpoints. Use this for webhooks, admin panels, health dashboards, or any other HTTP endpoints your application needs. To be notified when a run finishes, see [Webhooks](/guides/webhooks).
 
 ## Setup
 
@@ -51,12 +51,12 @@ Custom routes follow this priority order:
 
 | Priority | Routes | Behavior |
 |----------|--------|----------|
-| 1 | `/health`, `/ready`, `/live`, `/docs`, `/openapi.json` | Always accessible, cannot be overridden |
+| 1 | `/docs`, `/openapi.json` | Always accessible |
 | 2 | Your custom routes | Take precedence over shadowable routes |
 | 3 | `/`, `/info` | Can be overridden by custom routes |
-| 4 | `/assistants`, `/threads`, `/runs`, `/store` | Core Agent Protocol routes, cannot be overridden |
+| 4 | `/assistants`, `/threads`, `/runs`, `/store`, `/health`, `/ready`, `/live` | Core routes, overridable — see below |
 
-You can override the root route `/` and `/info`, but you cannot override the Agent Protocol endpoints or health checks.
+You can override the root route `/` and `/info`:
 
 ```python
 # This works — overrides the default root
@@ -64,6 +64,27 @@ You can override the root route `/` and `/info`, but you cannot override the Age
 async def custom_root():
     return {"message": "Custom Aegra Server", "custom": True}
 ```
+
+### Overriding an Agent Protocol route
+
+Declaring a path and method that a core route already serves replaces it. The core operation is not registered, your handler serves the requests, and `/openapi.json` describes your handler rather than the one it replaced. Each replacement is logged as a warning at startup:
+
+```
+Custom app overrides core route  path=/assistants methods=['POST']
+```
+
+That log line is worth watching: a path collision you did not intend takes over an Agent Protocol endpoint just as effectively as one you did.
+
+Only the methods you declare are replaced. Declaring `POST /assistants` leaves `GET /assistants` served by Aegra.
+
+<Warning>
+An override does not inherit the core route's authentication or authorization.
+
+- **Authentication.** Agent Protocol routes require an authenticated user at router level; your route does not. Unless `enable_custom_route_auth` is set, the only authentication it gets is what Aegra's `@auth.on` dispatch brings with it, described next.
+- **Authorization.** Aegra attaches `@auth.on` dispatch by the literal path, so it reaches an override only when the path is spelled exactly as the core route spells it: `/threads/{thread_id}/state` is wired, while `/threads/{id}/state` replaces the same route and gets nothing. Even then, most core routes authorize inside their own handler, so a replacement that does not call the core handler dispatches no `@auth.on` event at all.
+
+If you override a route to add validation, delegate to the Aegra handler once your check passes — otherwise you have removed the authorization along with the route.
+</Warning>
 
 ## Authentication on custom routes
 
@@ -81,6 +102,17 @@ Set `enable_custom_route_auth` in your config:
   }
 }
 ```
+
+A request without valid credentials then gets `401` on every FastAPI HTTP route your app declares, including routes from included routers and from mounted FastAPI sub-apps. Auth runs before any other dependency on those routes, including app-level and router-level ones.
+
+Aegra's own routes are not affected: `/health`, `/live`, `/ready`, `/info` and the docs pages stay public, and the Agent Protocol routes keep their usual auth. Aegra's default `/` stays public too. If your app declares its own `/`, that is a custom route, and this setting protects it.
+
+This setting does not cover:
+
+- **Websocket routes.** Authentication here runs on the HTTP request, so websocket connections pass through. Authenticate them inside the handler.
+- **Plain Starlette routes** added with `app.add_route`, and **mounted non-FastAPI apps** such as `StaticFiles`. These take no FastAPI dependency.
+
+Aegra logs a startup warning that lists any of these it finds.
 
 ### Option 2: Apply auth to specific routes
 
@@ -114,19 +146,46 @@ Configure CORS for your custom routes in `aegra.json`:
     "app": "./custom_routes.py:app",
     "cors": {
       "allow_origins": ["https://myapp.com"],
+      "allow_origin_regex": "^https://[a-z0-9-]+\\.myapp\\.com$",
       "allow_credentials": true
     }
   }
 }
 ```
 
-The default is `allow_origins: ["*"]` with `allow_credentials: false`. When you specify concrete origins, `allow_credentials` defaults to `true` automatically. You can always set `allow_credentials` explicitly to override the default.
+Without `allow_origin_regex`, the default is `allow_origins: ["*"]` with `allow_credentials: false`. When you specify concrete origins and no regex, `allow_credentials` defaults to `true` automatically. When `allow_origin_regex` is non-null, `allow_credentials` defaults to `false`, and if `allow_origins` is omitted, it defaults to `[]`. An explicit origin list and regex are combined, while an explicit `"*"` remains a wildcard. You can always set `allow_credentials` explicitly to override the default. The regex is passed to Starlette and matched against the complete origin.
+
+Note: the `allow_credentials` default only recognizes an exact `["*"]` or `"*"`. A wildcard mixed with other concrete origins (e.g. `["*", "https://example.com"]`) currently still defaults `allow_credentials` to `true`, even though Starlette treats that list as allow-all — [tracked in #633](https://github.com/aegra/aegra/issues/633). Set `allow_credentials` explicitly if you use a mixed list.
+
+## Application settings
+
+Keep your custom routes' own settings in the same config file, under the reserved `extensions` key, and read them with `get_extensions()`:
+
+```json
+{
+  "http": { "app": "./custom_routes.py:app" },
+  "extensions": {
+    "my_app": { "greeting": "Hello!" }
+  }
+}
+```
+
+```python
+from aegra_api.config import get_extensions
+
+@app.get("/custom/greeting")
+async def greeting() -> dict[str, str]:
+    return {"message": get_extensions().get("my_app", {}).get("greeting", "Hi")}
+```
+
+Aegra never interprets anything under `extensions`. See the [configuration reference](/reference/configuration#extensions) for details.
 
 ## Configuration reference
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `http.app` | `string` | `None` | Import path to custom FastAPI app (`./file.py:variable`) |
-| `http.enable_custom_route_auth` | `bool` | `false` | Apply Aegra auth to all custom routes |
-| `http.cors.allow_origins` | `list[str]` | `["*"]` | Allowed CORS origins |
-| `http.cors.allow_credentials` | `bool` | `false` when origins is `["*"]`, `true` otherwise | Allow credentials in CORS requests |
+| `http.enable_custom_route_auth` | `bool` | `false` | Require Aegra auth on every FastAPI route in the custom app |
+| `http.cors.allow_origins` | `list[str]` | `["*"]` (`[]` if `allow_origin_regex` is set) | Allowed CORS origins |
+| `http.cors.allow_origin_regex` | `string` | `None` | Regular expression for additional allowed origins; when present without `allow_origins`, the origin-list default is `[]` |
+| `http.cors.allow_credentials` | `bool` | `false` with a regex or wildcard origins, `true` with concrete origins and no regex | Allow credentials in CORS requests |

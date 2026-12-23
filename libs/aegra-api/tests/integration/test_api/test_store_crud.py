@@ -1130,6 +1130,13 @@ class TestStoreTTL:
         assert resp.status_code == 422
         ttl_store.aput.assert_not_called()
 
+    def test_put_schema_publishes_whole_minute_ttl(self, client: TestClient) -> None:
+        """Schema-driven clients must not offer a fractional ttl that the endpoint answers with 422"""
+        schema = client.get("/openapi.json").json()
+
+        ttl = schema["components"]["schemas"]["StorePutRequest"]["properties"]["ttl"]
+        assert ttl["multipleOf"] == 1
+
     def test_put_ttl_is_rejected_when_store_ttl_unconfigured(self, client, no_ttl_store):
         resp = client.put("/store/items", json={"namespace": ["ns"], "key": "k", "value": {"a": 1}, "ttl": 5})
 

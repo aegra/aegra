@@ -105,7 +105,7 @@ async def test_close_cancels_a_sweep_blocked_on_a_row_lock(
     assert task is not None
     namespace = ("store-ttl-test", uuid4().hex)
     prefix = ".".join(namespace)  # the store's column form of a namespace
-    await store.aput(namespace, "locked", {"n": 1}, ttl=0.01)  # 0.6 seconds
+    await store.aput(namespace, "locked", {"n": 1}, ttl=0.05)  # 3 seconds, long enough to lock it first
 
     async with await psycopg.AsyncConnection.connect(settings.db.database_url_sync) as locker:
         # Locked before it expires, so the sweep's DELETE waits on this transaction.

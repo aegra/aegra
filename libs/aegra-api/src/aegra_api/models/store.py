@@ -34,6 +34,7 @@ class StorePutRequest(BaseModel):
             "Time to live in minutes. Omitted or null uses `store.ttl.default_ttl`, "
             "and the item never expires when that is unset too. Requires `store.ttl` in aegra.json."
         ),
+        json_schema_extra={"multipleOf": 1},
     )
 
     @field_validator("ttl")

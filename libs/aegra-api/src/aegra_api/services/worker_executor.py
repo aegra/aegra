@@ -27,8 +27,8 @@ from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
-from aegra_api.services.base_executor import BaseExecutor
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS
+from aegra_api.services.base_executor import BaseExecutor
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,

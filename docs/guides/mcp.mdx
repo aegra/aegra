@@ -89,7 +89,7 @@ Configure Aegra auth as usual (`auth.path` in `aegra.json`). MCP does not have a
 
 ## Security Notes
 
-- Install the MCP extra to serve this endpoint.
+- `/mcp` is served whenever a compatible MCP SDK is installed, including one pulled in by another package such as `langchain-mcp-adapters`. Set `http.disable_mcp` to `true` if you do not need it.
 - Tool visibility follows assistant search auth filters for the current user.
 - Tool execution runs the same `threads.create_run` / assistants read auth path as REST wait.
 - Origin checks follow the streamable HTTP guidance (explicit CORS allow-list + loopback), which blocks DNS rebinding against a local server.

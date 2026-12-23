@@ -1,8 +1,8 @@
 """FastAPI application for Aegra (Agent Protocol Server)"""
 
 import re
-from collections.abc import AsyncIterator, Iterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Callable, Iterator
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
@@ -68,6 +68,8 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
 setup_logging()
 logger = structlog.getLogger(__name__)
 _MCP_INSTALL_HINT = "Install aegra-api[mcp] or aegra-cli[mcp] to enable /mcp."
+# Set once /mcp is mounted. Not kept on app.state: an embedding app may run lifespan() on itself.
+_mcp_lifespan: Callable[[], AbstractAsyncContextManager[None]] | None = None
 
 # Default CORS headers required for LangGraph SDK stream reconnection
 DEFAULT_EXPOSE_HEADERS = ["Content-Location", "Location"]
@@ -177,13 +179,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await thread_ttl_sweeper.start()
             stack.push_async_callback(thread_ttl_sweeper.stop)
 
-        if getattr(_app.state, "aegra_mcp_enabled", False) is True:
-            try:
-                from aegra_api.adapters.mcp_adapter import mcp_lifespan
-            except ImportError as exc:
-                raise ConfigError(_MCP_INSTALL_HINT) from exc
-
-            await stack.enter_async_context(mcp_lifespan())
+        if _mcp_lifespan is not None:
+            await stack.enter_async_context(_mcp_lifespan())
         yield
 
 
@@ -505,6 +502,8 @@ def create_app() -> FastAPI:
     Returns:
         Configured FastAPI application instance
     """
+    global _mcp_lifespan
+
     http_config: HttpConfig | None = load_http_config()
     cors_config: CorsConfig | None = http_config.get("cors") if http_config else None
 
@@ -562,11 +561,12 @@ def create_app() -> FastAPI:
     application.state.aegra_mcp_enabled = _mcp_enabled(http_config)
     if application.state.aegra_mcp_enabled:
         try:
-            from aegra_api.adapters.mcp_adapter import mount_mcp
+            from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
         except ImportError as exc:
             raise ConfigError(_MCP_INSTALL_HINT) from exc
 
         mount_mcp(application, cors_config=cors_config)
+        _mcp_lifespan = mcp_lifespan
 
     setup_prometheus_metrics(application)
 

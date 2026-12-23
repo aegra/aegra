@@ -103,7 +103,7 @@ class WebhookUrlPolicy(BaseModel):
     allowed_ports: list[int] = Field(default_factory=list)
     max_url_length: int = Field(2048, gt=0)
     disable_loopback: bool = True
-    disable_private_ips: bool = False
+    disable_private_ips: bool = True
 
     @field_validator("allowed_domains")
     @classmethod

@@ -18,6 +18,12 @@ def user() -> User:
     return User(identity="u1")
 
 
+@pytest.fixture(autouse=True)
+def _applied_through_seq_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Command unit tests mock the DB session; seq snapshot is covered separately."""
+    monkeypatch.setattr(cmd, "_current_applied_through_seq", AsyncMock(return_value=0))
+
+
 @pytest.fixture
 def prepared_run(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Stub _prepare_run to return a fixed run_id without touching the DB."""
@@ -43,6 +49,17 @@ class TestRunStart:
             "meta": {"applied_through_seq": 0},
         }
         assert run_id == "run-xyz"
+
+    async def test_run_start_returns_historical_applied_through_seq(
+        self, prepared_run: AsyncMock, user: User, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The SDK ignores replayed interrupts at or below this cutoff (#636)."""
+        monkeypatch.setattr(cmd, "_current_applied_through_seq", AsyncMock(return_value=20))
+        resp, _ = await _dispatch(
+            {"id": 1, "method": "run.start", "params": {"assistant_id": "agent", "input": {"messages": []}}},
+            user,
+        )
+        assert resp["meta"] == {"applied_through_seq": 20}
 
     async def test_run_start_builds_runcreate(self, prepared_run: AsyncMock, user: User) -> None:
         await _dispatch(
@@ -227,6 +244,17 @@ class TestInputRespond:
         assert resp["type"] == "success"
         request = prepared_run.call_args.args[2]
         assert request.command == {"resume": "yes"}
+        assert resp["meta"] == {"applied_through_seq": 0}
+
+    async def test_input_respond_returns_historical_applied_through_seq(
+        self, prepared_run: AsyncMock, user: User, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(cmd, "_current_applied_through_seq", AsyncMock(return_value=14))
+        resp, _ = await _dispatch(
+            {"id": 2, "method": "input.respond", "params": {"assistant_id": "agent", "response": "yes"}},
+            user,
+        )
+        assert resp["meta"] == {"applied_through_seq": 14}
 
     async def test_input_respond_missing_response_is_invalid(self, prepared_run: AsyncMock, user: User) -> None:
         resp, _ = await _dispatch({"id": 2, "method": "input.respond", "params": {"assistant_id": "agent"}}, user)

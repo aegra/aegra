@@ -135,6 +135,48 @@ class TestCommandRoute:
         }
         assert captured_requests[0].context == {"tenant_id": "acme"}
 
+    def test_run_start_applied_through_seq_covers_replayed_history(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Historical interrupts replay with seq > 0; the command cutoff must cover them (#636)."""
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+
+        async def seed() -> None:
+            broker = broker_manager.get_or_create_broker(run_id)
+            await broker.put(
+                f"{run_id}_event_1",
+                (
+                    "values",
+                    {
+                        "type": "event",
+                        "method": "values",
+                        "params": {
+                            "namespace": [],
+                            "data": {"messages": []},
+                            "interrupts": [{"id": "int-1", "value": {"q": "ok?"}}],
+                        },
+                    },
+                ),
+            )
+            await broker.put(f"{run_id}_event_2", ("end", {"status": "interrupted"}))
+
+        asyncio.run(seed())
+
+        async def fake_prepare(*_args: Any, **_kwargs: Any) -> tuple[str, object, object]:
+            return "run-new", object(), object()
+
+        monkeypatch.setattr(cmd_module, "_prepare_run", fake_prepare)
+        client = TestClient(_make_app(monkeypatch, run_ids=[run_id]))
+        resp = client.post(
+            "/threads/t1/commands",
+            json={
+                "id": 1,
+                "method": "run.start",
+                "params": {"assistant_id": "agent", "input": {"messages": []}},
+            },
+        )
+        assert resp.status_code == 200
+        seq = resp.json()["meta"]["applied_through_seq"]
+        assert seq > 0
+
     def test_run_start_forks_from_configurable_checkpoint_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
         captured_requests: list[RunCreate] = []
 

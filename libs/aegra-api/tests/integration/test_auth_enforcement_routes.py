@@ -646,6 +646,7 @@ def v2_command_route(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     monkeypatch.setattr(event_streaming, "_verify_thread_owned_or_new", AsyncMock())
     monkeypatch.setattr(v2_commands, "_thread_is_interrupted", AsyncMock(return_value=False))
     monkeypatch.setattr(v2_commands, "_thread_assistant_id", AsyncMock(return_value="agent"))
+    monkeypatch.setattr(v2_commands, "_current_applied_through_seq", AsyncMock(return_value=0))
     prepare = AsyncMock(return_value=("run-1", object(), object()))
     monkeypatch.setattr(v2_commands, "_prepare_run", prepare)
     return prepare

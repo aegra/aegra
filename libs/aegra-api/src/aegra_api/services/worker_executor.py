@@ -27,7 +27,9 @@ from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
+from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS
 from aegra_api.services.base_executor import BaseExecutor
+from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_executor import (
     _TIMEOUT_ERROR,
     _lease_loss_cancellations,
@@ -44,6 +46,7 @@ logger = structlog.getLogger(__name__)
 # Terminal run states (kept local to avoid circular import with run_waiters -> executor)
 _TERMINAL_STATUSES = frozenset({"success", "error", "interrupted"})
 _RUN_ID_PATTERN = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_HEARTBEAT_TTL_REFRESH_TIMEOUT_SECONDS = 5.0
 
 
 def _is_valid_run_id(value: str) -> bool:
@@ -565,6 +568,9 @@ async def _heartbeat_loop(
     ``job_task`` to prevent double execution.
     """
     interval = settings.worker.HEARTBEAT_INTERVAL_SECONDS
+    if settings.redis.REDIS_BROKER_ENABLED:
+        # Leave time to retry a missed refresh before a quiet run loses its replay keys.
+        interval = min(interval, REPLAY_RETENTION_SECONDS // 2)
     duration = settings.worker.LEASE_DURATION_SECONDS
     maker = _get_session_maker()
 
@@ -592,6 +598,14 @@ async def _heartbeat_loop(
             logger.debug("Lease extended", run_id=run_id, worker=worker_name)
         except Exception:
             logger.warning("Heartbeat lease extension failed", run_id=run_id, worker=worker_name)
+
+        try:
+            await asyncio.wait_for(
+                broker_manager.refresh_replay_ttl(run_id),
+                timeout=_HEARTBEAT_TTL_REFRESH_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning("Replay TTL refresh timed out during heartbeat", run_id=run_id)
 
 
 async def _is_run_terminal(run_id: str) -> bool:

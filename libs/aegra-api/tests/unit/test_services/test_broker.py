@@ -240,6 +240,12 @@ class TestBrokerManager:
 
         assert manager._cleanup_task.cancelled() or manager._cleanup_task.done()
 
+    @pytest.mark.asyncio
+    async def test_refresh_replay_ttl_is_noop(self) -> None:
+        manager = BrokerManager()
+        result = await manager.refresh_replay_ttl("run-123")
+        assert result is None
+
 
 class TestReplayRetention:
     """Finished brokers survive the replay window, then get swept."""

@@ -116,5 +116,4 @@ class BaseBrokerManager(ABC):
         return generate_event_id(run_id, counter)
 
     @abstractmethod
-    async def refresh_replay_ttl(self, run_id: str) -> None:
-        """Refresh replay buffer retention for an active run."""
+    async def refresh_replay_ttl(self, run_id: str) -> None: ...

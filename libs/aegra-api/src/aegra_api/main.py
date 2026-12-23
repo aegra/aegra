@@ -1,17 +1,22 @@
 """FastAPI application for Aegra (Agent Protocol Server)"""
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import re
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 import structlog
 from asgi_correlation_id import CorrelationIdMiddleware
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.dependencies.utils import get_parameterless_sub_dependant
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute, APIRouter
+from starlette.requests import HTTPConnection
+from starlette.routing import compile_path
 
 from aegra_api import __version__
+from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
 from aegra_api.api.assistants import router as assistants_router
 from aegra_api.api.crons import router as crons_router
 from aegra_api.api.event_streaming import router as event_streaming_router
@@ -21,8 +26,9 @@ from aegra_api.api.store import router as store_router
 from aegra_api.api.threads import router as threads_router
 from aegra_api.config import CorsConfig, HttpConfig, get_config_dir, load_http_config
 from aegra_api.core.app_loader import load_custom_app
-from aegra_api.core.auth_deps import auth_dependency
+from aegra_api.core.auth_deps import require_auth
 from aegra_api.core.auth_enforcement import apply_auth_enforcement
+from aegra_api.core.auth_middleware import get_auth_backend
 from aegra_api.core.database import db_manager
 from aegra_api.core.health import router as health_router
 from aegra_api.core.migrations import run_migrations_async
@@ -40,7 +46,10 @@ from aegra_api.services.cron_scheduler import cron_scheduler
 from aegra_api.services.executor import executor
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.lease_reaper import lease_reaper
+from aegra_api.services.run_preparation import get_default_durability
 from aegra_api.services.thread_ttl import get_thread_ttl_config, thread_ttl_sweeper
+from aegra_api.services.webhook_delivery import webhook_dispatcher
+from aegra_api.services.webhook_policy import get_webhook_settings
 from aegra_api.settings import settings
 from aegra_api.utils.setup_logging import setup_logging
 
@@ -81,6 +90,13 @@ def _log_connection_help(error: Exception) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan context manager for startup/shutdown"""
+    # Resolve the durability default up front: an invalid value fails the boot, not every run.
+    get_default_durability()
+    # Same for webhooks: a bad URL policy or an unset header variable fails the boot.
+    get_webhook_settings()
+    # A configured auth.path that cannot load must stop the boot; it never falls back to anonymous.
+    get_auth_backend()
+
     # Multi-pod K8s: set RUN_MIGRATIONS_ON_STARTUP=false + run `aegra db upgrade`
     # out-of-band. See docs/guides/deployment.mdx.
     if settings.app.RUN_MIGRATIONS_ON_STARTUP:
@@ -99,69 +115,68 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _log_connection_help(e)
         raise
 
-    # Observability
-    setup_observability()
+    # Each cleanup is registered once its step has started; they run in reverse start order
+    # on shutdown (ttl sweeper → cron → reaper → executor drains jobs → webhooks → broker → Redis → DB).
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(db_manager.close)
 
-    # Initialize LangGraph service
-    langgraph_service = get_langgraph_service()
-    await langgraph_service.initialize()
+        # Observability
+        setup_observability()
 
-    # Initialize Redis broker (if enabled)
-    if settings.redis.REDIS_BROKER_ENABLED:
-        try:
-            await redis_manager.initialize()
-        except (ConnectionError, OSError) as e:
-            logger.error(
-                "Cannot connect to Redis. "
-                "Set REDIS_BROKER_ENABLED=false for single-instance mode without Redis, "
-                "or ensure Redis is running at REDIS_URL.",
-                redis_url=settings.redis.REDIS_URL,
-                error=str(e),
+        # Initialize LangGraph service
+        langgraph_service = get_langgraph_service()
+        await langgraph_service.initialize()
+
+        # Initialize Redis broker (if enabled)
+        if settings.redis.REDIS_BROKER_ENABLED:
+            try:
+                await redis_manager.initialize()
+            except (ConnectionError, OSError) as e:
+                logger.error(
+                    "Cannot connect to Redis. "
+                    "Set REDIS_BROKER_ENABLED=false for single-instance mode without Redis, "
+                    "or ensure Redis is running at REDIS_URL.",
+                    redis_url=settings.redis.redacted_url,
+                    error=str(e),
+                )
+                raise
+            stack.push_async_callback(redis_manager.close)
+        else:
+            logger.warning(
+                "Running without Redis broker. Background runs have no crash recovery "
+                "or horizontal scaling. Set REDIS_BROKER_ENABLED=true and configure "
+                "REDIS_URL for production use.",
             )
-            raise
-    else:
-        logger.warning(
-            "Running without Redis broker. Background runs have no crash recovery "
-            "or horizontal scaling. Set REDIS_BROKER_ENABLED=true and configure "
-            "REDIS_URL for production use.",
-        )
 
-    # Start broker manager (cleanup task for in-memory, cancel listener for Redis)
-    await broker_manager.start()
+        # Start broker manager (cleanup task for in-memory, cancel listener for Redis)
+        await broker_manager.start()
+        stack.push_async_callback(broker_manager.stop)
 
-    # Start executor (spawns worker coroutines when Redis is enabled)
-    await executor.start()
+        # Registered before the executor so it drains after it: runs finalized while draining queue webhooks.
+        stack.push_async_callback(webhook_dispatcher.stop)
 
-    # Start lease reaper (recovers crashed worker runs, Redis mode only)
-    if settings.redis.REDIS_BROKER_ENABLED:
-        await lease_reaper.start()
+        # Start executor (spawns worker coroutines when Redis is enabled)
+        await executor.start()
+        stack.push_async_callback(executor.stop)
 
-    # Start cron scheduler (fires due cron jobs)
-    if settings.cron.CRON_ENABLED:
-        await cron_scheduler.start()
+        # Start lease reaper (recovers crashed worker runs, Redis mode only)
+        if settings.redis.REDIS_BROKER_ENABLED:
+            await lease_reaper.start()
+            stack.push_async_callback(lease_reaper.stop)
 
-    # Start thread TTL sweeper (deletes/compacts expired threads); resolving
-    # the config here also fails fast on an invalid retention policy.
-    if get_thread_ttl_config() is not None:
-        await thread_ttl_sweeper.start()
+        # Start cron scheduler (fires due cron jobs)
+        if settings.cron.CRON_ENABLED:
+            await cron_scheduler.start()
+            stack.push_async_callback(cron_scheduler.stop)
 
-    yield
+        # Start thread TTL sweeper (deletes/compacts expired threads); resolving
+        # the config here also fails fast on an invalid retention policy.
+        if get_thread_ttl_config() is not None:
+            await thread_ttl_sweeper.start()
+            stack.push_async_callback(thread_ttl_sweeper.stop)
 
-    # Shutdown order: ttl sweeper → cron → reaper → executor (drains jobs) → broker → Redis → DB
-    if get_thread_ttl_config() is not None:
-        await thread_ttl_sweeper.stop()
-    if settings.cron.CRON_ENABLED:
-        await cron_scheduler.stop()
-    if settings.redis.REDIS_BROKER_ENABLED:
-        await lease_reaper.stop()
-    await executor.stop()
-    await broker_manager.stop()
-
-    # Close Redis broker (if enabled)
-    if settings.redis.REDIS_BROKER_ENABLED:
-        await redis_manager.close()
-
-    await db_manager.close()
+        async with mcp_lifespan():
+            yield
 
 
 # Define core exception handlers
@@ -205,62 +220,108 @@ async def root_handler() -> dict[str, str]:
     }
 
 
-def _apply_auth_to_routes(app: FastAPI, auth_deps: list[Any]) -> None:
-    """Apply auth dependency to all existing routes in the FastAPI app.
+async def _require_auth_on_http(connection: HTTPConnection) -> None:
+    """``require_auth`` for custom routes; websocket routes under an included router pass through."""
+    # An included router's dependencies reach its websockets too, and a Request-typed
+    # dependency there fails every connection with a TypeError.
+    if isinstance(connection, Request):
+        await require_auth(connection)
 
-    This function recursively processes all routes including nested routers,
-    adding the auth dependency to each route that doesn't already have it.
-    Auth dependencies are prepended to ensure they run first (fail-fast).
 
-    Args:
-        app: FastAPI application instance
-        auth_deps: List of dependencies to apply (e.g., [Depends(require_auth)])
+CUSTOM_ROUTE_AUTH = [Depends(_require_auth_on_http)]
+
+
+def _apply_auth_to_custom_routes(app: FastAPI, auth_deps: list[Any]) -> int:
+    """Prepend ``auth_deps`` to every FastAPI route the custom app declares.
+
+    Must run before the core routers are included: health checks and the root
+    stay public, and protocol routes carry their own auth. Returns the number
+    of routes protected.
     """
+    fastapi_pages = {app.openapi_url, app.docs_url, app.redoc_url, app.swagger_ui_oauth2_redirect_url}
+    protected = 0
+    uncovered: list[str] = []
 
-    def process_routes(routes: list) -> None:
-        """Recursively process routes and nested routers."""
+    def walk(routes: list[Any], context_changed: bool | None) -> None:
+        """``context_changed`` is None outside an included router, else whether its context got ``auth_deps``."""
+        nonlocal protected
         for route in routes:
             if isinstance(route, APIRoute):
-                # Add auth dependency if not already present
-                existing_deps = list(route.dependencies or [])
-                # Check if auth dependency is already present
-                auth_dep_ids = {id(dep) for dep in auth_deps}
-                existing_dep_ids = {id(dep) for dep in existing_deps}
-                if not auth_dep_ids.intersection(existing_dep_ids):
-                    # Prepend auth deps so they run first (fail-fast)
-                    route.dependencies = auth_deps + existing_deps
-            elif isinstance(route, APIRouter):
-                # Process nested router
-                process_routes(route.routes)
-            elif hasattr(route, "routes"):
-                # Handle other route types that have nested routes
-                process_routes(route.routes)
+                if context_changed is None:
+                    protected += _prepend_dependencies(route, auth_deps)
+                else:
+                    protected += int(context_changed)
+                continue
+            # FastAPI wraps included routers; newer versions expose the wrapped
+            # router as `original_router` rather than `routes`.
+            nested = getattr(route, "original_router", None)
+            if nested is not None:
+                changed = _prepend_to_include_context(route, auth_deps) if context_changed is None else context_changed
+                walk(list(nested.routes), changed)
+                # Effective routes are cached until the wrapped router reports a change; a
+                # schema built at import would otherwise keep serving them unauthenticated.
+                getattr(nested, "_mark_routes_changed", lambda: None)()
+            elif getattr(route, "routes", None):
+                # A mounted app's routes never inherit an include context.
+                walk(list(route.routes), None)
+            elif getattr(route, "path", None) not in fastapi_pages:
+                uncovered.append(getattr(route, "path", repr(route)))
 
-    process_routes(app.routes)
-    logger.info("Applied authentication dependency to custom routes")
+    walk(list(app.routes), None)
+    logger.info("Applied authentication dependency to custom routes", route_count=protected)
+    if uncovered:
+        # Plain Starlette routes and mounted non-FastAPI apps take no dependency, and
+        # websockets are skipped by `_require_auth_on_http`; say so rather than imply cover.
+        logger.warning("enable_custom_route_auth does not cover these custom routes", paths=uncovered)
+    return protected
+
+
+def _prepend_to_include_context(included: Any, deps: list[Any]) -> bool:
+    """Put ``deps`` ahead of an included router's app- and include-level dependencies, once."""
+    # On FastAPI >= 0.137 those run before every route's own list, so prepending
+    # to the route alone would let them execute for unauthenticated requests.
+    context = included.include_context
+    if any(dep in context.dependencies for dep in deps):
+        return False
+    context.dependencies = [*deps, *context.dependencies]
+    return True
+
+
+def _prepend_dependencies(route: APIRoute, deps: list[Any]) -> int:
+    """Prepend ``deps`` to one route, once. Returns 1 if the route changed."""
+    if any(dep in route.dependencies for dep in deps):
+        return 0
+    route.dependencies = [*deps, *route.dependencies]
+    # `dependencies` alone is only read at construction time; mirror what
+    # APIRoute.__init__ does so the already-built dependant picks it up.
+    for dep in reversed(deps):
+        route.dependant.dependencies.insert(0, get_parameterless_sub_dependant(depends=dep, path=route.path_format))
+    return 1
 
 
 def _add_cors_middleware(app: FastAPI, cors_config: CorsConfig | None) -> None:
     """Add CORS middleware with config or defaults.
 
-    When ``allow_origins`` is ``["*"]`` (the default), ``allow_credentials``
-    defaults to ``False`` because the combination of a wildcard origin with
-    credentials is insecure — it allows any site to make credentialed requests.
-    To enable ``allow_credentials``, specify concrete origins.
+    When ``allow_origin_regex`` is configured, ``allow_origins`` defaults to an
+    empty list so the regex is useful, and ``allow_credentials`` defaults to
+    ``False``. Without a regex, existing origin and credential defaults apply.
 
     Args:
         app: FastAPI application instance
         cors_config: CORS configuration dict or None for defaults
     """
     if cors_config:
-        origins = cors_config.get("allow_origins", ["*"])
+        allow_origin_regex = cors_config.get("allow_origin_regex")
+        has_origin_regex = allow_origin_regex is not None
+        origins = cors_config.get("allow_origins", [] if has_origin_regex else ["*"])
         credentials = cors_config.get(
             "allow_credentials",
-            origins not in (["*"], "*"),
+            False if has_origin_regex else origins not in (["*"], "*"),
         )
         app.add_middleware(
             CORSMiddleware,
             allow_origins=origins,
+            allow_origin_regex=allow_origin_regex,
             allow_credentials=credentials,
             allow_methods=cors_config.get("allow_methods", ["*"]),
             allow_headers=cors_config.get("allow_headers", ["*"]),
@@ -297,6 +358,82 @@ def _add_common_middleware(app: FastAPI, cors_config: CorsConfig | None) -> None
     app.add_middleware(ContentTypeFixMiddleware)
 
 
+def _api_routes(routes: list[Any], prefix: str = "") -> Iterator[tuple[str, APIRoute]]:
+    """Every ``APIRoute`` with the path it is served at, walking included routers.
+
+    FastAPI wraps an included router rather than flattening it, and its routes carry their unprefixed path.
+    """
+    for route in routes:
+        if isinstance(route, APIRoute):
+            yield prefix + route.path, route
+            continue
+        nested = getattr(route, "original_router", None)
+        if nested is not None:
+            context = getattr(route, "include_context", None)
+            yield from _api_routes(list(nested.routes), prefix + getattr(context, "prefix", ""))
+        # A Mount or Host is a separate app that this schema does not document,
+        # so it cannot stand in for a core operation.
+
+
+_GROUP_NAME = re.compile(r"\(\?P<[^>]+>")
+
+
+def _url_space(path: str) -> str:
+    """The requests *path* matches, so ``{id}`` and ``{id:str}`` compare equal and ``{p:path}`` does not."""
+    pattern, _, _ = compile_path(path)
+    return _GROUP_NAME.sub("(", pattern.pattern)
+
+
+def _claimed_operations(app: FastAPI) -> set[tuple[str, str]]:
+    """The ``(path, method)`` pairs the app already serves, by URL space."""
+    return {
+        (_url_space(path), method) for path, route in _api_routes(list(app.routes)) for method in route.methods or set()
+    }
+
+
+def _include_core_router(app: FastAPI, router: APIRouter, claimed: set[tuple[str, str]]) -> None:
+    """Include *router*, leaving out operations the app already declares.
+
+    The custom route already wins dispatch; dropping the core duplicate makes the schema agree.
+    """
+    overridden = [route for route in router.routes if isinstance(route, APIRoute) and _overrides(route, claimed)]
+    if not overridden:
+        app.include_router(router)
+        return
+
+    for route in overridden:
+        logger.warning(
+            "Custom app overrides core route",
+            path=route.path,
+            methods=sorted(route.methods or set()),
+        )
+
+    kept = APIRouter()
+    kept.routes = [route for route in router.routes if route not in overridden]
+    app.include_router(kept)
+
+
+def _overrides(route: APIRoute, claimed: set[tuple[str, str]]) -> bool:
+    """Whether the app has taken over every method of *route*.
+
+    A partial claim keeps the route whole: losing an unclaimed method is worse than a duplicate.
+    """
+    methods = route.methods or set()
+    space = _url_space(route.path)
+    claimed_methods = {method for method in methods if (space, method) in claimed}
+    if not claimed_methods:
+        return False
+    if claimed_methods < methods:
+        logger.warning(
+            "Custom app claims only some methods of a core route; keeping it whole",
+            path=route.path,
+            claimed=sorted(claimed_methods),
+            declared=sorted(methods),
+        )
+        return False
+    return True
+
+
 def _include_core_routers(app: FastAPI) -> None:
     """Include all core API routers with auth dependency.
 
@@ -312,17 +449,23 @@ def _include_core_routers(app: FastAPI) -> None:
     Args:
         app: FastAPI application instance
     """
-    app.include_router(health_router)
-    app.include_router(assistants_router)
-    app.include_router(threads_router)
-    app.include_router(runs_router)
-    app.include_router(stateless_runs_router)
-    app.include_router(crons_router)
-    app.include_router(store_router)
-    app.include_router(event_streaming_router)
+    claimed = _claimed_operations(app)
+    for router in (
+        health_router,
+        assistants_router,
+        threads_router,
+        runs_router,
+        stateless_runs_router,
+        crons_router,
+        store_router,
+        event_streaming_router,
+    ):
+        _include_core_router(app, router, claimed)
 
     # Attach @auth.on dispatch from the route registry. Routes must opt out
     # explicitly; forgetting the in-body call no longer disables authorization.
+    # Keyed by the literal path, so an override spelled differently from the
+    # core route it replaced (`{id}` for `{thread_id}`) gets no enforcer.
     apply_auth_enforcement(app)
 
 
@@ -353,6 +496,8 @@ def create_app() -> FastAPI:
             )
 
         application = user_app
+        if http_config and http_config.get("enable_custom_route_auth", False):
+            _apply_auth_to_custom_routes(application, CUSTOM_ROUTE_AUTH)
         if not application.openapi_tags:
             application.openapi_tags = OPENAPI_TAGS
         _include_core_routers(application)
@@ -364,10 +509,6 @@ def create_app() -> FastAPI:
         application = merge_lifespans(application, lifespan)
         application = merge_exception_handlers(application, exception_handlers)
         _add_common_middleware(application, cors_config)
-
-        # Apply auth to custom routes if enabled
-        if http_config and http_config.get("enable_custom_route_auth", False):
-            _apply_auth_to_routes(application, auth_dependency)
     else:
         application = FastAPI(
             title=settings.app.PROJECT_NAME,
@@ -387,6 +528,10 @@ def create_app() -> FastAPI:
             application.exception_handler(exc_type)(handler)
 
         application.get("/")(root_handler)
+
+    # Mount MCP adapter unless disabled
+    if not (http_config or {}).get("disable_mcp", False):
+        mount_mcp(application, cors_config=cors_config)
 
     setup_prometheus_metrics(application)
 

@@ -149,7 +149,6 @@ class RedisRunBroker(BaseRunBroker):
         await pipe.execute()
 
     async def refresh_ttl(self, ttl_seconds: int = _REPLAY_TTL_SECONDS) -> None:
-        """Extend TTL on replay buffer and counter keys while run is alive."""
         try:
             client = redis_manager.get_client()
             pipe = client.pipeline()
@@ -441,7 +440,6 @@ class RedisBrokerManager(BaseBrokerManager):
             return generate_event_id(run_id, int(time.time() * 1000))
 
     async def refresh_replay_ttl(self, run_id: str) -> None:
-        """Extend replay buffer and counter TTL for an active run."""
         broker = self.get_broker(run_id)
         if broker is not None:
             await broker.refresh_ttl()

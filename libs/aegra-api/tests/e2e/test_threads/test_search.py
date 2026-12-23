@@ -232,3 +232,12 @@ async def test_search_returns_422_when_limit_exceeds_cap_e2e() -> None:
         )
     assert resp.status_code == 422, resp.text
     assert "limit" in resp.text
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_search_returns_422_for_select_config_e2e() -> None:
+    """Thread config stays off search results, so selecting it fails instead of returning nothing."""
+    async with AsyncClient(base_url=settings.app.SERVER_URL, timeout=30.0) as http_client:
+        resp = await http_client.post("/threads/search", json={"limit": 10, "select": ["thread_id", "config"]})
+    assert resp.status_code == 422, resp.text

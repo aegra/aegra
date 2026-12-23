@@ -17,11 +17,15 @@ from sqlalchemy import select, update
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.core.redis_manager import redis_manager
+from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
+from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
+
+_MAX_RETRIES_ERROR = "Max retries exceeded after repeated worker failures"
 
 
 class LeaseReaper:
@@ -75,16 +79,18 @@ class LeaseReaper:
                 pushed = await self._reenqueue(retryable)
                 REAPER_RECOVERED_RUNS.labels(outcome="crashed_retried").inc(len(pushed))
 
-        # Stuck pending: just re-enqueue (never executed, no retry budget)
+        lost: list[str] = []
         if stuck_pending:
-            logger.warning("Re-enqueueing stuck pending runs", count=len(stuck_pending), run_ids=stuck_pending)
-            pushed = await self._reenqueue(stuck_pending)
-            REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(len(pushed))
+            lost = await self._missing_from_queue(stuck_pending)
+            if lost:
+                logger.warning("Re-enqueueing stuck pending runs", count=len(lost), run_ids=lost)
+                pushed = await self._reenqueue(lost)
+                REAPER_RECOVERED_RUNS.labels(outcome="stuck_pending").inc(len(pushed))
 
         logger.info(
             "Lease recovery complete",
             crashed_recovered=len(crashed),
-            stuck_reenqueued=len(stuck_pending),
+            stuck_reenqueued=len(lost),
         )
 
     @staticmethod
@@ -125,6 +131,7 @@ class LeaseReaper:
         retryable: list[str] = []
         exhausted: list[str] = []
         exhausted_threads_by_user: dict[str, set[str]] = {}
+        failed_jobs: list[RunJob] = []
 
         maker = _get_session_maker()
         async with maker() as session:
@@ -134,6 +141,8 @@ class LeaseReaper:
                     RunORM.thread_id,
                     RunORM.user_id,
                     RunORM.execution_params,
+                    RunORM.assistant_id,
+                    RunORM.created_at,
                 )
                 .where(
                     RunORM.run_id.in_(run_ids),
@@ -143,7 +152,7 @@ class LeaseReaper:
                 .with_for_update(skip_locked=True)
             )
 
-            for run_id, thread_id, user_id, execution_params in locked_result.fetchall():
+            for run_id, thread_id, user_id, execution_params, assistant_id, created_at in locked_result.fetchall():
                 params = dict(execution_params or {})
                 retry_count = params.get("_retry_count", 0) + 1
                 params["_retry_count"] = retry_count
@@ -158,7 +167,7 @@ class LeaseReaper:
                 if is_exhausted:
                     values.update(
                         status="error",
-                        error_message="Max retries exceeded after repeated worker failures",
+                        error_message=_MAX_RETRIES_ERROR,
                     )
                 else:
                     values["status"] = "pending"
@@ -180,6 +189,11 @@ class LeaseReaper:
                 if is_exhausted:
                     exhausted.append(run_id)
                     exhausted_threads_by_user.setdefault(user_id, set()).add(thread_id)
+                    failed_job = job_for_webhook(
+                        params, run_id=run_id, thread_id=thread_id, assistant_id=assistant_id, created_at=created_at
+                    )
+                    if failed_job is not None:
+                        failed_jobs.append(failed_job)
                     logger.error(
                         "Run exceeded max retries, marking as permanently failed",
                         run_id=run_id,
@@ -203,8 +217,24 @@ class LeaseReaper:
                     user_id=user_id,
                 )
             await session.commit()
+            # This commit made the exhausted runs terminal, so their reports come from here.
+            for job in failed_jobs:
+                outcome = RunOutcome(status="error", error={"error": "Error", "message": _MAX_RETRIES_ERROR})
+                report_run(job, outcome, run_id=job.identity.run_id)
 
         return retryable, exhausted
+
+    @staticmethod
+    async def _missing_from_queue(run_ids: list[str]) -> list[str]:
+        """Pending runs gone from the job queue; a queued one is only waiting for a worker (#644)."""
+        try:
+            client = redis_manager.get_client()
+            queued = set(await client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1))  # type: ignore[invalid-await]
+        except RedisError:
+            # Nothing can be pushed either; workers fall back to the Postgres poll.
+            logger.warning("Redis unavailable; cannot check stuck pending runs against the queue", run_ids=run_ids)
+            return []
+        return [run_id for run_id in run_ids if run_id not in queued]
 
     @staticmethod
     async def _reenqueue(run_ids: list[str]) -> list[str]:

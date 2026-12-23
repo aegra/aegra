@@ -14,9 +14,10 @@ cp .env.example .env
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `PROJECT_NAME` | `Aegra` | Application name |
-| `VERSION` | `0.10.5` | Application version |
+| `VERSION` | `0.14.0` | Application version |
 | `DEBUG` | `false` | Enable debug mode |
-| `AEGRA_CONFIG` | `aegra.json` | Path to the configuration file |
+| `AEGRA_CONFIG` | `aegra.json` | Path to the configuration file. Any other name must exist, or the server does not start |
+| `AEGRA_CONTAINER_RUNTIME` | unset | Container CLI for `aegra dev`, `aegra up`, and `aegra down`: `docker` or `podman`. Unset prefers a running Docker daemon, then Podman if it is installed, then Docker if it is installed but stopped. `aegra down` first targets runtimes that still have the project's containers. |
 | `MAX_SEARCH_LIMIT` | `1000` | Max `limit` for `POST /threads/search` and `POST /store/items/search`. Omitted or null `limit` uses `min(20, MAX_SEARCH_LIMIT)`. Default cap matches LangGraph Platform threads.search (`1..1000`). |
 
 ## Database
@@ -74,7 +75,7 @@ POSTGRES_USER=user
 | `POSTGRES_DB` | `aegra` | Database name |
 | `POSTGRES_HOST` | `localhost` | Database host |
 | `POSTGRES_PASSWORD` | `password` | Database password |
-| `POSTGRES_PORT` | `5432` | Database port |
+| `POSTGRES_PORT` | `5432` | Port for direct connections and Docker's host mapping; the Compose API container always connects on internal port `5432` |
 | `POSTGRES_USER` | `user` | Database user |
 | `DB_ECHO_LOG` | `false` | Log all SQL statements |
 
@@ -101,7 +102,7 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AUTH_TYPE` | `noop` | Authentication mode: `noop` (no auth) or `custom` |
+| `AUTH_TYPE` | `noop` | Authentication mode: `noop` (no auth) or `custom`. `custom` without `auth.path`, or any other value, stops the server at startup |
 
 ## Logging
 
@@ -125,9 +126,66 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis for multi-instance SSE streaming and worker job dispatch |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. `redis+sentinel://` connects through Sentinel -- see below |
 | `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Prefix for Redis pub/sub channels |
 | `REDIS_MAX_CONNECTIONS` | `250` | Maximum Redis connection pool size |
+
+### Sentinel
+
+For a Sentinel-managed HA Redis, give `REDIS_URL` the `redis+sentinel://` scheme instead of an endpoint. Aegra then asks the sentinels for the current master at connect time, and re-resolves it after a failover.
+
+```bash
+REDIS_URL=redis+sentinel://sentinel-a:26379,sentinel-b:26379,sentinel-c:26379/mymaster/0
+```
+
+```text
+redis+sentinel://[username:password@]host[:port][,host[:port]...]/<master_name>[/<db>][?sentinel_username=&sentinel_password=]
+```
+
+| Part | Meaning |
+|------|---------|
+| host list | Comma-separated sentinel endpoints. Port defaults to `26379`. IPv6 literals take brackets: `[::1]:26379` |
+| `master_name` | The monitored master's name, as the sentinels know it. Required |
+| `db` | Database index on the data nodes. Defaults to `0` |
+| userinfo | Credentials for the **data nodes**, exactly as in a plain `redis://` URL |
+| `sentinel_username` / `sentinel_password` | Credentials for the **sentinels**, which usually differ from the data nodes' |
+
+`REDIS_SENTINEL_SOCKET_TIMEOUT` (default `5` seconds) bounds the connect and the read of each sentinel query. Sentinels are asked one after another, so without it a sentinel that accepts the connection and then stops answering would stall discovery before the healthy ones were asked. It also bounds the connect and the read of each command on the master, so when the master is partitioned away a command fails and its retry asks the sentinels for the promoted master instead of waiting for the old one to return. The worker's blocking `BLPOP` keeps its own `BLOCKING_SOCKET_TIMEOUT_SECONDS`. It applies per attempt, and `REDIS_RETRY_ATTEMPTS` applies to sentinel queries too.
+
+Sentinel is opt-in and changes nothing else: a `redis://` or `rediss://` URL takes the direct path as before. A malformed sentinel URL is rejected at startup rather than at the first connection.
+
+#### TLS
+
+Use the `rediss+sentinel://` scheme. TLS then wraps **both** hops -- the sentinel discovery traffic and the connection to the master it returns. Wrapping only the master would leave the discovery exchange, and the sentinel AUTH that goes with it, in the clear.
+
+```bash
+REDIS_URL=rediss+sentinel://sentinel-a:26379,sentinel-b:26379/mymaster/0?ssl_ca_certs=/certs/ca.pem
+```
+
+The `ssl_*` query parameters are named as redis-py names them on a `rediss://` URL, so the two schemes stay consistent:
+
+| Parameter | Meaning |
+|-----------|---------|
+| `ssl_cert_reqs` | `none`, `optional` or `required`. Defaults to `required` |
+| `ssl_ca_certs` | Path to the CA bundle |
+| `ssl_ca_path` | Directory of CA certificates |
+| `ssl_certfile` / `ssl_keyfile` | Client certificate and key, for mutual TLS |
+| `ssl_password` | Password for an encrypted `ssl_keyfile` |
+| `ssl_check_hostname` | Verify the certificate against the hostname. Defaults to `true` |
+
+They are only accepted on `rediss+sentinel://`; passing them to the plaintext scheme is an error rather than a silent no-op.
+
+<Warning>
+  **Sentinel returns the master's IP address, not its hostname.** With the default `ssl_check_hostname=true`, TLS verification then compares the certificate against an IP and fails, typically with `certificate verify failed: IP address mismatch`.
+
+  Three ways out, best first:
+
+  1. Configure Redis with `sentinel announce-hostnames yes` and `sentinel resolve-hostnames yes` (Redis 6.2+) so the sentinels report names your certificate actually covers.
+  2. Issue the data-node certificates with IP SANs.
+  3. Set `ssl_check_hostname=false` and rely on CA verification alone. This is the weakest option -- it still proves the peer holds a certificate your CA signed, but no longer that it is the host you meant to reach.
+
+  Aegra will not weaken verification for you. `ssl_check_hostname` is pinned to `true` unless you set it, because redis-py's *async* client defaulted it to `false` before 6.0 and Aegra supports redis-py from 5.0 -- inheriting that default would have turned hostname verification off silently on older installs.
+</Warning>
 
 ## Workers
 
@@ -141,11 +199,13 @@ In dev mode (`REDIS_BROKER_ENABLED=false`), runs execute as in-process asyncio t
 | `N_JOBS_PER_WORKER` | `10` | Maximum concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Maximum execution time per run (seconds) |
 | `BG_JOB_MAX_RETRIES` | `3` | Maximum retry attempts before a crashed run is permanently failed |
-| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it |
+| `STUCK_PENDING_THRESHOLD_SECONDS` | `120` | How long a pending run can sit before the reaper re-enqueues it, if it is no longer in the job queue |
 | `LEASE_DURATION_SECONDS` | `30` | Lease TTL before a crashed run is reclaimed |
 | `HEARTBEAT_INTERVAL_SECONDS` | `10` | How often workers extend their lease |
 | `REAPER_INTERVAL_SECONDS` | `15` | How often the reaper scans for expired leases |
 | `POSTGRES_POLL_INTERVAL_SECONDS` | `5` | Fallback poll interval when Redis is unavailable |
+| `BLPOP_TIMEOUT_SECONDS` | `5` | Server-side block time of each job-queue `BLPOP`. Must be positive (`0` would block forever) |
+| `BLOCKING_SOCKET_TIMEOUT_SECONDS` | `15.0` | Read timeout of the dedicated Redis connections that issue `BLPOP`. Must exceed `BLPOP_TIMEOUT_SECONDS` by at least 5s, or a job popped at the end of the block can be lost. Takes precedence over a `socket_timeout` in `REDIS_URL` |
 | `WORKER_DRAIN_TIMEOUT` | `30.0` | Graceful shutdown wait time (seconds) |
 
 Total capacity per instance = `WORKER_COUNT` x `N_JOBS_PER_WORKER` (default: 30 concurrent runs).
@@ -189,6 +249,30 @@ AEGRA_THREAD_TTL='{"strategy": "keep_latest", "default_ttl": 1440, "sweep_interv
 `AEGRA_THREAD_TTL` takes precedence. When set, the `checkpointer.ttl` block in `aegra.json` is ignored entirely and unset fields fall back to their defaults. See the [configuration reference](/reference/configuration#checkpointer) for field semantics.
 </Note>
 
+## Checkpoint durability
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AEGRA_CHECKPOINT_DURABILITY` | — | Default checkpoint durability for runs that do not set one: `sync`, `async`, or `exit`. Wins over `checkpointer.durability` in `aegra.json`; a run's own `durability` wins over both. When unset, `checkpointer.durability` applies, and LangGraph's default (`async`) only if that is unset too |
+
+```bash
+# Write one checkpoint per run instead of one per step
+AEGRA_CHECKPOINT_DURABILITY=exit
+```
+
+An invalid value stops the server at startup. See [checkpoint durability](/guides/threads-and-state#checkpoint-durability) for the trade-offs.
+
+## Webhook headers
+
+Webhooks have no environment variables of their own; they are configured in the [`webhooks`](/reference/configuration#webhooks) block of `aegra.json`. Header values there can read secrets from the environment, but only variables whose names start with `webhooks.env_prefix` (default `LG_WEBHOOK_`):
+
+```bash
+# Referenced from aegra.json as "Authorization": "Bearer ${{ env.LG_WEBHOOK_TOKEN }}"
+LG_WEBHOOK_TOKEN=change-me
+```
+
+A referenced variable that is not set stops the server at startup. See [webhooks](/guides/webhooks#secure-the-receiver).
+
 ## Prometheus metrics
 
 | Variable | Default | Description |
@@ -204,6 +288,7 @@ When enabled, a `/metrics` endpoint serves standard HTTP request metrics (reques
 | `OTEL_SERVICE_NAME` | `aegra-backend` | Service name for traces |
 | `OTEL_TARGETS` | `""` | Comma-separated list: `LANGFUSE`, `PHOENIX`, `GENERIC` |
 | `OTEL_CONSOLE_EXPORT` | `false` | Log traces to console |
+| `OTEL_TRACE_ID_FROM_RUN_ID` | `true` | Seed OTEL `trace_id` from `run_id` (auto-disabled for ratio samplers) |
 
 ### Langfuse
 

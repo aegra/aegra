@@ -564,7 +564,6 @@ class TestRedisRunBroker:
 
     @pytest.mark.asyncio
     async def test_refresh_ttl_extends_cache_and_counter(self) -> None:
-        """Test that refresh_ttl extends expiration on cache and counter keys."""
         broker = self._make_broker()
         mock_pipe = MagicMock()
         mock_pipe.execute = AsyncMock()
@@ -581,7 +580,6 @@ class TestRedisRunBroker:
 
     @pytest.mark.asyncio
     async def test_refresh_ttl_handles_redis_error(self) -> None:
-        """Test that refresh_ttl logs warning and does not raise on RedisError."""
         broker = self._make_broker()
         mock_pipe = MagicMock()
         mock_pipe.execute = AsyncMock(side_effect=RedisConnectionError("Redis down"))
@@ -805,7 +803,6 @@ class TestRedisBrokerManager:
 
     @pytest.mark.asyncio
     async def test_refresh_replay_ttl_delegates_to_cached_broker(self) -> None:
-        """Test that refresh_replay_ttl calls refresh_ttl on active cached broker."""
         manager = self._make_manager()
         mock_broker = MagicMock()
         mock_broker.refresh_ttl = AsyncMock()
@@ -817,7 +814,6 @@ class TestRedisBrokerManager:
 
     @pytest.mark.asyncio
     async def test_refresh_replay_ttl_refreshes_keys_directly_when_no_broker(self) -> None:
-        """Test that refresh_replay_ttl pipelines key expiration when broker is not in memory."""
         manager = self._make_manager()
         mock_pipe = MagicMock()
         mock_pipe.execute = AsyncMock()
@@ -837,7 +833,6 @@ class TestRedisBrokerManager:
 
     @pytest.mark.asyncio
     async def test_refresh_replay_ttl_handles_redis_error(self) -> None:
-        """Test that refresh_replay_ttl catches RedisError gracefully when executing pipeline."""
         manager = self._make_manager()
         mock_pipe = MagicMock()
         mock_pipe.execute = AsyncMock(side_effect=RedisConnectionError("Redis down"))

@@ -33,6 +33,27 @@ async def main():
 asyncio.run(main())
 ```
 
+<Note>
+  A client-provided `thread_id` must be 1–255 non-blank characters. Omit the field (or send `null`) to let the server generate a UUID. Longer or blank values are rejected with 422 before they hit PostgreSQL's btree key limit (~2704 bytes).
+</Note>
+
+### Threads created by a run
+
+A run on a thread ID that does not exist creates the thread. To get an error instead, set `if_not_exists="reject"` on the run; a missing thread then returns `404` and nothing is created:
+
+```python
+await client.runs.create(
+    "my-thread-123",
+    "agent",
+    input={"messages": [{"type": "human", "content": "Hello"}]},
+    if_not_exists="reject",
+)
+```
+
+<Note>
+  LangGraph Platform defaults `if_not_exists` to `reject`. Aegra defaults to `create`, so send `reject` explicitly if your client relies on the error. Stateless runs always get their own thread and ignore the field.
+</Note>
+
 ## Thread status
 
 Threads have a status that reflects their current state:
@@ -52,6 +73,20 @@ print(thread["status"])  # "idle", "busy", "interrupted", "error"
 <Note>
   The snippets below assume you are inside an `async def` function with an initialized `client` — see the example above.
 </Note>
+
+## Latest values on the thread
+
+Threads returned by `threads.get`, `threads.search`, `threads.update` and `threads.create` carry the latest checkpoint's state, so you can read a finished run's result without a separate `get_state` call:
+
+- `values`: the state values, the same as `get_state()["values"]`. `null` until the thread's first run ends.
+- `interrupts`: pending interrupts keyed by the ID of the task that raised them, e.g. `{"<task_id>": [{"value": ..., "id": ...}]}`. Empty when nothing is pending.
+
+```python
+thread = await client.threads.get(thread_id)
+last_message = (thread["values"] or {}).get("messages", [])[-1:]
+```
+
+Aegra refreshes this copy when a run ends, however it ends, and after `update_state`. After a failed run, `values` shows what the run checkpointed before the error. If the refresh can't read the checkpoint, the previous copy stays and a warning is logged, so use `get_state` when you need the exact checkpoint. `GET /threads` is not paginated and leaves both fields out.
 
 ## Getting thread state
 
@@ -102,6 +137,27 @@ for entry in history:
     print(f"  Next: {entry['next']}")
 ```
 
+### Filtering history
+
+Pass `metadata` to return only the checkpoints whose metadata contains every key-value pair you give. It combines with `limit` (default 10) and `before`:
+
+```python
+# Checkpoints written by one run
+history = await client.threads.get_history(
+    thread_id,
+    metadata={"run_id": "your-run-id"},
+    limit=50,
+)
+
+# Checkpoints at a given step
+history = await client.threads.get_history(thread_id, metadata={"step": 1})
+
+# Checkpoints from manual state updates
+history = await client.threads.get_history(thread_id, metadata={"source": "update"})
+```
+
+LangGraph records a `step` and a `source` (`"input"`, `"loop"`, `"update"`, or `"fork"`) on each checkpoint it writes, and checkpoints written during a run also carry the run's `run_id`. Steps do not restart for each run, and a run started from an earlier checkpoint reuses step numbers, so a step filter can match more than one checkpoint. `GET /threads/{thread_id}/history` takes the same filter as a JSON-encoded `metadata` query parameter.
+
 ### Get state at a specific checkpoint
 
 ```python
@@ -114,11 +170,59 @@ state = await client.threads.get_state(
 
 This is useful for debugging, replaying, or branching conversations from a previous point.
 
-## Searching threads
+### Run from a specific checkpoint
 
-Find threads by status or metadata:
+Pass `checkpoint_id` (or the full `checkpoint` object) to start a run from an earlier checkpoint. `input` is optional: without it the run replays from that point, with it the run branches with new input.
 
 ```python
+run = await client.runs.create(
+    thread_id,
+    "agent",
+    checkpoint_id="your-checkpoint-id",
+)
+```
+
+If both are set, keys in `checkpoint` win over `checkpoint_id`. A `checkpoint_id` that is not a UUID returns `422`.
+
+## Checkpoint durability
+
+By default LangGraph writes a checkpoint after every step of a run, in the background. Set `durability` on a run to change when checkpoints are written:
+
+```python
+run = await client.runs.create(
+    thread_id,
+    "agent",
+    input={"messages": [{"role": "user", "content": "Hi"}]},
+    durability="exit",
+)
+```
+
+| Mode | When checkpoints are written | After a crash or requeue |
+|------|------------------------------|--------------------------|
+| `sync` | After every step, before the next step starts | Resumes from the last completed step |
+| `async` (default) | After every step, in the background while the next step runs | Resumes from the last checkpoint that finished writing |
+| `exit` | Once, when the run finishes, fails, or stops at an interrupt | Starts over from the thread's state before the run |
+
+`exit` writes one checkpoint per run instead of one per step, which suits high-volume runs that never use time travel or mid-run recovery. It has two costs:
+
+- With Redis workers, a run requeued after a worker crash or a shutdown drain starts over from the thread's last checkpoint, so its steps run a second time. See [worker architecture](/guides/worker-architecture).
+- The thread history holds one checkpoint per run, so you cannot inspect or fork from the steps inside it. Interrupts still write a checkpoint, so human-in-the-loop resumes work.
+
+`checkpoint_during` is the deprecated form of the same setting: `true` means `async` and `false` means `exit`. If both are sent, `durability` wins. Creating a cron accepts both fields and updating one accepts `durability`; the cron applies them to every run it fires. An unknown value returns `422`.
+
+To change the default for runs that do not set a mode, set `checkpointer.durability` in `aegra.json` or the `AEGRA_CHECKPOINT_DURABILITY` environment variable. See the [configuration reference](/reference/configuration#durability).
+
+## Searching threads
+
+Find threads by ID, status, metadata or state values:
+
+```python
+# Search by ID
+threads = await client.threads.search(ids=[thread_id])
+
+# Search by state values (the thread's latest values contain these pairs)
+threads = await client.threads.search(values={"step_count": 3})
+
 # Search by metadata
 threads = await client.threads.search(
     metadata={"user_name": "Alice"},
@@ -137,6 +241,24 @@ threads = await client.threads.search(
 ```
 
 `limit` accepts 1 through `MAX_SEARCH_LIMIT` (default 1000, matching LangGraph Platform). Omitted or null `limit` uses `min(20, MAX_SEARCH_LIMIT)`. Values above the cap return 422.
+
+### Returning only some fields
+
+`select` names the fields to return, and `extract` reads single paths out of each thread into `extracted`. Together they let you check a thread without moving its whole state over the network:
+
+```python
+[thread] = await client.threads.search(
+    ids=[thread_id],
+    limit=1,
+    select=["thread_id", "status", "interrupts"],
+    extract={"last_message": "values.messages[-1]"},
+)
+# {"thread_id": "...", "status": "idle", "interrupts": {}, "extracted": {"last_message": {...}}}
+```
+
+- `select` takes `thread_id`, `status`, `metadata`, `created_at`, `updated_at`, `values` and `interrupts`. Any other name returns 422. Without `select`, or with an empty list, you get the full thread. An empty `ids` list filters nothing.
+- `extract` maps an alias to a path. A path starts at `values`, `metadata` or `interrupts` and continues with `.key` and `[index]` steps. Negative indexes count from the end. A path that doesn't resolve reads `null`, and so does any key starting with `_`.
+- `extract` takes at most 10 paths. An alias must be a plain identifier and must not be a thread field name. Each of these returns 422.
 
 ## Listing threads
 
@@ -165,6 +287,9 @@ A background sweep then applies each thread's policy:
 - `delete` — the thread, its runs and crons, and all checkpoint data are removed.
 - `keep_latest` — checkpoint history is compacted down to the latest state; the
   thread stays usable and the TTL re-arms, so history is pruned periodically.
+  Threads whose state uses a LangGraph `DeltaChannel` (Deep Agents uses one for
+  `messages` and `files`) are skipped for now, because their latest state is rebuilt
+  from older checkpoints. The skip is logged.
 
 Individual threads can override the default at creation:
 
@@ -182,12 +307,30 @@ Expired threads can also be cleaned up immediately for the calling user:
 import httpx
 
 resp = httpx.post("http://localhost:2026/threads/prune")
-print(resp.json())  # {"deleted": 3, "pruned": 1}
+print(resp.json())  # {"pruned_count": 4, "deleted": 3, "pruned": 1}
 ```
 
 Threads with pending or running runs are never expired mid-run — they are
 picked up on a later sweep once their runs settle. TTL applies to threads
 created after it is enabled; pre-existing threads are not backfilled.
+
+### Pruning threads by ID
+
+To prune specific threads now, with or without a TTL, pass their IDs. The
+strategy applies to the listed threads only:
+
+```python
+# Keep each thread and its latest state, drop older checkpoints
+await client.threads.prune(["thread-1", "thread-2"], strategy="keep_latest")
+
+# Delete the threads entirely (the default strategy)
+result = await client.threads.prune(["thread-3"])
+print(result["pruned_count"])  # 1
+```
+
+IDs the caller cannot see, threads with pending, running or just-created runs, and
+`keep_latest` on `DeltaChannel` threads are skipped and not counted in
+`pruned_count`.
 
 ## Thread metadata
 

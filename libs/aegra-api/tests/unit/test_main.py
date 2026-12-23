@@ -624,20 +624,23 @@ def test_create_app_gives_install_hint_when_mcp_adapter_import_fails(monkeypatch
 @pytest.mark.unit
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("lifespan_events")
-@pytest.mark.parametrize("multiple_mounts", [False, True], ids=["root-mount", "multiple-mounts"])
+@pytest.mark.parametrize("layout", ["root-mount", "multiple-mounts", "host"])
 async def test_mcp_responds_when_lifespan_runs_on_an_embedding_app(
-    monkeypatch: pytest.MonkeyPatch, multiple_mounts: bool
+    monkeypatch: pytest.MonkeyPatch, layout: str
 ) -> None:
     monkeypatch.setattr(main_module, "load_http_config", lambda: None)
     outer = FastAPI()
     first = main_module.create_app()
-    if multiple_mounts:
+    if layout == "multiple-mounts":
         nested = FastAPI()
         nested.mount("/first", first)
         nested.mount("/second", main_module.create_app())
         outer.mount("/apps", nested)
         outer.mount("/alias", first)
         paths = ["/apps/first/mcp", "/apps/second/mcp", "/alias/mcp"]
+    elif layout == "host":
+        outer.router.host("localhost", first)
+        paths = ["/mcp"]
     else:
         outer.mount("/", first)
         paths = ["/mcp"]

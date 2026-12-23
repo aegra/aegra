@@ -6,7 +6,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 import structlog
 from fastapi import FastAPI
 from starlette.applications import Starlette
-from starlette.routing import Mount, Route
+from starlette.routing import Host, Mount, Route
 from starlette.types import ASGIApp
 
 logger = structlog.get_logger(__name__)
@@ -37,7 +37,7 @@ async def mcp_lifespan(app: Starlette) -> AsyncIterator[None]:
             seen.add(id(route))
             if isinstance(route, McpRoute):
                 await stack.enter_async_context(route.lifespan())
-            elif isinstance(route, Mount):
+            elif isinstance(route, (Mount, Host)):
                 pending.extend(reversed(route.routes))
         yield
 

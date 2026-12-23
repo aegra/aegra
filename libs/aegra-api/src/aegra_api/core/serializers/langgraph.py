@@ -11,6 +11,10 @@ from aegra_api.core.serializers.general import GeneralSerializer
 
 logger = structlog.getLogger(__name__)
 
+_LANGCHAIN_MESSAGE_ROLES = frozenset(
+    {"ai", "assistant", "developer", "function", "human", "remove", "system", "tool", "user"}
+)
+
 
 def _with_message_role(message: Any) -> Any:
     if isinstance(message, BaseMessage):
@@ -23,22 +27,27 @@ def _with_message_role(message: Any) -> Any:
     return {**message, "role": message_type}
 
 
-def normalize_message_roles(values: Any) -> Any:
+def normalize_message_list(messages: list[Any]) -> list[Any]:
     """Avoid passing a mirrored type to LangChain as extra message metadata."""
-    if not isinstance(values, dict) or not isinstance(values.get("messages"), list):
-        return values
-    messages = []
-    for item in values["messages"]:
+    normalized = []
+    for item in messages:
         if (
             isinstance(item, dict)
-            and {"content", "additional_kwargs", "response_metadata"} <= item.keys()
-            and isinstance(item.get("role"), str)
-            and item["role"] == item.get("type")
+            and "content" in item
+            and isinstance(role := item.get("role"), str)
+            and role == item.get("type")
+            and role in _LANGCHAIN_MESSAGE_ROLES
         ):
             item = item.copy()
             del item["type"]
-        messages.append(item)
-    return {**values, "messages": messages}
+        normalized.append(item)
+    return normalized
+
+
+def normalize_message_roles(values: Any) -> Any:
+    if not isinstance(values, dict) or not isinstance(values.get("messages"), list):
+        return values
+    return {**values, "messages": normalize_message_list(values["messages"])}
 
 
 def with_message_roles(values: Any) -> Any:

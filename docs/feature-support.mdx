@@ -36,6 +36,10 @@ Thread responses, checkpoint state, history, and run results include a `role` th
 LangChain's `type` when the message has no role. For example, `user` comes back as `human`
 and `assistant` as `ai`. Streamed events keep their existing format.
 
+You can send these messages back in run inputs, thread state updates, and `command.update`.
+When `role` and `type` match for a LangChain message, Aegra drops the duplicate `type` before
+passing the message to LangChain.
+
 ### Runs and execution
 
 | Feature | Status | Notes |

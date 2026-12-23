@@ -37,3 +37,15 @@ async def test_thread_state_and_run_output_expose_message_roles() -> None:
         assert human["role"] == human["type"] == "human"
         assert human["content"] == content
         assert ai["role"] == ai["type"] == "ai"
+
+    human = state["values"]["messages"][0]
+    compact_message = {key: human[key] for key in ("id", "role", "type", "content")}
+    updated = await client.runs.wait(
+        thread_id,
+        assistant["assistant_id"],
+        command={"update": {"messages": [compact_message]}, "goto": "respond"},
+    )
+
+    updated_human = updated["messages"][0]
+    assert updated_human["id"] == human["id"]
+    assert updated_human["additional_kwargs"] == human["additional_kwargs"]

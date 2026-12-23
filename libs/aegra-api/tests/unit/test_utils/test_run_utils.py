@@ -1,4 +1,5 @@
 import pytest
+from langchain_core.messages import HumanMessage, convert_to_messages
 from langgraph.types import Send
 
 from aegra_api.utils.run_utils import map_command_to_langgraph
@@ -87,6 +88,20 @@ async def test_filter_with_empty_properties_returns_context():
 
 
 class TestMapCommandToLangGraph:
+    @pytest.mark.parametrize("as_pairs", [False, True])
+    def test_update_round_trip_keeps_message_metadata_clean(self, as_pairs: bool) -> None:
+        message = {"type": "human", "role": "human", "content": "hello"}
+        updates = {"messages": [message], "step_count": 2}
+        update = [[key, value] for key, value in updates.items()] if as_pairs else updates
+
+        command = map_command_to_langgraph({"update": update})
+
+        assert isinstance(command.update, list if as_pairs else dict)
+        values = dict(command.update)
+        assert convert_to_messages(values["messages"]) == [HumanMessage(content="hello")]
+        assert values["step_count"] == 2
+        assert message["type"] == "human"
+
     def test_goto_send_without_input_maps_to_none_input(self) -> None:
         command = map_command_to_langgraph({"resume": 1, "goto": [{"node": "tool"}, "plain"]})
 

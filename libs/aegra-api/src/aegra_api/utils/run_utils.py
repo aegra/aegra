@@ -6,7 +6,7 @@ import structlog
 from langchain_core.runnables.config import CONFIG_KEYS
 from langgraph.types import Command, Send
 
-from aegra_api.core.serializers.langgraph import normalize_message_list, normalize_message_roles
+from aegra_api.core.serializers.langgraph import normalize_message_roles, normalize_messages
 
 logger = structlog.getLogger(__name__)
 
@@ -79,14 +79,15 @@ def map_command_to_langgraph(cmd: dict[str, Any]) -> Command:
     if isinstance(cmd_update, (tuple, list)) and all(
         isinstance(t, (tuple, list)) and len(t) == 2 and isinstance(t[0], str) for t in cmd_update
     ):
-        cmd_update = [
-            (key, normalize_message_list(value) if key == "messages" and isinstance(value, list) else value)
-            for key, value in cmd_update
-        ]
+        cmd_update = [(key, normalize_messages(value) if key == "messages" else value) for key, value in cmd_update]
 
     return Command(
         update=cmd_update,
-        goto=([it if isinstance(it, str) else Send(it["node"], it.get("input")) for it in goto] if goto else None),
+        goto=(
+            [it if isinstance(it, str) else Send(it["node"], normalize_message_roles(it.get("input"))) for it in goto]
+            if goto
+            else None
+        ),
         resume=cmd.get("resume"),
     )
 

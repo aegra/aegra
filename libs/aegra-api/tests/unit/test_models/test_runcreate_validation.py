@@ -208,6 +208,16 @@ class TestRunCreateInput:
         assert preserved == custom
         assert message["type"] == "human"
 
+    def test_single_message_round_trip_keeps_metadata_clean(self) -> None:
+        message = {"type": "human", "role": "human", "content": "hello"}
+        request = RunCreate(assistant_id="agent", input={"messages": message})
+
+        assert convert_to_messages([request.input["messages"]]) == [HumanMessage(content="hello")]
+
+    @pytest.mark.parametrize("messages", ["hello", None, {"type": "custom", "role": "custom", "content": "x"}])
+    def test_other_messages_values_are_left_alone(self, messages: Any) -> None:
+        assert RunCreate(assistant_id="agent", input={"messages": messages}).input == {"messages": messages}
+
 
 class TestRunCreateIfNotExists:
     def test_defaults_to_unset(self) -> None:

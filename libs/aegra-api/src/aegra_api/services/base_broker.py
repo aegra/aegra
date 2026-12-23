@@ -116,4 +116,5 @@ class BaseBrokerManager(ABC):
         return generate_event_id(run_id, counter)
 
     @abstractmethod
-    async def refresh_replay_ttl(self, run_id: str) -> None: ...
+    async def refresh_replay_ttl(self, run_id: str) -> None:
+        """Extend existing replay keys for an active run without creating missing keys."""

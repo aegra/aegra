@@ -3,7 +3,9 @@
 import re
 from datetime import datetime
 from typing import Any, Literal, Self
+from uuid import UUID
 
+import structlog
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -11,8 +13,11 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.config import JsonDict
 
 from aegra_api.utils.status_compat import validate_run_status
+
+logger = structlog.getLogger(__name__)
 
 # Constraints for ``RunCreate.metadata`` keys/values, enforced at request
 # time so the OpenAPI schema is honest about what reaches OTEL.  Without
@@ -26,20 +31,59 @@ _METADATA_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _METADATA_MAX_KEYS = 32
 _METADATA_MAX_VALUE_LEN = 512
 
+# LangGraph's checkpoint durability modes, declared here so the API contract does
+# not shift when a langgraph upgrade adds a mode.
+Durability = Literal["sync", "async", "exit"]
+
+# Key names are caller-controlled, so the warning carries a bounded sample of them.
+_UNKNOWN_KEYS_LOGGED = 20
+_UNKNOWN_KEY_LOG_LEN = 64
+
+
+def warn_unknown_keys(model: type[BaseModel], data: Any) -> None:
+    """Log request keys ``model`` does not declare; Pydantic drops them without an error."""
+    if not isinstance(data, dict):
+        return
+    unknown = sorted(str(key) for key in data if key not in model.model_fields)
+    if not unknown:
+        return
+    logger.warning(
+        "Ignoring unknown request fields",
+        model=model.__name__,
+        keys=[key[:_UNKNOWN_KEY_LOG_LEN] for key in unknown[:_UNKNOWN_KEYS_LOGGED]],
+        count=len(unknown),
+    )
+
 
 class RunCreate(BaseModel):
     """Request model for creating runs"""
 
     assistant_id: str = Field(..., description="Assistant to execute")
-    input: dict[str, Any] | None = Field(
+    input: Any = Field(
         None,
-        description="Input data for the run. Optional when resuming from a checkpoint.",
+        description="Input for the graph: any JSON value. Optional when resuming from a checkpoint.",
     )
     config: dict[str, Any] | None = Field(default_factory=dict, description="Execution config")
     context: dict[str, Any] | None = Field(default_factory=dict, description="Execution context")
     checkpoint: dict[str, Any] | None = Field(
         None,
         description="Checkpoint configuration (e.g., {'checkpoint_id': '...', 'checkpoint_ns': ''})",
+    )
+    checkpoint_id: UUID | None = Field(
+        None,
+        description="Checkpoint to run from. Short form of checkpoint={'checkpoint_id': ...}; 'checkpoint' wins if both set.",
+    )
+    durability: Durability | None = Field(
+        None,
+        description=(
+            "When checkpoints are persisted: 'sync' before each next step starts, 'async' in the background "
+            "while the next step runs (LangGraph default), 'exit' only once, when the run ends. "
+            "Overrides the server default (checkpointer.durability)."
+        ),
+    )
+    checkpoint_during: bool | None = Field(
+        None,
+        description="Deprecated alias for durability: true means 'async', false means 'exit'. 'durability' wins if both are set.",
     )
     stream: bool = Field(False, description="Enable streaming response")
     stream_mode: str | list[str] | None = Field(None, description="Requested stream mode(s)")
@@ -55,6 +99,42 @@ class RunCreate(BaseModel):
     multitask_strategy: str | None = Field(
         None,
         description="Strategy for handling concurrent runs on same thread: 'reject', 'interrupt', 'rollback', or 'enqueue'.",
+    )
+    webhook: str | None = Field(
+        None,
+        description=(
+            "Absolute http(s) URL that receives a POST with the run, its final values and any error once the run "
+            "reaches a terminal status. Must pass the server's webhooks.url policy; a URL the server will not call "
+            "returns 422."
+        ),
+    )
+    if_not_exists: Literal["create", "reject"] | None = Field(
+        None,
+        description=(
+            "What to do when the thread does not exist: 'create' (default) creates it, 'reject' returns 404. "
+            "LangGraph Platform defaults to 'reject'. A stateless run always gets its own thread, so the field "
+            "has no effect there."
+        ),
+    )
+    after_seconds: int | None = Field(
+        None,
+        ge=0,
+        description="Delayed start is not supported yet: runs start at once, and a value above 0 returns 422.",
+    )
+    stream_resumable: bool | None = Field(
+        None,
+        description=(
+            "Accepted for SDK compatibility and changes nothing: every stream can be rejoined with Last-Event-ID "
+            "while the server keeps the run's replay buffer."
+        ),
+    )
+    feedback_keys: list[str] | None = Field(
+        None,
+        description="Accepted and ignored: LangSmith feedback keys. Aegra traces through OpenTelemetry.",
+    )
+    langsmith_tracer: dict[str, Any] | None = Field(
+        None,
+        description="Accepted and ignored: LangSmith project routing. Aegra traces through OpenTelemetry.",
     )
 
     # Human-in-the-loop fields (core HITL functionality)
@@ -97,6 +177,20 @@ class RunCreate(BaseModel):
         ),
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _warn_on_unknown_keys(cls, data: Any) -> Any:
+        warn_unknown_keys(cls, data)
+        return data
+
+    @field_validator("after_seconds", mode="after")
+    @classmethod
+    def reject_delayed_start(cls, after_seconds: int | None) -> int | None:
+        """A delay the server would not honor is an error, not a run that starts at once."""
+        if after_seconds:
+            raise ValueError("after_seconds is not supported yet: runs start immediately. Omit it or send 0.")
+        return after_seconds
+
     @field_validator("metadata", mode="after")
     @classmethod
     def validate_metadata_shape(
@@ -136,8 +230,30 @@ class RunCreate(BaseModel):
                 raise ValueError("Cannot specify both 'input' and 'command' - they are mutually exclusive")
         # Checkpoint-only resume keeps input=None so Pregel resumes from next=[...]
         # instead of restarting from __start__ with an empty input.
-        if self.input is None and self.command is None and self.checkpoint is None:
+        has_checkpoint = self.checkpoint is not None or self.checkpoint_id is not None
+        if self.input is None and self.command is None and not has_checkpoint:
             raise ValueError("Must specify at least one of 'input', 'command', or 'checkpoint'")
+        return self
+
+
+class RunsCancel(BaseModel):
+    """Selector for ``POST /runs/cancel``: a status filter, or thread_id plus run_ids."""
+
+    status: Literal["pending", "running", "all"] | None = Field(
+        None, description="Cancel every active run of the caller in this status. 'all' means pending and running."
+    )
+    thread_id: str | None = Field(None, description="Thread that owns the runs listed in run_ids.")
+    run_ids: list[str] | None = Field(None, description="Runs to cancel; requires thread_id.")
+
+    @model_validator(mode="after")
+    def validate_exactly_one_selector(self) -> Self:
+        """Reject a half-filled selector: the handler reads one branch and would
+        ignore the rest, so {status, thread_id} would cancel every matching run."""
+        by_status = self.status is not None
+        complete_ids = self.thread_id is not None and self.run_ids is not None
+        any_ids = self.thread_id is not None or self.run_ids is not None
+        if by_status == any_ids or (any_ids and not complete_ids):
+            raise ValueError("Provide either 'status' or both 'thread_id' and 'run_ids'")
         return self
 
 
@@ -155,11 +271,9 @@ class Run(BaseModel):
     status: str = Field(
         "pending", description="Current run status: pending, running, error, success, timeout, or interrupted."
     )
-    input: dict[str, Any] | None = Field(
-        None, description="Input data provided to the run. None for checkpoint-only resume."
-    )
-    output: dict[str, Any] | None = Field(
-        None, description="Final output produced by the run, or null if not yet complete."
+    input: Any = Field(None, description="Input provided to the run: any JSON value. None for checkpoint-only resume.")
+    output: Any = Field(
+        None, description="Final output produced by the run: any JSON value, or null if not yet complete."
     )
     error_message: str | None = Field(None, description="Error message if the run failed.")
     config: dict[str, Any] | None = Field(
@@ -179,6 +293,34 @@ class Run(BaseModel):
         if not isinstance(v, str):
             raise ValueError(f"Status must be a string, got {type(v)}")
         return validate_run_status(v)
+
+
+def _drop_required(schema: JsonDict) -> None:
+    schema.pop("required", None)
+
+
+class RunListItem(Run):
+    """A run in the thread runs list. With `select`, only the selected fields are present."""
+
+    # Schema only: a `select` row omits fields Run requires, so strict generated clients would reject it.
+    model_config = ConfigDict(from_attributes=True, json_schema_extra=_drop_required)
+
+
+# Every Run field; a drift test keeps this in step with the model.
+RunSelectField = Literal[
+    "run_id",
+    "thread_id",
+    "assistant_id",
+    "status",
+    "input",
+    "output",
+    "error_message",
+    "config",
+    "context",
+    "user_id",
+    "created_at",
+    "updated_at",
+]
 
 
 class RunStatus(BaseModel):

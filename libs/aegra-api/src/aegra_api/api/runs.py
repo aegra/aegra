@@ -3,31 +3,36 @@
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, MutableMapping
-from typing import Any
+from typing import Annotated, Any
 
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from fastapi.responses import StreamingResponse
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, StreamingResponse
 from redis import RedisError
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from sse_starlette import EventSourceResponse
 
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
+from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker, get_session
 from aegra_api.core.sse import create_end_event, get_sse_headers, make_sse_response, sse_to_bytes
-from aegra_api.models import Run, RunCreate, RunStatus, User
+from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
+from aegra_api.models.runs import RunListItem, RunSelectField
 from aegra_api.services.broker import broker_manager
-from aegra_api.services.run_preparation import _prepare_run
-from aegra_api.services.run_status import interrupt_unowned_run
-from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body
+from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
+from aegra_api.services.run_status import interrupt_run_before_delete, interrupt_unowned_run
+from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
 from aegra_api.services.streaming_service import streaming_service
+from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
 from aegra_api.utils.status_compat import validate_run_status
 
@@ -56,6 +61,7 @@ async def _request_run_interruption(
         run_orm.run_id,
         run_orm.thread_id,
         user_id=run_orm.user_id,
+        webhook_job=job_for_run(run_orm),
     )
 
     if reconciled:
@@ -83,29 +89,19 @@ async def _request_run_interruption(
         await streaming_service.cancel_run(run_orm.run_id)
 
 
-async def _apply_create_run_auth(user: User, thread_id: str, request: RunCreate) -> None:
-    """Authorize threads.create_run and merge config/context overrides into request.
+async def _ensure_thread_usable(
+    session: AsyncSession, thread_id: str, request: RunCreate, user: User
+) -> ThreadORM | None:
+    """404 for another user's thread, and for a missing one when the run sets if_not_exists='reject'.
 
-    Handler-returned filter dict wins; otherwise fall back to in-place value mutations.
+    Returns the thread, or None when it is missing and ``_prepare_run`` will create it.
     """
-    ctx = build_auth_context(user, "threads", "create_run")
-    value = {**request.model_dump(), "thread_id": thread_id}
-    filters = await handle_event(ctx, value)
-
-    source = filters if filters is not None else value
-    config_overrides = source.get("config")
-    if isinstance(config_overrides, dict):
-        request.config = {**(request.config or {}), **config_overrides}
-    context_overrides = source.get("context")
-    if isinstance(context_overrides, dict):
-        request.context = {**(request.context or {}), **context_overrides}
-
-    # Creating a run also reads its assistant, so per-assistant handler rules
-    # apply here exactly as they do in the cron-create chain.
-    await handle_event(
-        build_auth_context(user, "assistants", "read"),
-        {"assistant_id": request.assistant_id},
-    )
+    thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
+    if thread is None and request.if_not_exists != "reject":
+        return None
+    if thread is None or thread.user_id != user.identity:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    return thread
 
 
 @router.post("/threads/{thread_id}/runs", response_model=Run, responses={**NOT_FOUND, **CONFLICT})
@@ -122,11 +118,9 @@ async def create_run(
     endpoint to follow progress. Provide either `input` or `command` (for
     human-in-the-loop resumption) but not both.
     """
-    existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-    if existing_thread and existing_thread.user_id != user.identity:
-        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-    await _apply_create_run_auth(user, thread_id, request)
+    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
     _run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -155,11 +149,9 @@ async def create_and_stream_run(
     """
     maker = _get_session_maker()
     async with maker() as session:
-        existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-        if existing_thread and existing_thread.user_id != user.identity:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-        await _apply_create_run_auth(user, thread_id, request)
+        await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
         run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -207,7 +199,7 @@ async def get_run(
     # resource); @auth.on.threads.read covers it.
     ctx = build_auth_context(user, "threads", "read")
     value = {"run_id": run_id, "thread_id": thread_id}
-    await handle_event(ctx, value)
+    await ensure_thread_visible(thread_id, user, await handle_event(ctx, value), session=session)
 
     stmt = select(RunORM).where(
         RunORM.run_id == str(run_id),
@@ -229,7 +221,7 @@ async def get_run(
     return Run.model_validate(run_orm)
 
 
-@router.get("/threads/{thread_id}/runs", response_model=list[Run])
+@router.get("/threads/{thread_id}/runs", response_model=list[RunListItem])
 async def list_runs(
     thread_id: str,
     limit: int = Query(10, ge=1, description="Maximum number of runs to return"),
@@ -237,13 +229,21 @@ async def list_runs(
     status: str | None = Query(
         None, description="Filter by run status (e.g. pending, running, success, error, interrupted)"
     ),
+    fields: Annotated[
+        list[RunSelectField] | None,
+        Query(
+            alias="select",
+            description="Run fields to return. Omit to return every field. "
+            "Leave out `output` to skip loading each run's final state.",
+        ),
+    ] = None,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
-) -> list[Run]:
+) -> list[Run] | JSONResponse:
     """List runs for a thread.
 
     Returns runs ordered by creation time (newest first). Use `status` to
-    filter and `limit`/`offset` to paginate.
+    filter, `limit`/`offset` to paginate and `select` to return only some fields.
     """
     stmt = (
         select(RunORM)
@@ -256,12 +256,17 @@ async def list_runs(
         .offset(offset)
         .order_by(RunORM.created_at.desc())
     )
+    names = list(dict.fromkeys(fields)) if fields else None
+    if names:
+        # Unselected columns stay out of the query: one run's output can be the whole thread history.
+        stmt = stmt.options(load_only(*(getattr(RunORM, name) for name in names)))
     logger.info(f"[list_runs] querying DB thread_id={thread_id} user={user.identity}")
     result = await session.scalars(stmt)
     rows = result.all()
-    runs = [Run.model_validate(r) for r in rows]
-    logger.info(f"[list_runs] total={len(runs)} user={user.identity} thread_id={thread_id}")
-    return runs
+    logger.info(f"[list_runs] total={len(rows)} user={user.identity} thread_id={thread_id}")
+    if names:
+        return JSONResponse(jsonable_encoder([{name: getattr(row, name) for name in names} for row in rows]))
+    return [Run.model_validate(r) for r in rows]
 
 
 @router.patch("/threads/{thread_id}/runs/{run_id}", response_model=Run, responses={**NOT_FOUND})
@@ -320,6 +325,11 @@ async def join_run(
     If the run is already in a terminal state, the output is returned
     immediately with no heartbeat overhead.
 
+    A run that failed, or that the wait gave up on, returns
+    ``{"__error__": {"error": ..., "message": ...}}`` instead of an output.
+    ``langgraph_sdk``'s ``runs.join`` hands that body back as-is, unlike
+    ``runs.wait``, which inspects the key and raises.
+
     Sessions are managed manually (not via ``Depends``) to avoid holding a
     pool connection during the long wait.
     """
@@ -339,7 +349,7 @@ async def join_run(
 
         if run_orm.status in TERMINAL_STATES:
             return StreamingResponse(
-                iter([encode_output(run_orm.output or {})]),
+                iter([encode_output(run_result_body(run_orm, str(run_id)))]),
                 media_type="application/json",
             )
 
@@ -371,6 +381,10 @@ async def wait_for_run(
     JSON result. Uses ``BG_JOB_TIMEOUT_SECS`` (default 1 hour) as the
     safety-net timeout.
 
+    A run that failed, or that the wait gave up on, returns
+    ``{"__error__": {"error": ..., "message": ...}}`` instead of an output;
+    the LangGraph SDK reads that key and raises.
+
     Sessions are managed manually (not via ``Depends``) to avoid holding a
     pool connection during the long wait.
     """
@@ -378,11 +392,9 @@ async def wait_for_run(
 
     # Session block: all pre-execution DB work (validate, create run, submit)
     async with maker() as session:
-        existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-        if existing_thread and existing_thread.user_id != user.identity:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-        await _apply_create_run_auth(user, thread_id, request)
+        await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
         run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -486,16 +498,20 @@ async def cancel_run_endpoint(
     ),
     action: RunCancellationAction = Query(
         "cancel",
-        description="Cancellation strategy: 'cancel' for hard cancel, 'interrupt' for cooperative interrupt.",
+        description=(
+            "Accepted for compatibility: 'cancel' and 'interrupt' both stop the run immediately "
+            "and finalize it as interrupted."
+        ),
     ),
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> Run:
-    """Cancel or interrupt a running execution.
+    """Cancel a running execution.
 
-    Use `action=cancel` to hard-cancel the run immediately, or
-    `action=interrupt` to cooperatively interrupt (the graph can handle the
-    interrupt and save partial state). Set `wait=1` to wait up to 10 seconds
+    `action=cancel` and `action=interrupt` are currently aliases: both stop
+    the run immediately and finalize it as interrupted. Neither action
+    provides cooperative graph-level handling or guarantees saved partial
+    state. Set `wait=1` to wait up to 10 seconds
     for the background task to settle before returning the updated run. The
     response may still report `pending` or `running` if the timeout expires.
     Without `wait=1`, a live-owned run is cancelled asynchronously, so the
@@ -529,6 +545,50 @@ async def cancel_run_endpoint(
     return Run.model_validate(run_orm)
 
 
+@router.post("/runs/cancel", status_code=204, responses={**NOT_FOUND})
+async def cancel_runs(
+    request: RunsCancel,
+    action: RunCancellationAction = Query(
+        "interrupt",
+        description=(
+            "Accepted for compatibility: 'cancel' and 'interrupt' both stop the run immediately "
+            "and finalize it as interrupted."
+        ),
+    ),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> None:
+    """Cancel several runs at once, by status or by thread_id plus run_ids.
+
+    Runs the caller does not own or that already finished are skipped. The
+    thread must exist for the run_ids form; unknown run ids are ignored.
+    """
+    stmt = select(RunORM).where(RunORM.user_id == user.identity)
+    if request.status is not None:
+        active = ["pending", "running"] if request.status == "all" else [request.status]
+        stmt = stmt.where(RunORM.status.in_(active))
+    else:
+        thread_exists = await session.scalar(
+            select(ThreadORM.thread_id).where(
+                ThreadORM.thread_id == request.thread_id, ThreadORM.user_id == user.identity
+            )
+        )
+        if not thread_exists:
+            raise HTTPException(404, f"Thread '{request.thread_id}' not found")
+        stmt = stmt.where(RunORM.thread_id == request.thread_id, RunORM.run_id.in_(request.run_ids or []))
+
+    runs = (await session.scalars(stmt)).all()
+    logger.info(
+        "[cancel_runs] bulk cancel",
+        action=action,
+        user=user.identity,
+        selector=request.model_dump(exclude_none=True),
+        count=len(runs),
+    )
+    for run_orm in runs:
+        await _request_run_interruption(session, run_orm, action)
+
+
 @router.delete(
     "/threads/{thread_id}/runs/{run_id}",
     status_code=204,
@@ -551,7 +611,7 @@ async def delete_run(
     # resource); @auth.on.threads.delete covers it.
     ctx = build_auth_context(user, "threads", "delete")
     value = {"run_id": run_id, "thread_id": thread_id}
-    await handle_event(ctx, value)
+    await ensure_thread_visible(thread_id, user, await handle_event(ctx, value), session=session)
     logger.info(f"[delete_run] fetch run run_id={run_id} thread_id={thread_id} user={user.identity}")
     run_orm = await session.scalar(
         select(RunORM).where(
@@ -573,6 +633,7 @@ async def delete_run(
     # If forcing and active, cancel first
     if force and run_orm.status in ["pending", "running"]:
         logger.info(f"[delete_run] force-cancelling active run run_id={run_id}")
+        await interrupt_run_before_delete(run_orm)
         await streaming_service.cancel_run(run_id)
         # Best-effort: wait for bg task to settle
         task = active_runs.get(run_id)

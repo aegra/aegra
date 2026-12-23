@@ -60,7 +60,7 @@ The `@auth.authenticate` decorator registers your authentication function. It re
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `identity` | `string` | Unique user identifier |
+| `identity` | `string` | Unique user identifier. `system` is reserved for the assistants Aegra creates from `aegra.json`, and a request authenticated as `system` is rejected |
 
 ### Optional fields
 
@@ -68,24 +68,79 @@ The `@auth.authenticate` decorator registers your authentication function. It re
 |-------|------|---------|-------------|
 | `display_name` | `string` | Same as `identity` | Display name |
 | `permissions` | `list[str]` | `[]` | Permission strings |
-| `is_authenticated` | `bool` | `True` | Authentication status |
+| `is_authenticated` | `bool` | `True` | Whether this is a signed-in user. Passed to your handlers; Aegra never rejects a request because of it (see [who can use your server](#who-can-use-your-server)) |
 
 Any additional fields you return (like `role`, `team_id`, etc.) are preserved and accessible via `ctx.user` in authorization handlers and via the `User` model in custom routes.
 
-### Denying access
+### Who can use your server
 
-Raise any exception to deny authentication:
+Your `authenticate` handler is the only gate. For each request it does one of two things:
+
+| Your handler | What happens |
+|---|---|
+| Raises an exception | The request is rejected with `401` and never reaches your graphs |
+| Returns a user | The request runs as that user |
+
+Aegra does not look at `is_authenticated` to decide. It is information for your own code: authorization handlers, graphs and custom routes. A user returned with `"is_authenticated": False` still gets in.
+
+Pick one of the two setups below.
+
+#### Signed-in users only
+
+Raise for every request you don't trust. Most deployments want this.
+
+```python
+from langgraph_sdk import Auth
+
+auth = Auth()
+
+
+@auth.authenticate
+async def authenticate(headers: dict) -> dict:
+    token = headers.get("authorization", "").removeprefix("Bearer ")
+    if not token:
+        raise Auth.exceptions.HTTPException(status_code=401, detail="Missing token")
+    user = await verify_token(token)  # your JWT / OAuth / API key check
+    if user is None:
+        raise Auth.exceptions.HTTPException(status_code=401, detail="Invalid token")
+    return {"identity": user.id, "display_name": user.name}
+```
+
+<Warning>
+  Don't return a `guest` or `anonymous` user to mean "no". Returning any user lets the request in. To reject a request, raise.
+</Warning>
+
+#### Signed-in users and guests
+
+Return a guest user when there is no token, marked with `"is_authenticated": False`. Then decide in an authorization handler what guests may do.
 
 ```python
 @auth.authenticate
 async def authenticate(headers: dict) -> dict:
-    token = headers.get("Authorization", "").replace("Bearer ", "")
+    token = headers.get("authorization", "").removeprefix("Bearer ")
     if not token:
-        raise Exception("Authentication required")
-    if not is_valid_token(token):
-        raise Exception("Invalid token")
-    return user_data
+        return {"identity": "guest", "is_authenticated": False}
+    user = await verify_token(token)
+    if user is None:
+        raise Auth.exceptions.HTTPException(status_code=401, detail="Invalid token")
+    return {"identity": user.id, "display_name": user.name}
+
+
+READ_ACTIONS = {"read", "search", "get", "list_namespaces"}  # get / list_namespaces are store reads
+
+
+@auth.on
+async def guests_can_only_read(ctx, value):
+    if not ctx.user.is_authenticated and ctx.action not in READ_ACTIONS:
+        return False  # 403 Forbidden
+    return None
 ```
+
+A guest can now list and read, but can't create threads, start runs or change anything. Keep in mind:
+
+- All guests share the `guest` identity, so they see each other's threads and store items. To keep guests apart, give each one its own identity, for example from a session ID your frontend sends.
+- `@auth.on` is the fallback handler. A more specific handler such as `@auth.on.threads.create` runs instead of it, so repeat the guest check there.
+- A guest that can start runs spends your model budget. Allow that only on purpose.
 
 ## Authorization handlers
 
@@ -158,6 +213,9 @@ The `ctx` parameter provides:
 | `dict` | Allow with filters (e.g., `{"metadata": {"team_id": "123"}}`) |
 | Modified `value` | Allow with modified request data |
 
+The `crons.update` handler can allow or deny an update. Returned metadata filters
+are ignored. Return `False` to deny the update.
+
 ### Which routes a handler covers
 
 Every Agent Protocol route dispatches to your handlers. Sub-resources authorize
@@ -165,8 +223,8 @@ as their parent, so one rule covers a whole family of endpoints:
 
 | Handler | Also covers |
 |---------|-------------|
-| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, `GET` a run, its `/join` and `/stream` |
-| `@auth.on.threads.update` | `PATCH /threads/{id}`, `POST /threads/{id}/state`, `PATCH` a run, `POST .../runs/{id}/cancel` |
+| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, a `POST /threads/{id}/state` that only reads the state, `GET` a run, its `/join` and `/stream`, and a run started on an existing thread |
+| `@auth.on.threads.update` | `PATCH /threads/{id}`, `POST /threads/{id}/state`, `PATCH` a run, `POST .../runs/{id}/cancel`, `POST /runs/cancel` |
 | `@auth.on.threads.delete` | `DELETE /threads/{id}`, `DELETE` a run |
 | `@auth.on.threads.create_run` | `POST /threads/{id}/runs`, `/runs/stream`, `/runs/wait`, `/threads/{id}/commands`, and the stateless `POST /runs`, `/runs/stream`, `/runs/wait` |
 | `@auth.on.threads.search` | `GET /threads`, `POST /threads/search`, `GET /threads/{id}/runs` |
@@ -178,17 +236,58 @@ Stateless runs create an ephemeral thread, so they authorize as
 `threads.create_run`. Omitting the `thread_id` does not bypass your thread rules.
 
 A filter dict returned from a `threads` handler is applied to thread queries,
-including by-id reads and deletes, not only to search.
+including by-id reads and deletes, not only to search. On `threads.read`,
+`threads.search` and `threads.delete` it also applies to every route under a
+thread: state, history, the run list, a run, its `/join` and `/stream`, run
+deletes and the v2 event stream. Starting a run on an existing thread also
+checks `threads.read`, because a run returns and streams the thread's state. A
+thread the filter excludes is a `404` there, the same answer `GET /threads/{id}`
+gives.
+
+Routes with a thread ID in the URL apply the `threads.update` filter to stored
+thread metadata and return `404` when the thread does not match. To add metadata
+to `PATCH /threads/{id}`, modify `value["metadata"]` in the handler. Bulk run
+cancellation at `POST /runs/cancel` only uses the handler’s allow or deny decision.
+Return `False` to block an update.
+
+Thread responses from search, get and update (and a create with
+`if_exists="do_nothing"`) include the thread's latest state values and
+interrupts. If those values are sensitive, make your `threads.search` handler
+as strict as `threads.read`. On `POST /threads/search` the handler's `value`
+holds the filters (`ids`, `values`, `metadata`, `status`, paging) but not
+`select` or `extract`, which only shape the response.
+
+An `assistants.read` filter also applies when a run or a cron uses the
+assistant, and a `crons` handler's filter applies to cron search, count and
+delete.
 
 Your handler runs **once per event**. A request that legitimately touches
 several resources still checks each one: creating a cron authorizes
-`crons.create`, then `assistants.read`, then the thread, so you can deny at any
-layer. Creating a run likewise authorizes `threads.create_run`, then
+`crons.create`, then `assistants.read`, then the thread, then `threads.create_run`
+with the run the cron fires, so you can deny at any layer. A cron update authorizes
+`crons.update`, then `assistants.read`, the thread and `threads.create_run` with the
+updated run when the cron is enabled after the update or the update changes the run
+(`input`, `config`, `context` and the like). An update that only disables a cron checks
+`crons.update` alone.
+A `config` or `context` the `create_run` handler returns is stored on the cron and
+applies to every firing. Creating a run likewise authorizes `threads.create_run`, then
 `assistants.read` for the assistant it uses.
+
+The v2 `run.start` and `input.respond` commands authorize the same way: the
+`threads.create_run` handler gets the run fields (`assistant_id`, `input`,
+`config`, `context`) at the top level of `value`, not the command envelope, and
+any `config` or `context` it returns is applied to the run. A denied command
+returns a `permission_denied` error envelope.
 
 Handlers may also inject data by mutating `value` in place. Setting
 `value["metadata"]["team_id"]` in an `@auth.on.threads.create` handler stores
 that metadata on the new thread.
+
+To pin a run value from a `create_run` handler, set it in `config["configurable"]`.
+Before the run starts, Aegra moves root-level keys of `config` into `configurable`,
+but a key already in `configurable` wins. A run's `checkpoint` can only set
+`checkpoint_id`, `checkpoint_ns` and `checkpoint_map`. So neither a root key nor a
+checkpoint can replace a value your handler pinned.
 
 <Note>
 Route-to-handler mapping lives in `core/auth_registry.py`. A route that is not
@@ -341,10 +440,18 @@ auth_user["role"]            # any custom field you returned
 auth_user["team_id"]         # any custom field you returned
 ```
 
-Convenience shortcuts are also available directly on `config["configurable"]`:
+Aegra also sets these keys directly on `config["configurable"]`. It drops any
+value a request, an assistant config or a checkpoint sends for them (from `config`,
+`configurable` and `config.metadata`) and logs a warning, so graph code can trust them:
 
-- `config["configurable"]["user_id"]` -- the user's identity
-- `config["configurable"]["user_display_name"]` -- the user's display name
+- `langgraph_auth_user_id`: the user's identity
+- `langgraph_auth_permissions`: the user's permission strings
+- `thread_id`, `run_id`, `assistant_id` and `graph_id`: the run being executed
+
+`user_id` and `user_display_name` are shorthand for the user's identity and display
+name. With an auth module configured, Aegra sets them the same way. Without one,
+every caller is `anonymous`, so a client may set them to name its own user, as
+LangGraph templates do; read `langgraph_auth_user_id` when the value must come from auth.
 
 ## Provider examples
 
@@ -465,10 +572,17 @@ See the [custom routes guide](/guides/custom-routes) for more.
 If no auth is configured, Aegra runs in no-auth mode:
 
 - All requests are allowed
-- User is set to `anonymous`
+- User is set to `anonymous`, with `is_authenticated` set to `False`
 - Authorization handlers are not called
 
-This is the default for local development and testing.
+This is the default for local development and testing. Every caller shares the `anonymous` user and its data, so don't expose a server without auth to the internet.
+
+No-auth mode applies only when `auth.path` is not set and `AUTH_TYPE` is `noop`. The server stops at startup with the error instead of serving requests as `anonymous` when:
+
+- `auth.path` is set and the module cannot be loaded (the file is missing, the import raises, or the variable is not an `Auth` instance)
+- `auth` is not an object, has a key other than `path` and `disable_studio_auth`, or `auth.path` is not a string. LangGraph's `openapi` and `cache` keys are accepted and have no effect
+- `AUTH_TYPE` is `custom` and `auth.path` is not set, or `AUTH_TYPE` is not `noop` or `custom`
+- `AEGRA_CONFIG` names a file that does not exist. Only the default `aegra.json` falls back to `langgraph.json`
 
 ## Configuration options
 

@@ -3,17 +3,21 @@
 import json
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock, mock_open, patch
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler, CallbackManager
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.pregel import Pregel
 
 # Import the settings singleton directly to patch it
 from aegra_api import config as config_module
+from aegra_api.core import database as dbmod
 from aegra_api.services.langgraph_service import (
     LangGraphService,
-    create_run_config,
-    create_thread_config,
-    inject_user_context,
+    _copy_graph_config,
 )
 from aegra_api.settings import settings
 
@@ -187,6 +191,88 @@ class TestLangGraphServiceConfig:
         service.config = {}
 
         assert service.get_dependencies() == []
+
+
+class TestLoadGraphRegistry:
+    """Tests for supported graph configuration forms and validation."""
+
+    def test_loads_legacy_string_entry(self) -> None:
+        service = LangGraphService()
+        service.config = {"graphs": {"agent": "./graphs/agent.py:graph"}}
+
+        service._load_graph_registry()
+
+        assert service._graph_registry["agent"] == {
+            "file_path": "./graphs/agent.py",
+            "export_name": "graph",
+        }
+
+    def test_loads_object_entry_with_description(self) -> None:
+        service = LangGraphService()
+        service.config = {
+            "graphs": {
+                "agent": {
+                    "path": "./graphs/agent.py:graph",
+                    "description": "ReAct agent with tools",
+                }
+            }
+        }
+
+        service._load_graph_registry()
+
+        assert service._graph_registry["agent"] == {
+            "file_path": "./graphs/agent.py",
+            "export_name": "graph",
+            "description": "ReAct agent with tools",
+        }
+
+    def test_loads_object_entry_without_description(self) -> None:
+        service = LangGraphService()
+        service.config = {"graphs": {"agent": {"path": "./graphs/agent.py:graph"}}}
+
+        service._load_graph_registry()
+
+        assert service._graph_registry["agent"] == {
+            "file_path": "./graphs/agent.py",
+            "export_name": "graph",
+        }
+
+    def test_treats_null_description_as_absent(self) -> None:
+        service = LangGraphService()
+        service.config = {"graphs": {"agent": {"path": "./graphs/agent.py:graph", "description": None}}}
+
+        service._load_graph_registry()
+
+        assert service._graph_registry["agent"] == {
+            "file_path": "./graphs/agent.py",
+            "export_name": "graph",
+        }
+
+    @pytest.mark.parametrize(
+        ("graph_config", "message"),
+        [
+            ({"description": "Missing path"}, "missing required 'path'"),
+            ({"path": 42}, "field 'path' must be a string"),
+            ({"path": "./agent.py:graph", "description": 42}, "field 'description' must be a string"),
+            (42, "configuration must be a string or object"),
+            ({"path": "./agent.py"}, "Invalid graph path format"),
+            ({"path": ":graph"}, "Invalid graph path format"),
+            ({"path": "./agent.py:"}, "Invalid graph path format"),
+        ],
+    )
+    def test_rejects_invalid_graph_entry(self, graph_config: object, message: str) -> None:
+        service = LangGraphService()
+        service.config = {"graphs": {"broken": graph_config}}
+
+        with pytest.raises(ValueError, match=message):
+            service._load_graph_registry()
+
+    def test_rejects_non_object_graphs_section(self) -> None:
+        service = LangGraphService()
+        service.config = {"graphs": ["./graphs/agent.py:graph"]}
+
+        with pytest.raises(ValueError, match="field 'graphs' must be an object"):
+            service._load_graph_registry()
 
 
 class TestLangGraphServiceGraphs:
@@ -528,306 +614,6 @@ class TestLangGraphServiceCache:
         assert service._base_graph_cache == {}
 
 
-class TestLangGraphServiceContext:
-    """Test user context injection"""
-
-    def test_inject_user_context_with_user(self):
-        """Test injecting user context with user object"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        base_config = {"existing": "value"}
-
-        result = inject_user_context(mock_user, base_config)
-
-        assert result["existing"] == "value"
-        assert result["configurable"]["user_id"] == "user-123"
-        assert result["configurable"]["user_display_name"] == "Test User"
-        assert result["configurable"]["langgraph_auth_user"] is mock_user
-
-    def test_inject_user_context_without_user(self):
-        """Test injecting context without user object"""
-        base_config = {"existing": "value"}
-
-        result = inject_user_context(None, base_config)
-
-        assert result["existing"] == "value"
-        # When no user, configurable should be empty or not contain user-specific keys
-        assert "user_id" not in result.get("configurable", {})
-
-    def test_inject_user_context_no_base_config(self):
-        """Test injecting context without base config"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        result = inject_user_context(mock_user, None)
-
-        assert result["configurable"]["user_id"] == "user-123"
-        assert result["configurable"]["user_display_name"] == "Test User"
-
-    def test_inject_user_context_user_object_passed_directly(self):
-        """Test that the user object is passed directly (not serialized)."""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        result = inject_user_context(mock_user, {})
-
-        assert result["configurable"]["user_id"] == "user-123"
-        assert result["configurable"]["user_display_name"] == "Test User"
-        assert result["configurable"]["langgraph_auth_user"] is mock_user
-
-    def test_inject_user_context_existing_configurable(self):
-        """Test preserving existing configurable values"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        base_config = {"configurable": {"existing_key": "existing_value"}}
-
-        result = inject_user_context(mock_user, base_config)
-
-        assert result["configurable"]["existing_key"] == "existing_value"
-        assert result["configurable"]["user_id"] == "user-123"
-
-
-class TestLangGraphServiceConfigs:
-    """Test thread and run config creation"""
-
-    def test_create_thread_config(self):
-        """Test creating thread configuration"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        thread_id = "thread-456"
-        additional_config = {"custom": "value"}
-
-        result = create_thread_config(thread_id, mock_user, additional_config=additional_config)
-
-        assert result["configurable"]["thread_id"] == thread_id
-        assert result["configurable"]["user_id"] == "user-123"
-        assert result["custom"] == "value"
-
-    def test_create_thread_config_no_additional(self):
-        """Test creating thread config without additional config"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        thread_id = "thread-456"
-
-        result = create_thread_config(thread_id, mock_user)
-
-        assert result["configurable"]["thread_id"] == thread_id
-        assert result["configurable"]["user_id"] == "user-123"
-
-    def test_create_run_config(self):
-        """Test creating run configuration"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        run_id = "run-789"
-        thread_id = "thread-456"
-        additional_config = {"custom": "value"}
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=[],
-        ):
-            result = create_run_config(run_id, thread_id, mock_user, additional_config=additional_config)
-
-        assert result["configurable"]["run_id"] == run_id
-        assert result["configurable"]["thread_id"] == thread_id
-        assert result["configurable"]["user_id"] == "user-123"
-        assert result["custom"] == "value"
-
-    def test_create_run_config_with_checkpoint(self):
-        """Test creating run config with checkpoint"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        run_id = "run-789"
-        thread_id = "thread-456"
-        checkpoint = {"checkpoint_key": "checkpoint_value"}
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=[],
-        ):
-            result = create_run_config(run_id, thread_id, mock_user, checkpoint=checkpoint)
-
-        assert result["configurable"]["checkpoint_key"] == "checkpoint_value"
-
-    def test_create_run_config_ignores_client_thread_id_override(self):
-        """A client-supplied configurable.thread_id must not redirect execution.
-
-        The checkpointer keys solely on thread_id, so honoring a body override
-        would let a user read/write another user's thread despite the route
-        ownership check.
-        """
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        attacker_override = {"configurable": {"thread_id": "victim-thread", "run_id": "victim-run"}}
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=[],
-        ):
-            result = create_run_config("run-789", "thread-456", mock_user, additional_config=attacker_override)
-
-        assert result["configurable"]["thread_id"] == "thread-456"
-        assert result["configurable"]["run_id"] == "run-789"
-
-    def test_create_run_config_checkpoint_cannot_override_thread_id(self):
-        """The checkpoint param is merged last; it must not redefine thread_id.
-
-        RunCreate.checkpoint is a free-form client dict — a thread_id inside it
-        would otherwise win over the server-pinned value at the final merge.
-        """
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        malicious_checkpoint = {"thread_id": "victim-thread", "checkpoint_id": "cp-9"}
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=[],
-        ):
-            result = create_run_config("run-789", "thread-456", mock_user, checkpoint=malicious_checkpoint)
-
-        assert result["configurable"]["thread_id"] == "thread-456"
-        assert result["configurable"]["checkpoint_id"] == "cp-9"
-
-    def test_create_run_config_with_tracing_callbacks(self):
-        """Test creating run config with tracing callbacks"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        run_id = "run-789"
-        thread_id = "thread-456"
-
-        mock_callbacks = [Mock(), Mock()]
-
-        with (
-            patch(
-                "aegra_api.services.langgraph_service.get_tracing_callbacks",
-                return_value=mock_callbacks,
-            ),
-            patch(
-                "aegra_api.services.langgraph_service.get_tracing_metadata",
-                return_value={
-                    "langfuse_session_id": thread_id,
-                    "langfuse_user_id": "user-123",
-                    "langfuse_tags": [
-                        "aegra_run",
-                        f"run:{run_id}",
-                        f"thread:{thread_id}",
-                        f"user:{mock_user.identity}",
-                    ],
-                },
-            ),
-        ):
-            result = create_run_config(run_id, thread_id, mock_user)
-
-        assert result["callbacks"] == mock_callbacks
-        assert result["metadata"]["langfuse_session_id"] == thread_id
-        assert result["metadata"]["langfuse_user_id"] == "user-123"
-        assert "aegra_run" in result["metadata"]["langfuse_tags"]
-        assert f"run:{run_id}" in result["metadata"]["langfuse_tags"]
-        assert f"thread:{thread_id}" in result["metadata"]["langfuse_tags"]
-        assert f"user:{mock_user.identity}" in result["metadata"]["langfuse_tags"]
-
-    def test_create_run_config_existing_callbacks(self):
-        """Test creating run config with existing callbacks"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        run_id = "run-789"
-        thread_id = "thread-456"
-        existing_callback = Mock()
-        additional_config = {"callbacks": [existing_callback]}
-
-        mock_callbacks = [Mock(), Mock()]
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=mock_callbacks,
-        ):
-            result = create_run_config(run_id, thread_id, mock_user, additional_config=additional_config)
-
-        # Should have existing + tracing callbacks
-        assert len(result["callbacks"]) == 3
-        # Verify structure is correct (don't check exact objects due to Mock ID differences)
-        assert "callbacks" in result
-        assert isinstance(result["callbacks"], list)
-
-    def test_create_run_config_invalid_callbacks(self):
-        """Test creating run config with invalid callbacks type"""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        run_id = "run-789"
-        thread_id = "thread-456"
-        additional_config = {"callbacks": "not_a_list"}
-
-        mock_callbacks = [Mock(), Mock()]
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=mock_callbacks,
-        ):
-            result = create_run_config(run_id, thread_id, mock_user, additional_config=additional_config)
-
-        assert result["callbacks"] == mock_callbacks
-
-    def test_create_run_config_no_user(self):
-        """Test creating run config without user"""
-        run_id = "run-789"
-        thread_id = "thread-456"
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=[],
-        ):
-            result = create_run_config(run_id, thread_id, None)
-
-        assert result["configurable"]["run_id"] == run_id
-        assert result["configurable"]["thread_id"] == thread_id
-        assert "user_id" not in result["configurable"]
-        # Metadata may not exist if no tracing callbacks
-        if "metadata" in result:
-            assert "langfuse_user_id" not in result["metadata"]
-
-    def test_create_run_config_sets_top_level_run_id(self):
-        """Regression: run_id must appear at top-level so astream_events uses it as root run ID."""
-        mock_user = Mock()
-        mock_user.identity = "user-123"
-        mock_user.display_name = "Test User"
-
-        run_id = "run-abc-123"
-        thread_id = "thread-456"
-
-        with patch(
-            "aegra_api.services.langgraph_service.get_tracing_callbacks",
-            return_value=[],
-        ):
-            result = create_run_config(run_id, thread_id, mock_user)
-
-        assert result["run_id"] == run_id
-        assert result["configurable"]["run_id"] == run_id
-
-
 @pytest.mark.asyncio
 async def test_get_base_graph_compiles_stategraph(monkeypatch):
     """Test that _get_base_graph compiles StateGraph without checkpointer"""
@@ -882,6 +668,64 @@ async def test_get_graph_context_manager_injects_checkpointer(monkeypatch):
 
     async with service.get_graph("g2") as graph:
         assert graph == "copied:cp2:store2"
+
+
+class _NoDeepcopyHandler(BaseCallbackHandler):
+    """Stands in for handlers like Langfuse's, whose clients deepcopy cannot rebuild."""
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> "_NoDeepcopyHandler":
+        raise TypeError("handler cannot be deep-copied")
+
+
+def _compiled_graph() -> Pregel:
+    builder = StateGraph(MessagesState)
+    builder.add_node("noop", lambda state: {})
+    builder.add_edge(START, "noop")
+    return builder.compile()
+
+
+@pytest.mark.asyncio
+async def test_get_graph_keeps_persistence_when_config_has_non_copyable_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = _NoDeepcopyHandler()
+    base = _compiled_graph().with_config(callbacks=[handler], metadata={"team": "a"})
+    service = LangGraphService()
+    service._graph_registry["cb"] = {"file_path": "f", "export_name": "g"}
+    service._base_graph_cache["cb"] = base
+    checkpointer = InMemorySaver()
+
+    class FakeDBManager:
+        def get_checkpointer(self) -> InMemorySaver:
+            return checkpointer
+
+        def get_store(self) -> None:
+            return None
+
+    monkeypatch.setattr(dbmod, "db_manager", FakeDBManager())
+
+    async with service.get_graph("cb") as graph:
+        assert graph.checkpointer is checkpointer
+        assert graph.config["callbacks"][0] is handler
+        assert graph.config["metadata"] == {"team": "a"}
+        assert graph.config["metadata"] is not base.config["metadata"]
+
+
+def test_copy_graph_config_copies_callback_manager_but_shares_its_handlers() -> None:
+    handler = _NoDeepcopyHandler()
+    inheritable = _NoDeepcopyHandler()
+    manager = CallbackManager(handlers=[handler], inheritable_handlers=[inheritable], tags=["a"])
+
+    copied = _copy_graph_config({"callbacks": manager})
+
+    assert copied is not None
+    copied_manager = copied["callbacks"]
+    assert isinstance(copied_manager, CallbackManager)
+    assert copied_manager is not manager
+    assert copied_manager.handlers[0] is handler
+    assert copied_manager.inheritable_handlers[0] is inheritable
+    copied_manager.add_tags(["b"])
+    assert manager.tags == ["a"]
 
 
 class TestSetupDependencies:

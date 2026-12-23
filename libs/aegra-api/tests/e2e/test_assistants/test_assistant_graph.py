@@ -287,6 +287,26 @@ async def test_get_assistant_subgraph_by_namespace() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_nested_namespace_requires_recurse() -> None:
+    client = get_e2e_client()
+    assistant = await client.assistants.create(graph_id="nested_subgraph_agent")
+    assistant_id = assistant["assistant_id"]
+    try:
+        direct = await client.assistants.get_subgraphs(assistant_id)
+        recursive = await client.assistants.get_subgraphs(assistant_id, recurse=True)
+        nested_names = recursive.keys() - direct.keys()
+        assert len(nested_names) == 1
+        namespace = next(iter(nested_names))
+        with pytest.raises(NotFoundError):
+            await client.assistants.get_subgraphs(assistant_id, namespace=namespace)
+        result = await client.assistants.get_subgraphs(assistant_id, namespace=namespace, recurse=True)
+        assert result == {namespace: recursive[namespace]}
+    finally:
+        await client.assistants.delete(assistant_id=assistant_id)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_get_assistant_subgraph_by_namespace_not_found() -> None:
     """Test that querying a non-existent subgraph namespace returns 404."""
     client = get_e2e_client()

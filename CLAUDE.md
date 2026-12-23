@@ -48,6 +48,7 @@ aegra/
 │   ├── aegra-api/                    # Core API package
 │   │   ├── src/aegra_api/            # Main application code
 │   │   │   ├── api/                  # Agent Protocol endpoints
+│   │   │   ├── adapters/             # Protocol adapters (MCP)
 │   │   │   ├── services/             # Business logic layer
 │   │   │   ├── core/                 # Infrastructure (database, auth, orm, health, migrations)
 │   │   │   ├── models/               # Pydantic request/response schemas
@@ -65,7 +66,7 @@ aegra/
 │           ├── cli.py                # Main CLI entry point
 │           ├── env.py                # .env file loading
 │           ├── commands/             # Command implementations (init)
-│           ├── utils/                # Docker utilities
+│           ├── utils/                # Container runtime utilities (Docker, Podman)
 │           └── templates/            # Project templates for `aegra init`
 │
 ├── examples/                         # Example agents and configs
@@ -252,7 +253,21 @@ Aegra runs against user-managed Postgres including multi-host HA (PR #299). DB c
 - NEVER use `eval()`, `exec()`, or `pickle` on user input.
 - Use `subprocess.run([...], shell=False)` — never `shell=True` with user input.
 
+### API Compatibility (STRICT)
+Aegra is a drop-in replacement for LangSmith Deployments, so every request field the LangGraph SDK can send must be handled explicitly. A field that is accepted and quietly ignored is the most common compatibility bug: the client sees success and the behavior it asked for never happens.
+
+- **Every field the SDK can send either changes behavior or returns 422.** Never accept a field and ignore it. If a feature is not implemented, declare the field and reject any value that differs from current behavior with a clear error.
+- **One exception: fields that configure a system outside Aegra.** A field whose only effect is on a LangSmith-side service (for example `langsmith_tracer`, `feedback_keys`) may be accepted and left inert. `stream_resumable` is also accepted without effect: replay is always on, so both values already behave the same. Each such field is listed in `docs/feature-support.mdx` with the reason. Nothing else may be inert.
+- **Declare accepted keys.** Request models list every SDK field; the run and cron models log undeclared keys at warning level (`warn_unknown_keys` in `models/runs.py`). Agent Protocol v2 handlers keep an explicit key set (`RUN_START_KEYS`, `INPUT_RESPOND_KEYS` in `services/event_streaming/commands.py`) and log unknown keys at warning level. Do not use `extra="forbid"`: the Python SDK always sends default-valued booleans, so a new SDK field would break every client.
+- **Pin the contract with a drift test.** v2: `tests/unit/test_services/test_event_streaming/test_spec_params.py` vendors the protocol param shapes and asserts the handler key sets cover them. v1: `tests/unit/test_models/test_run_cron_sdk_drift.py` calls the installed SDK with every argument set and asserts each body key it sends for a run or a cron is a declared model field. A new SDK field must fail CI, not reach a user.
+- **Match public names and defaults.** Config keys, env vars and enum values follow the public LangGraph Platform docs where one exists, so users can move between deployments without changing payloads.
+
 ## Architecture
+
+### Protocol Adapters
+The `adapters/` directory contains protocol bridge implementations that expose Aegra agents via additional protocols:
+
+- **MCP adapter** — Implements [Model Context Protocol](https://modelcontextprotocol.io/) at `POST /mcp` using the official `mcp` SDK (streamable HTTP, stateless JSON). Exposes each assistant the caller can see as an MCP tool (via assistant search + the same run path as `POST /runs/wait`). Enabled by default; disable via `aegra.json` (`http.disable_mcp`). Uses the same auth stack as the Agent Protocol endpoints.
 
 ### Database Architecture
 The system uses two connection pools:
@@ -262,7 +277,7 @@ The system uses two connection pools:
 **URL format:** LangGraph requires `postgresql://` while SQLAlchemy uses `postgresql+asyncpg://`
 
 ### Configuration
-**aegra.json** defines graphs, auth, HTTP config, and store settings. See `docs/configuration.md` for full reference.
+**aegra.json** defines graphs, auth, HTTP config, and store settings. The reserved `extensions` key holds application-owned settings Aegra never interprets (read via `aegra_api.config.get_extensions()`). See `docs/configuration.md` for full reference.
 
 ### Graph Loading
 Agents are Python modules exporting a `graph` variable. This can be:
@@ -314,7 +329,8 @@ Supported factory signatures: 0-arg (called once at startup), config-only (`dict
 - Run `make lint` (or `uv run ruff check .`) for linting
 - Include tests for new functionality
 - Update migrations if modifying database schema
-- Title format: `[component] Brief description`
+- Title format: Conventional Commits (`type(scope): subject`), e.g. `fix(api): raise search limit cap`
+- Add `!` after the type when the PR changes behavior a client can see (`fix(api)!: ...`). Release notes group by PR title, so without it the change ships under Fixes.
 
 ### Documentation Updates (STRICT)
 - **EVERY code change that affects user-facing behavior MUST include corresponding documentation updates.** This is NOT optional — treat docs as part of the implementation, not a follow-up task.
@@ -337,14 +353,15 @@ Supported factory signatures: 0-arg (called once at startup), config-only (`dict
 - **`aegra-api` and `aegra-cli` MUST always have the same version.** Both versions live in their respective `pyproject.toml` files (`libs/aegra-api/pyproject.toml` and `libs/aegra-cli/pyproject.toml`).
 - **`aegra-cli` depends on `aegra-api~=X.Y.Z`** (compatible release). This allows patch updates (X.Y.Z+1) without changing the constraint, but a **minor bump requires updating the constraint** in `aegra-cli/pyproject.toml`.
 - **Pre-1.0.0 versioning (current):** While in beta (`0.x.y`), the version scheme is `0.MAJOR.PATCH`:
-  - **Patch** (0.5.1 → 0.5.2): Bug fixes, small improvements, new features, non-breaking additions. Update `version` in BOTH `pyproject.toml` files.
-  - **Minor** (0.5.x → 0.6.0): Breaking changes (removed/renamed endpoints, changed behavior, schema migrations). Update `version` in BOTH `pyproject.toml` files AND update the `aegra-api~=` constraint in `aegra-cli/pyproject.toml`.
+  - **Patch** (0.5.1 → 0.5.2): Bug fixes, small improvements, new features, non-breaking additions.
+  - **Minor** (0.5.x → 0.6.0): Breaking changes (removed/renamed endpoints, changed behavior, schema migrations). The release PR also updates the `aegra-api~=` constraint in `aegra-cli/pyproject.toml`.
   - **1.0.0**: Reserved for when the public API is considered stable and we commit to full SemVer guarantees. This is a deliberate decision, not triggered by a single change.
 - **Post-1.0.0 versioning (future):** Standard SemVer applies:
   - **Patch** (1.0.0 → 1.0.1): Bug fixes only.
   - **Minor** (1.0.x → 1.1.0): New features, non-breaking additions.
   - **Major** (1.x.y → 2.0.0): Breaking changes.
-- **Always bump the version before creating a PR.** Determine the bump type from the changes:
-  - Bug fix, small improvement, or new non-breaking feature → patch bump
-  - Breaking change (removed/renamed API, changed defaults, schema migration) → minor bump
+- **Do NOT bump the version in a feature or fix PR.** Releases are batched: several PRs merge, then one release PR bumps everything at once. A bump inside a normal PR conflicts with every other PR in the batch and has to be rebased away.
+- **The release PR bumps four things together:** `version` in BOTH `pyproject.toml` files, `uv.lock`, and `docs/openapi.json`. Determine the bump type from everything in the batch:
+  - Bug fixes, small improvements, new non-breaking features → patch bump
+  - Any breaking change (removed/renamed API, changed defaults, schema migration) → minor bump
 - **`aegra` meta-package** (on PyPI, not in this repo) is a name reservation that points to `aegra-cli`. It does not need to be updated on every release.

@@ -86,13 +86,14 @@ git commit -m "Fix bug"
 
 ### Breaking Changes
 
-If your change breaks backward compatibility, add `BREAKING CHANGE:` in the footer:
+If your change breaks backward compatibility or changes behavior a client can see, add `!` after the type in the **PR title**. Release notes are built from PR titles, so this is what puts the change under "Breaking" when it ships:
 
-```bash
-git commit -m "feat(api): redesign authentication flow
-
-BREAKING CHANGE: The authentication endpoint now requires a different payload structure."
+```text
+feat(api)!: redesign authentication flow
+fix(api)!: return 422 for unsupported thread search select
 ```
+
+Explain what changes for users in the PR description.
 
 ## 🔍 Code Quality Standards
 
@@ -161,6 +162,15 @@ uv run --package aegra-api pytest libs/aegra-api/tests/e2e/test_assistants/test_
 - Use descriptive test names: `test_should_return_error_when_invalid_input`
 - Aim for 80%+ code coverage
 
+## 🔌 API Compatibility
+
+Aegra is a drop-in replacement for LangSmith Deployments. Every request field the LangGraph SDK can send must either change behavior or return `422`. Never accept a field and ignore it.
+
+- Declare every SDK field on the request model, even ones Aegra does not implement yet; reject unsupported values with a clear error.
+- Extend the drift tests when you add a route or field, so a new SDK field fails CI instead of being dropped.
+- The only fields allowed to be inert are ones that configure a system outside Aegra (LangSmith-side routing). List each in `docs/feature-support.mdx` with the reason.
+- Follow the public LangGraph Platform names and defaults for config keys, env vars and enum values.
+
 ## 🔒 Security
 
 - Never commit secrets, API keys, or credentials
@@ -226,6 +236,16 @@ Your PR must pass:
 - ✅ Security checks (Bandit)
 - ✅ Tests (pytest)
 - ✅ Conventional Commits validation
+
+### Before You Open a PR
+
+Open an issue first for new config keys or env vars, new endpoints or request fields, anything the LangGraph SDK does not already have a shape for, and new dependencies. Bug fixes and compatibility fixes can go straight to a PR.
+
+### Review
+
+PRs are reviewed in order of impact on the project, not in the order they are opened, so there is no fixed review time. If your PR matters and has had no maintainer review, ping a maintainer on [Discord](https://discord.com/invite/D5M3ZPS25e). That is the fastest way to reach us.
+
+A "no" comes with a reason and the PR is closed, so nothing is left hanging. Reviews on other people's PRs are welcome and help the queue move.
 
 ## 🛠️ Development Workflow
 
@@ -331,7 +351,7 @@ We welcome feature requests! Please:
 
 - **Issues**: For bugs and feature requests
 - **Discussions**: For questions and general discussion
-- **Discord**: [Join our community] (if available)
+- **Discord**: [Join our community](https://discord.com/invite/D5M3ZPS25e)
 
 ## 🎉 Recognition
 

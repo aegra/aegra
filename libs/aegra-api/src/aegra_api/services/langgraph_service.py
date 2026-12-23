@@ -14,16 +14,24 @@ import json
 import sys
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, NotRequired, TypedDict, TypeVar, cast
 from uuid import uuid5
 
 import structlog
+from langchain_core.callbacks import BaseCallbackManager
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import StateGraph
 from langgraph.pregel import Pregel
 from langgraph_sdk.auth.types import BaseUser
+from sqlalchemy import func, select
 
-from aegra_api.constants import ASSISTANT_NAMESPACE_UUID
+from aegra_api.constants import ASSISTANT_NAMESPACE_UUID, SYSTEM_USER_ID
+from aegra_api.core.auth_middleware import auth_module_configured
+from aegra_api.core.orm import Assistant as AssistantORM
+from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
+from aegra_api.core.orm import get_session
 from aegra_api.models.auth import User
 from aegra_api.observability.base import (
     get_tracing_callbacks,
@@ -39,10 +47,31 @@ from aegra_api.services.graph_factory import (
     invoke_factory,
     is_factory,
 )
-from aegra_api.utils.run_utils import strip_pinned_config_keys
+from aegra_api.utils.run_utils import (
+    AUTH_USER_CONFIG_KEYS,
+    SERVER_OWNED_CONFIG_KEYS,
+    USER_SHORTHAND_KEYS,
+    checkpoint_coordinates,
+    sanitize_client_config,
+)
 
 State = TypeVar("State")
 logger = structlog.get_logger(__name__)
+
+
+class GraphConfigEntry(TypedDict):
+    """Object form of a graph configuration entry."""
+
+    path: str
+    description: NotRequired[str | None]
+
+
+class GraphRegistryEntry(TypedDict):
+    """Normalized graph metadata used by graph consumers."""
+
+    file_path: str
+    export_name: str
+    description: NotRequired[str]
 
 
 def _module_name_for(graph_id: str) -> str:
@@ -54,6 +83,50 @@ def _module_name_for(graph_id: str) -> str:
     """
     safe_id = graph_id.replace(".", "_").replace("/", "_").replace("-", "_")
     return f"aegra_graphs.{safe_id}"
+
+
+def _copy_graph_config(config: RunnableConfig | None) -> RunnableConfig | None:
+    """Deep-copy a graph's config but keep its callback handlers shared."""
+    if not config:
+        return config
+    callbacks = config.get("callbacks")
+    if isinstance(callbacks, BaseCallbackManager):
+        handlers = [*callbacks.handlers, *callbacks.inheritable_handlers]
+    else:
+        handlers = callbacks if isinstance(callbacks, list) else [] if callbacks is None else [callbacks]
+    # Handlers like Langfuse's hold clients deepcopy cannot rebuild; pre-seeding the memo reuses them as-is.
+    return copy.deepcopy(config, memo={id(handler): handler for handler in handlers})
+
+
+def _parse_graph_config_entry(graph_id: str, graph_config: object) -> GraphRegistryEntry:
+    """Validate and normalize one graph configuration entry."""
+    description: str | None = None
+    if isinstance(graph_config, str):
+        graph_path = graph_config
+    elif isinstance(graph_config, dict):
+        graph_config_data = cast(dict[str, object], graph_config)
+        if "path" not in graph_config_data:
+            raise ValueError(f"Graph '{graph_id}' configuration is missing required 'path'")
+        graph_path = graph_config_data["path"]
+        if not isinstance(graph_path, str):
+            raise ValueError(f"Graph '{graph_id}' field 'path' must be a string")
+        raw_description = graph_config_data.get("description")
+        if raw_description is not None and not isinstance(raw_description, str):
+            raise ValueError(f"Graph '{graph_id}' field 'description' must be a string or null")
+        description = raw_description
+    else:
+        raise ValueError(f"Graph '{graph_id}' configuration must be a string or object")
+
+    if ":" not in graph_path:
+        raise ValueError(f"Invalid graph path format for '{graph_id}': {graph_path}")
+
+    file_path, export_name = graph_path.split(":", 1)
+    if not file_path or not export_name:
+        raise ValueError(f"Invalid graph path format for '{graph_id}': {graph_path}")
+    registry_entry = GraphRegistryEntry(file_path=file_path, export_name=export_name)
+    if description is not None:
+        registry_entry["description"] = description
+    return registry_entry
 
 
 class LangGraphService:
@@ -69,7 +142,7 @@ class LangGraphService:
         self.config_path = Path(config_path) if config_path else Path("aegra.json")
         self._explicit_config = config_path is not None
         self.config: dict[str, Any] | None = None
-        self._graph_registry: dict[str, Any] = {}
+        self._graph_registry: dict[str, GraphRegistryEntry] = {}
         # Cache for base graph definitions (without checkpointer/store).
         # For factory graphs, this holds the default-compiled graph (for schema extraction).
         self._base_graph_cache: dict[str, Pregel] = {}
@@ -127,7 +200,10 @@ class LangGraphService:
         """Load graph definitions from aegra.json"""
         if self.config is None:
             raise ValueError("Configuration not loaded")
-        graphs_config = self.config.get("graphs", {})
+        raw_graphs_config = self.config.get("graphs", {})
+        if not isinstance(raw_graphs_config, dict):
+            raise ValueError("Configuration field 'graphs' must be an object")
+        graphs_config = cast(dict[str, str | GraphConfigEntry], raw_graphs_config)
 
         # Detect graph_ids that collide after sanitisation (e.g. "a.b" and
         # "a_b" both map to aegra_graphs.a_b in sys.modules).
@@ -141,16 +217,8 @@ class LangGraphService:
                 )
             seen_modules[mod_name] = graph_id
 
-        for graph_id, graph_path in graphs_config.items():
-            # Parse path format: "./graphs/weather_agent.py:graph"
-            if ":" not in graph_path:
-                raise ValueError(f"Invalid graph path format: {graph_path}")
-
-            file_path, export_name = graph_path.split(":", 1)
-            self._graph_registry[graph_id] = {
-                "file_path": file_path,
-                "export_name": export_name,
-            }
+        for graph_id, graph_config in graphs_config.items():
+            self._graph_registry[graph_id] = _parse_graph_config_entry(graph_id, graph_config)
 
     async def _load_all_graph_modules(self) -> None:
         """Eagerly load all graph modules, classifying factories without calling them.
@@ -202,35 +270,56 @@ class LangGraphService:
                 logger.warning(f"Dependency path does not exist: {path_str}")
 
     async def _ensure_default_assistants(self) -> None:
-        """Create a default assistant per graph with deterministic UUID.
+        """Create default assistants and sync their configured descriptions.
 
         Uses uuid5 with a fixed namespace so that the same graph_id maps
         to the same assistant_id across restarts. Idempotent.
         """
-        from sqlalchemy import select
-
-        from aegra_api.core.orm import Assistant as AssistantORM
-        from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
-        from aegra_api.core.orm import get_session
-
         # Fixed namespace used to derive assistant IDs from graph IDs
         NS = ASSISTANT_NAMESPACE_UUID
         session_gen = get_session()
         session = await anext(session_gen)
         try:
-            for graph_id in self._graph_registry:
+            for graph_id, graph_config in self._graph_registry.items():
                 assistant_id = str(uuid5(NS, graph_id))
-                existing = await session.scalar(select(AssistantORM).where(AssistantORM.assistant_id == assistant_id))
+                description = graph_config.get("description", f"Default assistant for graph '{graph_id}'")
+                existing = await session.scalar(
+                    select(AssistantORM).where(AssistantORM.assistant_id == assistant_id).with_for_update()
+                )
                 if existing:
+                    if existing.user_id == SYSTEM_USER_ID and existing.description != description:
+                        max_version = await session.scalar(
+                            select(func.max(AssistantVersionORM.version)).where(
+                                AssistantVersionORM.assistant_id == assistant_id
+                            )
+                        )
+                        new_version = max(existing.version, max_version or 0) + 1
+                        now = datetime.now(UTC)
+                        session.add(
+                            AssistantVersionORM(
+                                assistant_id=assistant_id,
+                                version=new_version,
+                                name=existing.name,
+                                description=description,
+                                graph_id=existing.graph_id,
+                                config=existing.config,
+                                context=existing.context,
+                                metadata_dict=existing.metadata_dict,
+                                created_at=now,
+                            )
+                        )
+                        existing.description = description
+                        existing.version = new_version
+                        existing.updated_at = now
                     continue
                 session.add(
                     AssistantORM(
                         assistant_id=assistant_id,
                         name=graph_id,
-                        description=f"Default assistant for graph '{graph_id}'",
+                        description=description,
                         graph_id=graph_id,
                         config={},
-                        user_id="system",
+                        user_id=SYSTEM_USER_ID,
                         metadata_dict={"created_by": "system"},
                     )
                 )
@@ -239,7 +328,7 @@ class LangGraphService:
                         assistant_id=assistant_id,
                         version=1,
                         name=graph_id,
-                        description=f"Default assistant for graph '{graph_id}'",
+                        description=description,
                         graph_id=graph_id,
                         metadata_dict={"created_by": "system"},
                     )
@@ -415,7 +504,7 @@ class LangGraphService:
                     update={
                         "checkpointer": checkpointer,
                         "store": store,
-                        "config": copy.deepcopy(base_graph.config),
+                        "config": _copy_graph_config(base_graph.config),
                     }
                 )
             except Exception as exc:
@@ -479,7 +568,7 @@ class LangGraphService:
 
         return await self._get_base_graph(graph_id)
 
-    async def _load_graph_from_file(self, graph_id: str, graph_info: dict[str, str]) -> Pregel | StateGraph | None:
+    async def _load_graph_from_file(self, graph_id: str, graph_info: GraphRegistryEntry) -> Pregel | StateGraph | None:
         """Load graph from filesystem.
 
         Paths are resolved relative to the config file's directory.
@@ -554,7 +643,7 @@ class LangGraphService:
                 # base graph is needed later for schema extraction, _get_base_graph
                 # will call _call_factory_with_defaults lazily.
                 self._graph_factories[graph_id] = graph
-                return
+                return None
 
         return graph
 
@@ -658,44 +747,35 @@ def get_langgraph_service() -> LangGraphService:
     return _langgraph_service
 
 
-def inject_user_context(user: Any | None, base_config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Inject user context into LangGraph configuration for user isolation.
+def inject_user_context(user: User | BaseUser | None, base_config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Set the caller's `langgraph_auth_*` keys, and `user_id`/`user_display_name` unless already set.
 
-    Passes ALL user fields (including custom auth handler fields like
-    subscription_tier, team_id, etc.) to the graph config under
-    'langgraph_auth_user'.
-
-    Args:
-        user: User object with identity and optional extra fields
-        base_config: Base configuration to extend
-
-    Returns:
-        Configuration dict with user context injected
+    Whether a client may set the shorthand keys is decided before this, in `sanitize_client_config`.
     """
     config: dict[str, Any] = (base_config or {}).copy()
-    config["configurable"] = config.get("configurable", {})
-
-    # All user-related data injection (only if user exists)
+    configurable = {k: v for k, v in config.get("configurable", {}).items() if k not in AUTH_USER_CONFIG_KEYS}
     if user:
-        # Basic user identity for multi-tenant scoping
-        config["configurable"].setdefault("user_id", user.identity)
-        config["configurable"].setdefault("user_display_name", getattr(user, "display_name", None) or user.identity)
-
-        config["configurable"]["langgraph_auth_user"] = user
-
+        configurable.update(
+            langgraph_auth_user=user,
+            langgraph_auth_user_id=user.identity,
+            langgraph_auth_permissions=getattr(user, "permissions", None) or [],
+        )
+        configurable.setdefault("user_id", user.identity)
+        configurable.setdefault("user_display_name", getattr(user, "display_name", None) or user.identity)
+    config["configurable"] = configurable
     return config
 
 
-def create_thread_config(
-    thread_id: str, user: User | BaseUser | None, *, additional_config: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    """Create LangGraph configuration for a specific thread with user context"""
-    base_config = {"configurable": {"thread_id": thread_id}}
+def _server_owned_config_keys() -> frozenset[str]:
+    if auth_module_configured():
+        return SERVER_OWNED_CONFIG_KEYS | USER_SHORTHAND_KEYS
+    return SERVER_OWNED_CONFIG_KEYS
 
-    if additional_config:
-        base_config.update(additional_config)
 
-    return inject_user_context(user, base_config)
+def create_thread_config(thread_id: str, user: User | BaseUser | None) -> dict[str, Any]:
+    config = inject_user_context(user, {})
+    config["configurable"]["thread_id"] = thread_id
+    return config
 
 
 def create_run_config(
@@ -703,49 +783,24 @@ def create_run_config(
     thread_id: str,
     user: User | BaseUser | None,
     *,
+    assistant_id: str | None,
+    graph_id: str,
     additional_config: dict[str, Any] | None = None,
     checkpoint: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Create LangGraph configuration for a specific run with full context.
+    """Create the LangGraph config for a run: the client config, then server-owned keys over it."""
+    client_config = sanitize_client_config(additional_config, server_owned=_server_owned_config_keys())
+    cfg = inject_user_context(user, client_config)
+    cfg["configurable"].update(checkpoint_coordinates(checkpoint))
+    cfg["configurable"].update(thread_id=thread_id, run_id=run_id, assistant_id=assistant_id, graph_id=graph_id)
+    # astream_events names its root run after the root run_id.
+    cfg["run_id"] = run_id
 
-    Additive for client keys, except thread_id/run_id which are forced: a
-    body-supplied configurable.thread_id would redirect execution to another
-    user's thread (the checkpointer keys on thread_id alone).
-    """
-    from copy import deepcopy
-
-    cfg: dict = deepcopy(additional_config) if additional_config else {}
-    cfg.setdefault("configurable", {})
-
-    # Server-authoritative — overwrite, never honor a client override.
-    cfg["configurable"]["thread_id"] = thread_id
-    cfg["configurable"]["run_id"] = run_id
-
-    # Ensure the root run ID is set to match so that astream_events recognizes it
-    cfg.setdefault("run_id", run_id)
-
-    # Add observability callbacks from various potential sources
     tracing_callbacks = get_tracing_callbacks()
     if tracing_callbacks:
-        existing_callbacks = cfg.get("callbacks", [])
-        if not isinstance(existing_callbacks, list):
-            # If we want to be more robust, we can log a warning here
-            existing_callbacks = []
+        cfg["callbacks"] = tracing_callbacks
 
-        # Combine existing callbacks with new tracing callbacks to be non-destructive
-        cfg["callbacks"] = existing_callbacks + tracing_callbacks
-
-    # Add metadata from all observability providers (independent of callbacks)
     cfg.setdefault("metadata", {})
     user_identity = user.identity if user else None
-    observability_metadata = get_tracing_metadata(run_id, thread_id, user_identity)
-    cfg["metadata"].update(observability_metadata)
-
-    # Apply checkpoint parameters if provided. Strip pinned identity keys so a
-    # client checkpoint can't redirect execution to another user's thread.
-    if checkpoint and isinstance(checkpoint, dict):
-        safe = strip_pinned_config_keys(checkpoint)
-        cfg["configurable"].update({k: v for k, v in safe.items() if v is not None})
-
-    # Finally inject user context via existing helper
-    return inject_user_context(user, cfg)
+    cfg["metadata"].update(get_tracing_metadata(run_id, thread_id, user_identity))
+    return cfg

@@ -1,10 +1,14 @@
 """Unit tests for lease_reaper service."""
 
+from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from redis import RedisError
 
+from aegra_api.models.auth import User
+from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.lease_reaper import LeaseReaper
 
@@ -61,8 +65,8 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 0}),
-            ("run-2", "thread-2", "user-2", {"_retry_count": 1}),
+            ("run-1", "thread-1", "user-1", {"_retry_count": 0}, "assistant-1", None),
+            ("run-2", "thread-2", "user-2", {"_retry_count": 1}, "assistant-1", None),
         ]
         updated_run_1 = MagicMock()
         updated_run_1.scalar_one_or_none.return_value = "run-1"
@@ -112,7 +116,7 @@ class TestRecoverCrashedRuns:
         session = AsyncMock()
         locked = MagicMock()
         locked.fetchall.return_value = [
-            ("run-1", "thread-1", "user-1", {"_retry_count": 1}),
+            ("run-1", "thread-1", "user-1", {"_retry_count": 1}, "assistant-1", None),
         ]
         unchanged = MagicMock()
         unchanged.scalar_one_or_none.return_value = None
@@ -202,6 +206,37 @@ class TestReenqueue:
         assert pushed == []
 
 
+class TestMissingFromQueue:
+    @pytest.mark.asyncio
+    async def test_returns_only_runs_absent_from_the_queue(self) -> None:
+        mock_client = AsyncMock()
+        mock_client.lrange = AsyncMock(return_value=["run-1", "run-9"])
+
+        with (
+            patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
+            patch("aegra_api.services.lease_reaper.settings") as mock_settings,
+        ):
+            mock_settings.worker.WORKER_QUEUE_KEY = "aegra:jobs"
+            mock_rm.get_client.return_value = mock_client
+
+            missing = await LeaseReaper._missing_from_queue(["run-1", "run-2"])
+
+        mock_client.lrange.assert_awaited_once_with("aegra:jobs", 0, -1)
+        assert missing == ["run-2"]
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_when_redis_unavailable(self) -> None:
+        mock_client = AsyncMock()
+        mock_client.lrange = AsyncMock(side_effect=RedisError("connection reset"))
+
+        with patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = mock_client
+
+            missing = await LeaseReaper._missing_from_queue(["run-1"])
+
+        assert missing == []
+
+
 class TestReap:
     @pytest.mark.asyncio
     async def test_crashed_runs_are_classified_before_becoming_claimable(self) -> None:
@@ -228,6 +263,7 @@ class TestReap:
 
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], ["run-3"])),
+            patch.object(LeaseReaper, "_missing_from_queue", new_callable=AsyncMock, return_value=["run-3"]),
             patch.object(LeaseReaper, "_recover_crashed_runs", new_callable=AsyncMock) as mock_recover,
             patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-3"]) as mock_reenqueue,
         ):
@@ -282,6 +318,7 @@ class TestReapMetrics:
             patch.object(
                 LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], ["run-3", "run-4"])
             ),
+            patch.object(LeaseReaper, "_missing_from_queue", new_callable=AsyncMock, return_value=["run-3", "run-4"]),
             patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=["run-3", "run-4"]),
         ):
             await reaper._reap()
@@ -324,6 +361,7 @@ class TestReapMetrics:
 
         with (
             patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], ["run-3"])),
+            patch.object(LeaseReaper, "_missing_from_queue", new_callable=AsyncMock, return_value=["run-3"]),
             patch.object(LeaseReaper, "_reenqueue", new_callable=AsyncMock, return_value=[]),
         ):
             await reaper._reap()
@@ -363,6 +401,54 @@ class TestReapMetrics:
         assert _recovered_count("crashed_exhausted") == before
 
 
+class _FakeQueue:
+    """The job queue as a list: RPUSH appends, LRANGE reads, and nothing drains it."""
+
+    def __init__(self, entries: list[str] | None = None) -> None:
+        self.entries: list[str] = list(entries or [])
+
+    async def rpush(self, _key: str, value: str) -> int:
+        self.entries.append(value)
+        return len(self.entries)
+
+    async def lrange(self, _key: str, start: int, end: int) -> list[str]:
+        assert (start, end) == (0, -1)
+        return list(self.entries)
+
+
+async def _sweep(queue: _FakeQueue, stuck: list[str], *, sweeps: int, replicas: int = 1) -> None:
+    """Run the real stuck-pending path while every worker stays busy, so the same runs stay stuck."""
+    reapers = [LeaseReaper() for _ in range(replicas)]
+    with (
+        patch.object(LeaseReaper, "_find_recoverable", new_callable=AsyncMock, return_value=([], stuck)),
+        patch("aegra_api.services.lease_reaper.redis_manager") as mock_rm,
+    ):
+        mock_rm.get_client.return_value = queue
+        for _ in range(sweeps):
+            for reaper in reapers:
+                await reaper._reap()
+
+
+class TestStuckPendingBacklog:
+    @pytest.mark.asyncio
+    async def test_run_lost_from_queue_is_pushed_once_across_sweeps(self) -> None:
+        queue = _FakeQueue()
+
+        await _sweep(queue, ["run-1"], sweeps=100)
+
+        assert queue.entries == ["run-1"]
+
+    @pytest.mark.asyncio
+    async def test_queued_backlog_is_not_pushed_again(self) -> None:
+        backlog = [f"run-{i}" for i in range(60)]
+        queue = _FakeQueue(backlog)
+
+        # 15 minutes of 15-second sweeps on two replicas
+        await _sweep(queue, backlog, sweeps=60, replicas=2)
+
+        assert queue.entries == backlog
+
+
 class TestStartStop:
     @pytest.mark.asyncio
     async def test_start_creates_background_task(self) -> None:
@@ -400,3 +486,79 @@ class TestStartStop:
         # Should not raise
         await reaper.stop()
         assert reaper._task is None
+
+
+_CREATED_AT = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+
+
+def _params_with_webhook(retry_count: int, webhook: str | None = "https://hooks.example.com/runs") -> dict[str, Any]:
+    job = RunJob(
+        identity=RunIdentity(run_id="unused", thread_id="unused", graph_id="graph-1"),
+        user=User(identity="user-1"),
+        execution=RunExecution(input_data={"msg": "hi"}),
+        behavior=RunBehavior(webhook=webhook),
+    )
+    return {**job.to_execution_params(), "_retry_count": retry_count}
+
+
+class TestRecoverCrashedRunsWebhook:
+    """Runs the reaper gives up on still report through their webhook: no worker is left to do it."""
+
+    @staticmethod
+    async def _recover(rows: list[tuple[Any, ...]]) -> MagicMock:
+        session = AsyncMock()
+        locked = MagicMock()
+        locked.fetchall.return_value = rows
+        updated = [MagicMock(**{"scalar_one_or_none.return_value": row[0]}) for row in rows]
+        session.execute = AsyncMock(side_effect=[locked, *updated])
+        session.commit = AsyncMock()
+
+        with (
+            patch("aegra_api.services.lease_reaper._get_session_maker", return_value=_make_session_maker(session)),
+            patch("aegra_api.services.lease_reaper.settings") as mock_settings,
+            patch("aegra_api.services.lease_reaper.set_thread_status_if_no_active_runs", new_callable=AsyncMock),
+            patch("aegra_api.services.lease_reaper.report_run") as mock_report,
+        ):
+            mock_settings.worker.BG_JOB_MAX_RETRIES = 1
+            await LeaseReaper._recover_crashed_runs([row[0] for row in rows])
+        return mock_report
+
+    async def test_exhausted_run_reports_an_error(self) -> None:
+        mock_report = await self._recover(
+            [("run-1", "thread-1", "user-1", _params_with_webhook(retry_count=1), "assistant-1", _CREATED_AT)]
+        )
+
+        mock_report.assert_called_once()
+        job, outcome = mock_report.call_args.args
+        assert mock_report.call_args.kwargs == {"run_id": "run-1"}
+        assert job.identity.run_id == "run-1"
+        assert job.identity.thread_id == "thread-1"
+        assert job.identity.assistant_id == "assistant-1"
+        assert job.identity.created_at == _CREATED_AT
+        assert job.behavior.webhook == "https://hooks.example.com/runs"
+        assert outcome.status == "error"
+        assert outcome.error == {
+            "error": "Error",
+            "message": "Max retries exceeded after repeated worker failures",
+        }
+
+    async def test_retried_run_is_not_reported(self) -> None:
+        mock_report = await self._recover(
+            [("run-1", "thread-1", "user-1", _params_with_webhook(retry_count=0), "assistant-1", _CREATED_AT)]
+        )
+
+        mock_report.assert_not_called()
+
+    async def test_exhausted_run_without_webhook_is_not_reported(self) -> None:
+        mock_report = await self._recover(
+            [("run-1", "thread-1", "user-1", _params_with_webhook(retry_count=1, webhook=None), "a-1", _CREATED_AT)]
+        )
+
+        mock_report.assert_not_called()
+
+    async def test_unreadable_params_skip_the_webhook_without_failing_recovery(self) -> None:
+        params = {"behavior": {"webhook": "https://hooks.example.com/runs"}, "_retry_count": 1}
+
+        mock_report = await self._recover([("run-1", "thread-1", "user-1", params, "assistant-1", _CREATED_AT)])
+
+        mock_report.assert_not_called()

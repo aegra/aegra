@@ -1,25 +1,30 @@
 """Integration tests for threads CRUD operations"""
 
+import secrets
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from uuid import uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from langgraph.types import StateSnapshot
 from psycopg import Error as PsycopgError
+from sqlalchemy import Select, Update
 from sqlalchemy.dialects import postgresql
 
 from aegra_api.api import threads as threads_module
 from aegra_api.core.orm import get_session as core_get_session
+from aegra_api.settings import settings
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import (
     DummyScalarResult,
     DummySessionBase,
+    apply_thread_metadata_merge,
     override_get_session_dep,
 )
-from tests.fixtures.session_fixtures import BasicSession, override_session_dependency
+from tests.fixtures.session_fixtures import BasicSession, ThreadSession, override_session_dependency
 from tests.fixtures.test_helpers import DummyRun, DummyThread
 
 
@@ -199,6 +204,33 @@ class TestCreateThread:
         assert resp.status_code == 200
         data = resp.json()
         assert data["thread_id"] == custom_id
+
+    def test_create_thread_rejects_oversized_random_id(self, client: TestClient) -> None:
+        """Oversized ids 422 at validation; they must not reach Postgres btree."""
+        resp = client.post("/threads", json={"thread_id": secrets.token_hex(2500)})
+        assert resp.status_code == 422
+        assert "thread_id" in resp.text
+
+    def test_create_thread_rejects_empty_id(self, client: TestClient) -> None:
+        resp = client.post("/threads", json={"thread_id": ""})
+        assert resp.status_code == 422
+        assert "thread_id" in resp.text
+
+    def test_create_thread_rejects_blank_id(self, client: TestClient) -> None:
+        resp = client.post("/threads", json={"thread_id": "   "})
+        assert resp.status_code == 422
+        assert "thread_id" in resp.text
+
+    def test_create_thread_accepts_uuid(self, client: TestClient) -> None:
+        thread_id = str(uuid4())
+        resp = client.post("/threads", json={"thread_id": thread_id})
+        assert resp.status_code == 200
+        assert resp.json()["thread_id"] == thread_id
+
+    def test_create_thread_omitted_id_still_200(self, client: TestClient) -> None:
+        resp = client.post("/threads", json={})
+        assert resp.status_code == 200
+        assert resp.json()["thread_id"]
 
     def test_create_thread_if_exists_do_nothing(self):
         """Test ifExists='do_nothing' returns existing thread"""
@@ -539,6 +571,14 @@ class TestSearchThreads:
         assert isinstance(data, list)
         assert len(data) == 3
 
+    @pytest.mark.parametrize("field", ["config", "context", "user_id"])
+    def test_search_rejects_select_fields_aegra_does_not_return(self, client: TestClient, field: str) -> None:
+        resp = client.post("/threads/search", json={"select": ["thread_id", field]})
+
+        assert resp.status_code == 422
+        [error] = resp.json()["detail"]
+        assert error["loc"] == ["body", "select", 1]
+
     def test_search_threads_with_status(self, client):
         """Test searching with status filter"""
         resp = client.post("/threads/search", json={"status": "idle"})
@@ -638,11 +678,92 @@ class TestSearchThreads:
         assert resp.status_code == 200
         assert isinstance(resp.json(), list)
 
+    def test_search_accepts_limit_500(self, client: TestClient) -> None:
+        """LangGraph SDK clients page with limit=500; must not 422."""
+        resp = client.post("/threads/search", json={"limit": 500})
+        assert resp.status_code == 200
+        assert isinstance(resp.json(), list)
+
+    def test_search_accepts_limit_at_cap(self, client: TestClient) -> None:
+        resp = client.post("/threads/search", json={"limit": settings.app.MAX_SEARCH_LIMIT})
+        assert resp.status_code == 200
+        assert isinstance(resp.json(), list)
+
+    def test_search_accepts_null_limit(self, client: TestClient) -> None:
+        resp = client.post("/threads/search", json={"limit": None})
+        assert resp.status_code == 200
+        assert isinstance(resp.json(), list)
+
+    def test_search_omitted_limit_honors_cap_below_default(
+        self: "TestSearchThreads", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings.app, "MAX_SEARCH_LIMIT", 10)
+        captured: list[int | None] = []
+        app = create_test_app(include_runs=False, include_threads=True)
+        threads = [_thread_row("thread-1")]
+
+        class Session(ThreadSession):
+            async def scalars(self: "Session", stmt: Any = None) -> Any:
+                if stmt is not None and hasattr(stmt, "_limit"):
+                    captured.append(stmt._limit)
+                return await super().scalars(stmt)
+
+        override_session_dependency(app, Session, threads=threads)
+        client = make_client(app)
+        resp = client.post("/threads/search", json={})
+        assert resp.status_code == 200
+        assert captured == [10]
+
+    def test_search_null_limit_honors_cap_below_default(
+        self: "TestSearchThreads", monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(settings.app, "MAX_SEARCH_LIMIT", 10)
+        captured: list[int | None] = []
+        app = create_test_app(include_runs=False, include_threads=True)
+        threads = [_thread_row("thread-1")]
+
+        class Session(ThreadSession):
+            async def scalars(self: "Session", stmt: Any = None) -> Any:
+                if stmt is not None and hasattr(stmt, "_limit"):
+                    captured.append(stmt._limit)
+                return await super().scalars(stmt)
+
+        override_session_dependency(app, Session, threads=threads)
+        client = make_client(app)
+        resp = client.post("/threads/search", json={"limit": None})
+        assert resp.status_code == 200
+        assert captured == [10]
+
+    def test_search_returns_422_when_limit_exceeds_cap(self, client: TestClient) -> None:
+        """limit above MAX_SEARCH_LIMIT is rejected at the request model."""
+        cap = settings.app.MAX_SEARCH_LIMIT
+        resp = client.post("/threads/search", json={"limit": cap + 1})
+        assert resp.status_code == 422
+        detail = resp.json()["detail"]
+        assert any(
+            error.get("loc") == ["body", "limit"]
+            and error.get("type") == "less_than_equal"
+            and error.get("ctx", {}).get("le") == cap
+            for error in detail
+        )
+
+    @pytest.mark.parametrize("limit", [0, -1])
+    def test_search_returns_422_when_limit_is_zero_or_negative(self, client: TestClient, limit: int) -> None:
+        resp = client.post("/threads/search", json={"limit": limit})
+        assert resp.status_code == 422
+        assert "limit" in resp.text
+
+    @pytest.mark.parametrize("limit", ["abc", [], {}, 20.5])
+    def test_search_returns_422_when_limit_is_not_an_integer(self, client: TestClient, limit: object) -> None:
+        resp = client.post("/threads/search", json={"limit": limit})
+        assert resp.status_code == 422
+        assert "limit" in resp.text
+
 
 class TestThreadGetState:
     """Test GET /threads/{thread_id}/state endpoint"""
 
-    def test_get_latest_state_thread_not_found(self):
+    def test_get_latest_state_thread_not_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Thread lookup should 404 when record is missing."""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -651,13 +772,14 @@ class TestThreadGetState:
                 return None
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.get("/threads/missing/state")
         assert resp.status_code == 404
         assert "not found" in resp.json()["detail"].lower()
 
-    def test_get_latest_state_no_graph_id(self):
+    def test_get_latest_state_no_graph_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Threads without graph metadata should return empty state."""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -668,6 +790,7 @@ class TestThreadGetState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.get("/threads/test-123/state")
@@ -677,7 +800,7 @@ class TestThreadGetState:
         assert "checkpoint" in state
         assert state["checkpoint"]["checkpoint_id"] is None
 
-    def test_get_latest_state_success(self):
+    def test_get_latest_state_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test getting latest state successfully."""
         app = create_test_app(include_runs=False, include_threads=True)
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
@@ -687,6 +810,7 @@ class TestThreadGetState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         # Mock langgraph service and agent
@@ -718,7 +842,7 @@ class TestThreadGetState:
 class TestThreadUpdateState:
     """Test POST /threads/{thread_id}/state endpoint"""
 
-    def test_update_state_as_get(self):
+    def test_update_state_as_get(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test POST without values behaves like GET."""
         app = create_test_app(include_runs=False, include_threads=True)
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
@@ -728,6 +852,7 @@ class TestThreadUpdateState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -754,7 +879,7 @@ class TestThreadUpdateState:
             state = resp.json()
             assert state["values"]["key"] == "val"
 
-    def test_update_state_success(self):
+    def test_update_state_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test updating state successfully."""
         app = create_test_app(include_runs=False, include_threads=True)
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
@@ -764,6 +889,7 @@ class TestThreadUpdateState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -790,7 +916,7 @@ class TestThreadUpdateState:
             call_args = mock_agent.aupdate_state.call_args
             assert call_args[0][1] == {"foo": "bar"}  # values
 
-    def test_update_state_no_graph(self):
+    def test_update_state_no_graph(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test updating state when thread has no graph."""
         app = create_test_app(include_runs=False, include_threads=True)
         thread = _thread_row("test-123", metadata={})  # No graph_id
@@ -800,6 +926,7 @@ class TestThreadUpdateState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.post(
@@ -809,7 +936,7 @@ class TestThreadUpdateState:
         assert resp.status_code == 400
         assert "no associated graph" in resp.json()["detail"]
 
-    def test_update_state_copy_checkpoint_with_as_node(self):
+    def test_update_state_copy_checkpoint_with_as_node(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """values=None + as_node must create a copy checkpoint via aupdate_state.
 
         Regression test: LangGraph Studio posts {"values": null,
@@ -827,6 +954,7 @@ class TestThreadUpdateState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -858,7 +986,7 @@ class TestThreadUpdateState:
             assert cfg["configurable"]["checkpoint_id"] == "original-cp"
             assert mock_agent.aupdate_state.call_args[1]["as_node"] == "__copy__"
 
-    def test_update_state_body_checkpoint_id_routes_to_update_path(self):
+    def test_update_state_body_checkpoint_id_routes_to_update_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Body-only checkpoint_id must flow to aupdate_state, not the GET shim
         which reads query params and would silently drop the body field."""
         app = create_test_app(include_runs=False, include_threads=True)
@@ -869,6 +997,7 @@ class TestThreadUpdateState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -890,7 +1019,7 @@ class TestThreadUpdateState:
             assert values is None
             assert cfg["configurable"]["checkpoint_id"] == "body-cp"
 
-    def test_update_state_body_checkpoint_dict_routes_to_update_path(self):
+    def test_update_state_body_checkpoint_dict_routes_to_update_path(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Mirror of the checkpoint_id case for the `checkpoint` dict variant
         so neither half of the gate condition can regress silently."""
         app = create_test_app(include_runs=False, include_threads=True)
@@ -901,6 +1030,7 @@ class TestThreadUpdateState:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -926,11 +1056,46 @@ class TestThreadUpdateState:
             assert values is None
             assert cfg["configurable"]["checkpoint_id"] == "body-cp"
 
+    def test_update_state_checkpoint_cannot_replace_server_owned_keys(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt):
+                return thread
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
+        client = make_client(app)
+
+        mock_agent = AsyncMock()
+        mock_agent.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        mock_agent.with_config = Mock(return_value=mock_agent)
+        spoofed = {
+            "checkpoint_id": "body-cp",
+            "thread_id": "victim-thread",
+            "user_id": "victim",
+            "langgraph_auth_user": {"identity": "victim", "permissions": ["admin"]},
+            "tenant_id": "victim",
+        }
+
+        with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
+            mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=mock_agent)
+            resp = client.post("/threads/test-123/state", json={"values": {"a": 1}, "checkpoint": spoofed})
+
+        assert resp.status_code == 200, resp.text
+        configurable = mock_agent.aupdate_state.call_args[0][0]["configurable"]
+        assert configurable["thread_id"] == "test-123"
+        assert configurable["checkpoint_id"] == "body-cp"
+        assert configurable["user_id"] == "test-user"
+        assert configurable["langgraph_auth_user"].identity == "test-user"
+        assert "tenant_id" not in configurable
+
 
 class TestThreadStateCheckpoint:
     """Test GET /threads/{thread_id}/state/{checkpoint_id} endpoint"""
 
-    def test_get_state_thread_not_found(self):
+    def test_get_state_thread_not_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test getting state when thread doesn't exist"""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -939,12 +1104,13 @@ class TestThreadStateCheckpoint:
                 return None
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.get("/threads/nonexistent/state/checkpoint-1")
         assert resp.status_code == 404
 
-    def test_get_state_no_graph_id(self):
+    def test_get_state_no_graph_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test getting state when thread has no associated graph"""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -955,13 +1121,14 @@ class TestThreadStateCheckpoint:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.get("/threads/test-123/state/checkpoint-1")
         assert resp.status_code == 404
         assert "no associated graph" in resp.json()["detail"]
 
-    def test_get_state_with_subgraphs_param(self):
+    def test_get_state_with_subgraphs_param(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test getting state with subgraphs query parameter"""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -972,13 +1139,14 @@ class TestThreadStateCheckpoint:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         # Should fail because no graph_id, but tests that param is accepted
         resp = client.get("/threads/test-123/state/checkpoint-1?subgraphs=true")
         assert resp.status_code == 404
 
-    def test_get_state_at_checkpoint_success(self):
+    def test_get_state_at_checkpoint_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test getting state at specific checkpoint."""
         app = create_test_app(include_runs=False, include_threads=True)
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
@@ -988,6 +1156,7 @@ class TestThreadStateCheckpoint:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -1018,7 +1187,7 @@ class TestThreadStateCheckpoint:
 class TestThreadStateCheckpointPost:
     """Test POST /threads/{thread_id}/state/checkpoint endpoint"""
 
-    def test_post_checkpoint_thread_not_found(self):
+    def test_post_checkpoint_thread_not_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test POST checkpoint when thread doesn't exist"""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -1027,6 +1196,7 @@ class TestThreadStateCheckpointPost:
                 return None
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.post(
@@ -1035,7 +1205,7 @@ class TestThreadStateCheckpointPost:
         )
         assert resp.status_code == 404
 
-    def test_post_checkpoint_no_graph_id(self):
+    def test_post_checkpoint_no_graph_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test POST checkpoint when thread has no graph"""
         app = create_test_app(include_runs=False, include_threads=True)
 
@@ -1046,6 +1216,7 @@ class TestThreadStateCheckpointPost:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         resp = client.post(
@@ -1054,7 +1225,7 @@ class TestThreadStateCheckpointPost:
         )
         assert resp.status_code == 404
 
-    def test_post_checkpoint_success(self):
+    def test_post_checkpoint_success(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test POST checkpoint success."""
         app = create_test_app(include_runs=False, include_threads=True)
         thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
@@ -1064,6 +1235,7 @@ class TestThreadStateCheckpointPost:
                 return thread
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
         client = make_client(app)
 
         mock_agent = AsyncMock()
@@ -1112,11 +1284,15 @@ class TestUpdateThread:
             async def scalar(self, _stmt):
                 return thread
 
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
+                # The merge happens in the database; stand in for it.
+                apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
+
             async def commit(self):
                 pass
 
             async def refresh(self, obj):
-                # In a real DB, refresh updates the object; here we just simulate it
                 pass
 
         app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
@@ -1148,6 +1324,10 @@ class TestUpdateThread:
         class Session(DummySessionBase):
             async def scalar(self, _stmt):
                 return thread
+
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
+                apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass
@@ -1181,6 +1361,30 @@ class TestUpdateThread:
         assert resp.status_code == 404
         assert "not found" in resp.json()["detail"]
 
+    def test_update_thread_returns_404_when_filtered_update_matches_no_row(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("thread-update-filter", metadata={"locked": False})
+        auth_filter = {"locked": False}
+        monkeypatch.setattr(threads_module, "handle_event", AsyncMock(return_value=auth_filter))
+
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Select[Any]) -> DummyThread:
+                assert auth_filter in stmt.compile(dialect=postgresql.dialect()).params.values()
+                return thread
+
+            async def execute(self, stmt: Update) -> Mock:
+                assert auth_filter in stmt.compile(dialect=postgresql.dialect()).params.values()
+                return Mock(scalar_one_or_none=Mock(return_value=None))
+
+            async def commit(self) -> None:
+                pytest.fail("A PATCH that matched no row must not commit")
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        response = make_client(app).patch("/threads/thread-update-filter", json={"metadata": {"title": "updated"}})
+        assert response.status_code == 404, response.text
+
     def test_update_thread_empty_body(self):
         """Test patch with empty body (should just update timestamp, not crash)"""
         app = create_test_app(include_runs=False, include_threads=True)
@@ -1189,6 +1393,10 @@ class TestUpdateThread:
         class Session(DummySessionBase):
             async def scalar(self, _stmt):
                 return thread
+
+            async def execute(self, stmt: Update, *args: Any, **kwargs: Any) -> Mock:
+                apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
 
             async def commit(self):
                 pass
@@ -1206,3 +1414,445 @@ class TestUpdateThread:
         data = resp.json()
         # Data should not have changed
         assert data["metadata"]["initial"] is True
+
+
+_CACHED_VALUES = {"messages": [{"type": "ai", "content": "done"}]}
+_CACHED_INTERRUPTS = {"task-1": [{"value": "approve?", "id": "int-1"}]}
+
+
+def _cached_thread_row(thread_id: str = "cached-thread") -> Any:
+    thread = _thread_row(thread_id, metadata={"graph_id": "test-graph"})
+    thread.values_json = _CACHED_VALUES
+    thread.interrupts_json = _CACHED_INTERRUPTS
+    return thread
+
+
+class TestThreadValuesInResponses:
+    """Thread responses carry the cached values and task-keyed interrupts."""
+
+    @staticmethod
+    def _client(thread: Any) -> TestClient:
+        app = create_test_app(include_runs=False, include_threads=True)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return thread
+
+            async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+                return DummyScalarResult([thread])
+
+            async def execute(self, stmt: Any, *args: Any, **kwargs: Any) -> Mock:
+                apply_thread_metadata_merge(stmt, thread)
+                return Mock(scalar_one_or_none=Mock(return_value=thread.thread_id))
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        return make_client(app)
+
+    def test_get_returns_cached_values_and_interrupts(self) -> None:
+        resp = self._client(_cached_thread_row()).get("/threads/cached-thread")
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] == _CACHED_VALUES
+        assert resp.json()["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_search_returns_cached_values_and_interrupts(self) -> None:
+        resp = self._client(_cached_thread_row()).post("/threads/search", json={})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["values"] == _CACHED_VALUES
+        assert thread["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_patch_returns_cached_values_and_interrupts(self) -> None:
+        resp = self._client(_cached_thread_row()).patch("/threads/cached-thread", json={"metadata": {"k": "v"}})
+
+        assert resp.status_code == 200
+        assert resp.json()["metadata"]["k"] == "v"
+        assert resp.json()["values"] == _CACHED_VALUES
+        assert resp.json()["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_create_do_nothing_returns_the_existing_threads_cached_values(self) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        client = make_client(_conflicting_app(app, _cached_thread_row()))
+
+        resp = client.post("/threads", json={"thread_id": "cached-thread", "if_exists": "do_nothing"})
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] == _CACHED_VALUES
+        assert resp.json()["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_thread_without_a_cache_has_null_values_and_no_interrupts(self) -> None:
+        resp = self._client(_thread_row("fresh-thread")).get("/threads/fresh-thread")
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] is None
+        assert resp.json()["interrupts"] == {}
+
+    def test_new_thread_has_null_values_and_no_interrupts(self) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        override_session_dependency(app, BasicSession)
+
+        resp = make_client(app).post("/threads", json={})
+
+        assert resp.status_code == 200
+        assert resp.json()["values"] is None
+        assert resp.json()["interrupts"] == {}
+
+    def test_unpaginated_list_leaves_the_cache_out_and_unloaded(self) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        statements: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+                statements.append(stmt)
+                return DummyScalarResult([_thread_row("thread-1")])
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+
+        resp = make_client(app).get("/threads")
+
+        assert resp.status_code == 200
+        [thread] = resp.json()["threads"]
+        assert "values" not in thread
+        assert "interrupts" not in thread
+        sql = str(statements[0].compile(dialect=postgresql.dialect()))
+        assert "values_json" not in sql
+        assert "interrupts_json" not in sql
+
+
+class TestUpdateStateRefreshesThreadValues:
+    """POST /threads/{id}/state re-caches the thread's latest state after writing a checkpoint."""
+
+    @staticmethod
+    def _post(monkeypatch: pytest.MonkeyPatch, snapshot: Any) -> tuple[Any, AsyncMock, AsyncMock]:
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return thread
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
+        store = AsyncMock()
+        monkeypatch.setattr(threads_module, "store_thread_values", store)
+
+        graph = AsyncMock()
+        graph.aget_state.return_value = snapshot
+        bound = AsyncMock()
+        bound.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        graph.with_config = Mock(return_value=bound)
+
+        with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
+            mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=graph)
+            resp = make_client(app).post(
+                "/threads/test-123/state", json={"values": {"foo": "bar"}, "checkpoint_id": "old-cp"}
+            )
+        return resp, graph, store
+
+    def test_caches_the_latest_checkpoint_read_without_the_request_checkpoint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        snapshot = StateSnapshot(
+            values={"foo": "bar"},
+            next=(),
+            config={"configurable": {"thread_id": "test-123", "checkpoint_ns": "", "checkpoint_id": "new-cp"}},
+            metadata={},
+            created_at=None,
+            parent_config=None,
+            tasks=(),
+            interrupts=(),
+        )
+
+        resp, graph, store = self._post(monkeypatch, snapshot)
+
+        assert resp.status_code == 200
+        read_config = graph.aget_state.await_args.args[0]
+        assert "checkpoint_id" not in read_config["configurable"]
+        thread_id, thread_values = store.await_args.args
+        assert thread_id == "test-123"
+        assert (thread_values.values, thread_values.checkpoint_id) == ({"foo": "bar"}, "new-cp")
+        assert store.await_args.kwargs == {"user_id": "test-user"}
+
+    def test_unreadable_state_keeps_the_cache_and_the_update(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        resp, _graph, store = self._post(monkeypatch, None)
+
+        assert resp.status_code == 200
+        assert resp.json()["checkpoint"]["checkpoint_id"] == "new-cp"
+        store.assert_not_awaited()
+
+
+def _search_client(threads: list[Any], statements: list[Any]) -> TestClient:
+    app = create_test_app(include_runs=False, include_threads=True)
+
+    class Session(DummySessionBase):
+        async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+            statements.append(stmt)
+            return DummyScalarResult(threads)
+
+    app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+    return make_client(app)
+
+
+def _sql(stmt: Any) -> str:
+    return str(stmt.compile(dialect=postgresql.dialect()))
+
+
+class TestSearchSelectAndExtract:
+    """POST /threads/search with ids, values, select and extract."""
+
+    def test_deepagents_task_check_returns_selected_fields_and_the_last_message(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_cached_thread_row()], statements)
+
+        resp = client.post(
+            "/threads/search",
+            json={
+                "ids": ["cached-thread"],
+                "limit": 1,
+                "select": ["thread_id", "status", "interrupts"],
+                "extract": {"last_message": "values.messages[-1]"},
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == [
+            {
+                "thread_id": "cached-thread",
+                "status": "idle",
+                "interrupts": _CACHED_INTERRUPTS,
+                "extracted": {"last_message": {"type": "ai", "content": "done"}},
+            }
+        ]
+        sql = _sql(statements[0])
+        assert "thread.thread_id IN" in sql
+        assert "thread.user_id =" in sql
+
+    def test_status_only_select_leaves_the_cached_state_unloaded(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_thread_row("thread-1")], statements)
+
+        resp = client.post("/threads/search", json={"ids": ["thread-1"], "select": ["thread_id", "status"]})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "thread-1", "status": "idle"}]
+        sql = _sql(statements[0])
+        assert "values_json" not in sql
+        assert "interrupts_json" not in sql
+
+    def test_extract_from_values_loads_values_but_not_interrupts(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_cached_thread_row()], statements)
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["thread_id"], "extract": {"first": "values.messages[0].content"}},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "cached-thread", "extracted": {"first": "done"}}]
+        sql = _sql(statements[0])
+        assert "values_json" in sql
+        assert "interrupts_json" not in sql
+
+    def test_extract_reads_metadata_and_interrupts_and_nulls_missing_paths(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post(
+            "/threads/search",
+            json={
+                "select": ["thread_id"],
+                "extract": {
+                    "graph": "metadata.graph_id",
+                    "question": "interrupts.task-1[0].value",
+                    "missing": "values.messages[5]",
+                    "wrong_type": "values.messages.content",
+                },
+            },
+        )
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["extracted"] == {
+            "graph": "test-graph",
+            "question": "approve?",
+            "missing": None,
+            "wrong_type": None,
+        }
+
+    def test_extract_on_a_thread_without_cached_values_reads_null(self) -> None:
+        client = _search_client([_thread_row("fresh-thread")], [])
+
+        resp = client.post("/threads/search", json={"extract": {"last": "values.messages[-1]"}})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["extracted"] == {"last": None}
+        assert thread["values"] is None
+
+    def test_extract_without_select_returns_the_full_thread_plus_extracted(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"extract": {"last": "values.messages[-1].content"}})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert set(thread) == {
+            "thread_id",
+            "status",
+            "metadata",
+            "user_id",
+            "created_at",
+            "updated_at",
+            "values",
+            "interrupts",
+            "extracted",
+        }
+        assert thread["values"] == _CACHED_VALUES
+        assert thread["extracted"] == {"last": "done"}
+
+    def test_select_values_returns_the_cached_values(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": ["values", "metadata"]})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"values": _CACHED_VALUES, "metadata": {"graph_id": "test-graph"}}]
+
+    def test_without_select_or_extract_the_response_is_the_full_thread(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"ids": ["cached-thread"]})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert "extracted" not in thread
+        assert thread["user_id"] == "test-user"
+        assert thread["values"] == _CACHED_VALUES
+
+    def test_without_select_a_thread_without_cached_values_keeps_null_values(self) -> None:
+        client = _search_client([_thread_row("fresh-thread")], [])
+
+        resp = client.post("/threads/search", json={})
+
+        assert resp.status_code == 200
+        [thread] = resp.json()
+        assert thread["values"] is None
+        assert thread["interrupts"] == {}
+        assert "extracted" not in thread
+
+    def test_values_filter_uses_jsonb_containment_on_the_cached_values(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([], statements)
+
+        resp = client.post("/threads/search", json={"values": {"status": "done"}})
+
+        assert resp.status_code == 200
+        assert "thread.values_json @>" in _sql(statements[0])
+
+    def test_empty_select_returns_the_full_thread(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": []})
+
+        assert resp.status_code == 200
+        body = resp.json()[0]
+        assert body["thread_id"] == "cached-thread"
+        assert body["values"]["messages"][-1]["content"] == "done"
+        assert body["interrupts"] == _CACHED_INTERRUPTS
+
+    def test_keys_starting_with_sa_survive_in_values_metadata_and_extracted(self) -> None:
+        thread = _thread_row("sa-thread", metadata={"_sample": "m"})
+        thread.values_json = {"_sample": 1, "nested": {"_sa": 2}}
+        thread.interrupts_json = {}
+        client = _search_client([thread], [])
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["metadata", "values"], "extract": {"sample": "values.nested._sa", "m": "metadata.title"}},
+        )
+
+        assert resp.status_code == 200
+        [body] = resp.json()
+        assert body["metadata"]["_sample"] == "m"
+        assert body["values"] == {"_sample": 1, "nested": {"_sa": 2}}
+        assert set(body["extracted"]) == {"sample", "m"}
+
+    def test_extract_of_a_private_key_reads_null(self) -> None:
+        client = _search_client([_cached_thread_row()], [])
+
+        resp = client.post("/threads/search", json={"select": ["thread_id"], "extract": {"a": "values.__class__"}})
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"thread_id": "cached-thread", "extracted": {"a": None}}]
+
+    def test_empty_ids_list_filters_nothing(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([], statements)
+
+        resp = client.post("/threads/search", json={"ids": []})
+
+        assert resp.status_code == 200
+        assert "thread.thread_id IN" not in _sql(statements[0])
+
+    def test_select_keeps_sort_and_pagination(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([], statements)
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["thread_id"], "sort_by": "updated_at", "sort_order": "asc", "limit": 5, "offset": 10},
+        )
+
+        assert resp.status_code == 200
+        stmt = statements[0]
+        assert "ORDER BY thread.updated_at ASC, thread.thread_id ASC" in _sql(stmt)
+        assert stmt._limit == 5
+        assert stmt._offset == 10
+
+    def test_auth_handler_sees_the_filters_but_not_select_or_extract(self) -> None:
+        client = _search_client([], [])
+        handled = AsyncMock(return_value=None)
+
+        with patch.object(threads_module, "handle_event", handled):
+            resp = client.post(
+                "/threads/search",
+                json={"ids": ["t-1"], "values": {"a": 1}, "select": ["thread_id"], "extract": {"x": "values.a"}},
+            )
+
+        assert resp.status_code == 200
+        value = handled.await_args.args[1]
+        assert value["ids"] == ["t-1"]
+        assert value["values"] == {"a": 1}
+        assert "select" not in value
+        assert "extract" not in value
+
+    @pytest.mark.parametrize(
+        ("body", "message"),
+        [
+            ({"select": ["thread_id", "nope"]}, "Input should be"),
+            ({"extract": {f"a{i}": "values.a" for i in range(11)}}, "at most 10 paths"),
+            ({"extract": {"bad-alias": "values.a"}}, "must match"),
+            ({"extract": {"status": "values.a"}}, "is a thread field name"),
+            ({"extract": {"a": "config.configurable.thread_id"}}, "must start with one of"),
+            ({"extract": {"a": "values.messages[-1"}}, "malformed"),
+            ({"values": "done"}, "valid dictionary"),
+        ],
+    )
+    def test_invalid_projection_returns_422_with_the_reason(self, body: dict[str, Any], message: str) -> None:
+        client = _search_client([], [])
+
+        resp = client.post("/threads/search", json=body)
+
+        assert resp.status_code == 422
+        assert message in resp.text
+
+    def test_search_schema_items_require_no_field_and_carry_extracted(self) -> None:
+        schema = _search_client([], []).get("/openapi.json").json()
+
+        ok = schema["paths"]["/threads/search"]["post"]["responses"]["200"]
+        item_ref = ok["content"]["application/json"]["schema"]["items"]["$ref"]
+        item = schema["components"]["schemas"][item_ref.rsplit("/", 1)[-1]]
+        assert "required" not in item
+        assert "extracted" in item["properties"]
+        assert {"thread_id", "user_id"} <= set(schema["components"]["schemas"]["Thread"]["required"])

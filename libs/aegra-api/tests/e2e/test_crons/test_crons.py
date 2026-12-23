@@ -10,6 +10,7 @@ real scheduler when fast cron settings are enabled.
 """
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -309,6 +310,48 @@ async def test_cron_search_and_count() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_cron_search_and_count_filter_by_metadata() -> None:
+    client = get_e2e_client()
+    assistant = await client.assistants.create(
+        graph_id="agent",
+        config={"tags": ["e2e-cron-metadata-filter"]},
+        if_exists="do_nothing",
+    )
+    assistant_id = assistant["assistant_id"]
+    cron_ids: list[str] = []
+
+    try:
+        for schedule, team in (("0 11 * * *", "research"), ("0 12 * * *", "support")):
+            created = await _create_cron_via_http(
+                {
+                    "assistant_id": assistant_id,
+                    "schedule": schedule,
+                    "enabled": False,
+                    "metadata": {"team": team},
+                    "input": {},
+                }
+            )
+            cron_ids.append(created["cron_id"])
+
+        filtered = await client.crons.search(
+            assistant_id=assistant_id,
+            metadata={"team": "research"},
+        )
+        assert {cron["cron_id"] for cron in filtered} == {cron_ids[0]}
+        assert (
+            await client.crons.count(
+                assistant_id=assistant_id,
+                metadata={"team": "research"},
+            )
+            == 1
+        )
+    finally:
+        for cron_id in cron_ids:
+            await client.crons.delete(cron_id)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_cron_update() -> None:
     """Create a cron, update its schedule and enabled flag, verify the response."""
     client = get_e2e_client()
@@ -347,6 +390,43 @@ async def test_cron_update() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_cron_update_with_end_time_none_clears_it() -> None:
+    """The SDK sends end_time: null for end_time=None; that clears the end time, and leaving it out keeps it."""
+    client = get_e2e_client()
+    assistant = await client.assistants.create(
+        graph_id="agent",
+        config={"tags": ["e2e-cron-end-time"]},
+        if_exists="do_nothing",
+    )
+    assistant_id = assistant["assistant_id"]
+    cron = await client.crons.create(
+        assistant_id,
+        schedule="0 6 * * *",
+        input={"messages": [{"role": "user", "content": f"cron-end-time-{uuid4()}"}]},
+        end_time=datetime.now(UTC) + timedelta(days=7),
+        enabled=False,
+    )
+    elog("Cron.create with end_time", cron)
+
+    try:
+        kept = await client.crons.update(cron["cron_id"], schedule="0 9 * * *")
+        cleared = await client.crons.update(cron["cron_id"], end_time=None)
+        stored = [
+            c
+            for c in await client.crons.search(assistant_id=assistant_id, limit=100)
+            if c["cron_id"] == cron["cron_id"]
+        ]
+
+        assert cron["end_time"] is not None
+        assert kept["end_time"] == cron["end_time"]
+        assert cleared["end_time"] is None
+        assert stored[0]["end_time"] is None
+    finally:
+        await client.crons.delete(cron["cron_id"])
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "payload",
     [
@@ -363,6 +443,26 @@ async def test_cron_review_guards_reject_bad_http_requests(payload: dict[str, An
     status, body = await _post_json("/runs/crons", payload)
     elog("Rejected cron create", {"status": status, "body": body})
     assert status == 422
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_cron_create_and_update_reject_empty_timezone() -> None:
+    payload = {"assistant_id": "cron_example", "schedule": "0 9 * * *", "enabled": False, "input": {"messages": []}}
+    cron = await _create_cron_via_http({**payload, "timezone": "UTC"})
+    try:
+        status, body = await _post_json("/runs/crons", {**payload, "timezone": ""})
+        async with httpx.AsyncClient(base_url=settings.app.SERVER_URL, timeout=10.0) as client:
+            updated = await client.patch(f"/runs/crons/{cron['cron_id']}", json={"timezone": ""})
+
+        assert (status, updated.status_code) == (422, 422)
+        assert body["message"].startswith("Invalid timezone:")
+        assert updated.json()["message"].startswith("Invalid timezone:")
+        crons = await get_e2e_client().crons.search(assistant_id=cron["assistant_id"])
+        stored = next(row for row in crons if row["cron_id"] == cron["cron_id"])
+        assert stored["payload"]["timezone"] == "UTC"
+    finally:
+        await get_e2e_client().crons.delete(cron["cron_id"])
 
 
 @pytest.mark.e2e
@@ -445,3 +545,46 @@ async def test_cron_example_seconds_schedule_fires_on_live_scheduler() -> None:
         if cron_id is not None:
             await client.crons.delete(cron_id)
         await client.threads.delete(thread_id)
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
+async def test_cron_whose_runs_fail_still_advances_on_live_scheduler() -> None:
+    """A failing cron left due sorts first in every batch and keeps all other crons from firing."""
+    if not settings.cron.CRON_ALLOW_SECONDS_SCHEDULE:
+        pytest.skip("requires CRON_ALLOW_SECONDS_SCHEDULE=true")
+    if settings.cron.CRON_POLL_INTERVAL_SECONDS > 2:
+        pytest.skip("requires CRON_POLL_INTERVAL_SECONDS<=2 for a fast smoke test")
+
+    client = get_e2e_client()
+    assistant = await client.assistants.create(
+        graph_id="agent", config={"tags": ["e2e-cron-failing"]}, if_exists="do_nothing"
+    )
+    assistant_id = assistant["assistant_id"]
+    # A disabled create skips run setup, so a config the run path rejects is stored.
+    cron = await _create_cron_via_http(
+        {
+            "assistant_id": assistant_id,
+            "schedule": "*/2 * * * * *",
+            "input": {"messages": [{"role": "user", "content": f"cron-failing-{uuid4()}"}]},
+            "config": {"configurable": "not-a-mapping"},
+            "enabled": False,
+        }
+    )
+    cron_id = cron["cron_id"]
+
+    try:
+        enabled = await client.crons.update(cron_id, enabled=True)
+        seen = {enabled["next_run_date"]}
+        for _ in range(20):
+            await asyncio.sleep(1)
+            current = next(
+                c for c in await _search_crons_via_http({"assistant_id": assistant_id}) if c["cron_id"] == cron_id
+            )
+            seen.add(current["next_run_date"])
+            if len(seen) >= 3:
+                break
+        elog("failing cron next_run_date values", sorted(seen))
+        assert len(seen) >= 3
+    finally:
+        await client.crons.delete(cron_id)

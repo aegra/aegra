@@ -35,3 +35,10 @@ builder.add_edge(START, "node_1")
 builder.add_edge("node_1", "__end__")
 
 graph = builder.compile()
+
+# A second level for exercising recursive namespace lookups without an LLM.
+nested_builder = StateGraph(State)
+nested_builder.add_node("outer", graph)
+nested_builder.add_edge(START, "outer")
+nested_builder.add_edge("outer", "__end__")
+nested_graph = nested_builder.compile()

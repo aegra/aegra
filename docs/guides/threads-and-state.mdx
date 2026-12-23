@@ -260,6 +260,22 @@ threads = await client.threads.search(
 - `extract` maps an alias to a path. A path starts at `values`, `metadata` or `interrupts` and continues with `.key` and `[index]` steps. Negative indexes count from the end. A path that doesn't resolve reads `null`, and so does any key starting with `_`.
 - `extract` takes at most 10 paths. An alias must be a plain identifier and must not be a thread field name. Each of these returns 422.
 
+## Counting threads
+
+Count threads matching metadata, status or state value filters without transferring the full thread list:
+
+```python
+# Count by metadata
+count = await client.threads.count(
+    metadata={"user_name": "Alice"},
+)
+
+# Count by status
+count = await client.threads.count(
+    status="interrupted",
+)
+```
+
 ## Listing threads
 
 ```python

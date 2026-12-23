@@ -26,7 +26,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 
 | Feature | Status | Notes |
 |:--|:--|:--|
-| Thread CRUD | Supported | Create, read, update, delete, and search threads. |
+| Thread CRUD | Supported | Create, read, update, delete, search, and count threads. |
 | Thread search with `select` and `extract` | Supported | `POST /threads/search` filters by `ids`, `status`, `metadata` and `values` (JSONB containment on the latest values). `select` returns only the named fields: `thread_id`, `status`, `metadata`, `created_at`, `updated_at`, `values`, `interrupts`. `config` and `context` are not returned on threads and return `422`. `extract` reads up to 10 paths from `values`, `metadata` or `interrupts` into `extracted`. |
 | State persistence | Supported | PostgreSQL checkpoints via LangGraph. |
 | Thread state inspection | Supported | Get current state, values, and next nodes for any thread. Thread objects also carry the latest `values` and `interrupts`. |

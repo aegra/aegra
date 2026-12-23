@@ -253,6 +253,23 @@ class ThreadSearchRequest(BaseModel):
         return v
 
 
+class ThreadCountRequest(BaseModel):
+    metadata: dict[str, Any] | None = Field(None, description="Metadata filters")
+    values: dict[str, Any] | None = Field(
+        None,
+        description="Only count threads whose latest values contain these key-value pairs.",
+    )
+    status: str | None = Field(None, description="Thread status filter (idle, busy, interrupted, error)")
+
+    @field_validator("status")
+    @classmethod
+    def validate_status(cls, v: str | None) -> str | None:
+        """Validate status filter conforms to API specification."""
+        if v is not None:
+            return validate_thread_status(v)
+        return v
+
+
 class ThreadSearchResponse(BaseModel):
     """Response model for thread search"""
 

@@ -12,7 +12,7 @@ import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -31,6 +31,7 @@ from aegra_api.models import (
     Thread,
     ThreadCheckpoint,
     ThreadCheckpointPostRequest,
+    ThreadCountRequest,
     ThreadCreate,
     ThreadHistoryRequest,
     ThreadList,
@@ -1024,6 +1025,32 @@ async def prune_threads(
     return ThreadPruneResponse(pruned_count=count, pruned=count)
 
 
+def _build_thread_filter_clauses(
+    user_id: str,
+    filters: Any,
+    *,
+    status: str | None = None,
+    metadata: dict[str, Any] | None = None,
+    values: dict[str, Any] | None = None,
+) -> list[Any]:
+    """Apply the same ownership, authorization and state filters to search and count."""
+    clauses: list[Any] = [ThreadORM.user_id == user_id]
+    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
+    if auth_filter is not None:
+        clauses.append(auth_filter)
+
+    if status:
+        clauses.append(ThreadORM.status == status)
+
+    if metadata:
+        clauses.append(ThreadORM.metadata_json.op("@>")(metadata))
+
+    if values:
+        clauses.append(ThreadORM.values_json.op("@>")(values))
+
+    return clauses
+
+
 # exclude_unset: a search without extract must not grow an `extracted: null` key.
 @router.post("/threads/search", response_model=list[ThreadSearchItem], response_model_exclude_unset=True)
 async def search_threads(
@@ -1044,23 +1071,14 @@ async def search_threads(
     value = request.model_dump(exclude={"select", "extract"})
     filters = await handle_event(ctx, value)
 
-    stmt = select(ThreadORM).where(ThreadORM.user_id == user.identity)
-    # Compile the handler filter rather than merging only its "metadata" key:
-    # the flat shape and the $eq/$contains/$or/$and operators were dropped here.
-    auth_filter = build_metadata_filter(ThreadORM.metadata_json, filters)
-    if auth_filter is not None:
-        stmt = stmt.where(auth_filter)
-
-    if request.status:
-        stmt = stmt.where(ThreadORM.status == request.status)
-
-    if request.metadata:
-        # JSONB containment: type-correct, deep-nested, GIN-indexable. Mirrors
-        # AssistantService.search_assistants for cross-endpoint consistency.
-        stmt = stmt.where(ThreadORM.metadata_json.op("@>")(request.metadata))
-
-    if request.values:
-        stmt = stmt.where(ThreadORM.values_json.op("@>")(request.values))
+    clauses = _build_thread_filter_clauses(
+        user.identity,
+        filters,
+        status=request.status,
+        metadata=request.metadata,
+        values=request.values,
+    )
+    stmt = select(ThreadORM).where(*clauses)
 
     if request.ids is not None:
         stmt = stmt.where(ThreadORM.thread_id.in_(request.ids))
@@ -1086,3 +1104,27 @@ async def search_threads(
     items = [_project_thread(t, request, state_fields) for t in result.all()]
     # sqlalchemy_safe would drop user keys starting with `_sa` from values, metadata and extracted.
     return JSONResponse(jsonable_encoder(items, sqlalchemy_safe=False))
+
+
+@router.post("/threads/count")
+async def count_threads(
+    request: ThreadCountRequest,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> int:
+    """Count matching threads using the same authorization and filters as thread search."""
+    ctx = build_auth_context(user, "threads", "search")
+    value = request.model_dump(exclude_none=True)
+    filters = await handle_event(ctx, value)
+
+    clauses = _build_thread_filter_clauses(
+        user.identity,
+        filters,
+        status=request.status,
+        metadata=request.metadata,
+        values=request.values,
+    )
+    stmt = select(func.count()).select_from(ThreadORM).where(*clauses)
+
+    total = await session.scalar(stmt)
+    return total or 0

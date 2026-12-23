@@ -11,8 +11,7 @@ import contextvars
 import copy
 import json
 import re
-from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Mapping, Sequence
 from typing import Any
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -26,7 +25,6 @@ from mcp.shared.exceptions import McpError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 
 from aegra_api.api.runs import wait_for_run
@@ -35,6 +33,7 @@ from aegra_api.core.auth_deps import _to_user_model
 from aegra_api.core.auth_middleware import get_auth_backend
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import _get_session_maker
+from aegra_api.core.route_merger import McpRoute
 from aegra_api.models.assistants import Assistant, AssistantSearchRequest
 from aegra_api.models.auth import User
 from aegra_api.models.runs import RunCreate
@@ -50,9 +49,6 @@ _current_user: contextvars.ContextVar[User | None] = contextvars.ContextVar("_mc
 _TOOL_NAME_INVALID = re.compile(r"[^a-zA-Z0-9_.\-]+")
 _TOOL_PAGE_SIZE = 50
 _GENERIC_INPUT_SCHEMA: dict[str, Any] = {"type": "object", "additionalProperties": True}
-
-_session_manager: StreamableHTTPSessionManager | None = None
-_mcp_server: Server | None = None
 
 
 def clean_tool_name(name: str) -> str:
@@ -479,42 +475,23 @@ class _McpASGIApp:
 
 def mount_mcp(app: FastAPI, *, cors_config: CorsConfig | None = None) -> None:
     """Register the MCP streamable HTTP endpoint at ``/mcp`` (no slash redirect)."""
-    global _session_manager, _mcp_server
-
     if cors_config is None:
         http_cfg = load_http_config() or {}
         raw_cors = http_cfg.get("cors")
         cors_config = raw_cors if isinstance(raw_cors, dict) else None
     allowed_origins, allow_origin_regex = cors_origin_settings(cors_config)
 
-    _mcp_server = _build_mcp_server()
-    _session_manager = StreamableHTTPSessionManager(
-        app=_mcp_server,
+    session_manager = StreamableHTTPSessionManager(
+        app=_build_mcp_server(),
         json_response=True,
         stateless=True,
         max_request_body_size=4_194_304,
     )
     mcp_asgi = _McpASGIApp(
-        _session_manager,
+        session_manager,
         allowed_origins=allowed_origins,
         allow_origin_regex=allow_origin_regex,
     )
     # Route (not Mount) so POST /mcp does not 307-redirect to /mcp/ and drop Authorization.
-    app.router.routes.append(
-        Route(
-            "/mcp",
-            endpoint=mcp_asgi,
-            methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
-        )
-    )
+    app.router.routes.append(McpRoute(mcp_asgi, session_manager.run))
     logger.info("mcp_mounted", transport="streamable-http", tools="assistants")
-
-
-@asynccontextmanager
-async def mcp_lifespan() -> AsyncIterator[None]:
-    """Run the MCP session manager task group for the app lifespan."""
-    if _session_manager is None:
-        yield
-        return
-    async with _session_manager.run():
-        yield

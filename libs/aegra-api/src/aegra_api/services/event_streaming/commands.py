@@ -19,11 +19,13 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import User
 from aegra_api.models.runs import RunCreate
 from aegra_api.services.event_streaming.protocol import ErrorCode, build_error, build_success
+from aegra_api.services.event_streaming.session import snapshot_thread_seq
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 
 logger = structlog.getLogger(__name__)
@@ -188,7 +190,9 @@ async def _run_start(
     # No stream_mode: v2 runs stream via the native v3 path, which selects
     # channels through transformers, not stream_mode. interrupt_before/after are
     # forwarded so v2 clients can set node-level HITL breakpoints like v1.
-    # applied_through_seq is 0 on this stateless POST transport (no stream binding).
+    # Snapshot seq before starting the run so the new run's events stay above
+    # the cutoff the SDK uses to ignore historical replay.
+    applied_through_seq = await _current_applied_through_seq(session, thread_id, user)
     request = RunCreate(
         assistant_id=assistant_id,
         input=input_data,
@@ -204,7 +208,7 @@ async def _run_start(
         multitask_strategy=multitask,
     )
     run_id = await _start(session, thread_id, request, user)
-    return build_success(command_id, {"run_id": run_id}, applied_through_seq=0), run_id
+    return build_success(command_id, {"run_id": run_id}, applied_through_seq=applied_through_seq), run_id
 
 
 async def _thread_is_interrupted(session: AsyncSession, thread_id: str, user: User) -> bool:
@@ -256,6 +260,7 @@ async def _input_respond(
     if not assistant_id:
         return build_error(command_id, "no_such_run", "No run on this thread to resume."), None
 
+    applied_through_seq = await _current_applied_through_seq(session, thread_id, user)
     request = RunCreate(
         assistant_id=assistant_id,
         config=params.get("config") or {},
@@ -264,7 +269,7 @@ async def _input_respond(
         command=command,
     )
     run_id = await _start(session, thread_id, request, user)
-    return build_success(command_id, {"run_id": run_id}, applied_through_seq=0), run_id
+    return build_success(command_id, {"run_id": run_id}, applied_through_seq=applied_through_seq), run_id
 
 
 def _build_resume_command(params: dict[str, Any], resume: Any) -> tuple[dict[str, Any] | None, str | None]:
@@ -332,6 +337,22 @@ async def _thread_assistant_id(session: AsyncSession, thread_id: str, user: User
         .order_by(RunORM.created_at.desc())
         .limit(1)
     )
+
+
+async def _current_applied_through_seq(session: AsyncSession, thread_id: str, user: User) -> int:
+    """Seq of events already on the thread, matching a fresh stream's numbering.
+
+    The JS SDK treats ``input.requested`` events with ``seq`` above this cutoff
+    as new interrupts. Returning 0 made historical replay look pending (#636).
+    """
+    rows = await session.execute(
+        select(RunORM.run_id, RunORM.status, AssistantORM.graph_id)
+        .outerjoin(AssistantORM, RunORM.assistant_id == AssistantORM.assistant_id)
+        .where(RunORM.thread_id == thread_id, RunORM.user_id == user.identity)
+        .order_by(RunORM.created_at.asc())
+    )
+    runs = [(run_id, status, graph_id) for run_id, status, graph_id in rows.all()]
+    return await snapshot_thread_seq(thread_id, runs)
 
 
 async def _start(session: AsyncSession, thread_id: str, request: RunCreate, user: User) -> str:

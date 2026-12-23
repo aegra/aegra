@@ -21,7 +21,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from aegra_api.services.broker import broker_manager
-from aegra_api.services.event_streaming.channels import is_supported_channel
+from aegra_api.services.event_streaming.channels import SUPPORTED_CHANNELS, is_supported_channel
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
     normalize_input_requested,
@@ -31,7 +31,7 @@ from aegra_api.services.event_streaming.normalizers import (
 )
 from aegra_api.services.event_streaming.protocol import build_event
 
-__all__ = ["RunLister", "ThreadEventSession", "validate_channels"]
+__all__ = ["RunLister", "ThreadEventSession", "snapshot_thread_seq", "validate_channels"]
 
 # Grace window covering the SDK gap between stream open and run.start landing.
 _IDLE_GRACE_SECONDS = 30.0
@@ -85,6 +85,18 @@ class ThreadEventSession:
         """The highest seq assigned so far (the SDK's initial cursor)."""
         return self._seq
 
+    async def catch_up(self) -> None:
+        """Assign seq to events already on the thread, without tailing live runs.
+
+        Used to compute ``applied_through_seq`` for a command response: the
+        cutoff is the seq a fresh stream would reach after replaying history
+        that existed before the command started a new run.
+        """
+        for run_id, run_status, graph_name in await self._fresh_runs():
+            async for _envelope in self._drain_run(run_id, run_status, graph_name, live=False):
+                pass
+            self._drained.add(run_id)
+
     async def stream(self) -> AsyncIterator[dict[str, Any]]:
         """Yield v2 envelopes for the thread's runs until they finish + idle.
 
@@ -120,7 +132,7 @@ class ThreadEventSession:
         return [row for row in await self._list_run_ids() if row[0] not in self._drained]
 
     async def _drain_run(
-        self, run_id: str, run_status: str | None, graph_name: str | None
+        self, run_id: str, run_status: str | None, graph_name: str | None, *, live: bool = True
     ) -> AsyncIterator[dict[str, Any]]:
         """Replay then tail one run's broker, re-enveloping each native event.
 
@@ -159,6 +171,9 @@ class ThreadEventSession:
         if run_status in _TERMINAL_RUN_STATUSES:
             for envelope in self._project(f"{run_id}:status-end", ("end", {"status": run_status})):
                 yield envelope
+            return
+
+        if not live:
             return
 
         async for event_id, raw_event in broker.aiter():
@@ -462,6 +477,32 @@ def _dedupe_requests(requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
             seen.add(interrupt_id)
         out.append(request)
     return out
+
+
+async def snapshot_thread_seq(
+    thread_id: str,
+    runs: list[tuple[str, str | None, str | None]],
+) -> int:
+    """Highest v2 ``seq`` a new stream would assign to *runs* already on the thread.
+
+    ``seq`` is counted before channel filtering, so the snapshot uses the full
+    channel set and matches the numbering a later ``/stream/events`` connection
+    will emit for the same history.
+    """
+    if not runs:
+        return 0
+
+    async def list_run_ids() -> list[tuple[str, str | None, str | None]]:
+        return runs
+
+    session = ThreadEventSession(
+        thread_id,
+        channels=set(SUPPORTED_CHANNELS),
+        list_run_ids=list_run_ids,
+        idle_grace_seconds=0.0,
+    )
+    await session.catch_up()
+    return session.applied_through_seq
 
 
 def validate_channels(channels: Any) -> tuple[set[str], list[str]]:

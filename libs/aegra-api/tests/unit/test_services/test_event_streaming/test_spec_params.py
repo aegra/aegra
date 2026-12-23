@@ -28,6 +28,11 @@ DOCUMENTED_NOOP_KEYS: frozenset[str] = frozenset(
 )
 
 
+@pytest.fixture(autouse=True)
+def _applied_through_seq_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(cmd, "_current_applied_through_seq", AsyncMock(return_value=0))
+
+
 @pytest.fixture
 def prepared_run(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     mock = AsyncMock(return_value=("run-1", object(), object()))

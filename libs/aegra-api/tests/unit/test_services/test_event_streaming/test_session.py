@@ -11,6 +11,7 @@ from aegra_api.services.broker import BrokerManager
 from aegra_api.services.event_streaming import session as session_module
 from aegra_api.services.event_streaming.session import (
     ThreadEventSession,
+    snapshot_thread_seq,
     validate_channels,
 )
 from aegra_api.services.redis_broker import _deserialize_payload, _serialize_payload
@@ -250,6 +251,38 @@ class TestSeqAndFilter:
         session = _make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",))
         await _collect(session)
         assert session.applied_through_seq == 3
+
+    async def test_snapshot_thread_seq_matches_replayed_history(self, manager: BrokerManager) -> None:
+        """A later run.start must report the seq a fresh stream assigns to prior events."""
+        await _seed(
+            manager,
+            "run-1",
+            [
+                (
+                    "values",
+                    _protocol_event(
+                        "values",
+                        {"messages": []},
+                        interrupts=[{"id": "int-1", "value": {"q": "ok?"}}],
+                    ),
+                ),
+                ("end", {"status": "interrupted"}),
+            ],
+        )
+        seq = await snapshot_thread_seq("t1", [("run-1", "interrupted", "agent")])
+        streamed = _make_session(
+            "t1",
+            channels={"values", "lifecycle", "input"},
+            run_ids=("run-1",),
+            statuses={"run-1": "interrupted"},
+        )
+        events = await _collect(streamed)
+        assert seq == streamed.applied_through_seq
+        assert seq == max(event["seq"] for event in events)
+        assert seq > 0
+
+    async def test_snapshot_thread_seq_is_zero_with_no_runs(self, manager: BrokerManager) -> None:
+        assert await snapshot_thread_seq("t1", []) == 0
 
 
 class TestInterruptsToInputChannel:

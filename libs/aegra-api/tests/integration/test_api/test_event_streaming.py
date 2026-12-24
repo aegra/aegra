@@ -30,7 +30,7 @@ from aegra_api.models.runs import RunCreate
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming import capabilities as caps
 from aegra_api.services.event_streaming import commands as cmd_module
-from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
+from aegra_api.services.event_streaming.native_stream import stream_protocol_events
 from aegra_api.services.event_streaming.session import ThreadEventSession
 
 _USER = "test-user"
@@ -322,7 +322,7 @@ class TestStreamRoute:
         async def seed() -> None:
             broker = broker_manager.get_or_create_broker(run_id)
             index = 0
-            async for method, event in stream_native_v3_events(
+            async for method, event in stream_protocol_events(
                 graph=_single_model_graph(), input_data={"messages": [("user", "hi")]}, config={}
             ):
                 index += 1

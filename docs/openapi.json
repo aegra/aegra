@@ -3332,7 +3332,7 @@
             "description": "Thread owned by another user"
           },
           "503": {
-            "description": "v2 disabled by flag, or runtime too old for native v3 events"
+            "description": "v2 disabled by flag, or runtime too old for content-block streaming"
           },
           "422": {
             "description": "Validation Error",
@@ -3389,7 +3389,7 @@
             "description": "Thread owned by another user"
           },
           "503": {
-            "description": "v2 disabled by flag, or runtime too old for native v3 events"
+            "description": "v2 disabled by flag, or runtime too old for content-block streaming"
           },
           "422": {
             "description": "Validation Error",

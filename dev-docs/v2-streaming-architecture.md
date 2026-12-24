@@ -45,7 +45,7 @@ Resume is **a new run on the same open stream**, not a new connection. Hold this
 
 ```
 LangGraph graph
-  │  astream_events(version="v3")            engine emits protocol-shaped events
+  │  astream(version="v2")                   StreamParts converted to protocol events
   ▼
 services/event_streaming/native_stream.py    thin: forward, unwrap [event,meta] msg tuples
   │  (method, event) pairs

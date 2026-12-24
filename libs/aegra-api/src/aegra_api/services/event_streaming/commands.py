@@ -185,9 +185,9 @@ async def _run_start(
         command = {"resume": input_data}
         input_data = None
 
-    # No stream_mode: v2 runs stream via the native v3 path, which selects
-    # channels through transformers, not stream_mode. interrupt_before/after are
-    # forwarded so v2 clients can set node-level HITL breakpoints like v1.
+    # No stream_mode: the v2 producer requests the protocol channels itself.
+    # interrupt_before/after are forwarded so v2 clients can set node-level
+    # HITL breakpoints like v1.
     # applied_through_seq is 0 on this stateless POST transport (no stream binding).
     request = RunCreate(
         assistant_id=assistant_id,
@@ -335,7 +335,7 @@ async def _thread_assistant_id(session: AsyncSession, thread_id: str, user: User
 
 
 async def _start(session: AsyncSession, thread_id: str, request: RunCreate, user: User) -> str:
-    """Persist + enqueue a run via the shared preparation path (native v3 stream)."""
+    """Persist + enqueue a run via the shared preparation path (astream protocol stream)."""
     thread_exists = await session.scalar(select(ThreadORM.thread_id).where(ThreadORM.thread_id == thread_id))
     await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread_exists is not None)
     run_id, _run, _job = await _prepare_run(

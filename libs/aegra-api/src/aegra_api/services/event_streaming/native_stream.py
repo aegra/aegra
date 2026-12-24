@@ -115,12 +115,6 @@ def _jsonable(value: Any) -> Any:
     return _SERIALIZER.serialize(value)
 
 
-def _updated_nodes(data: Any) -> set[str]:
-    if not isinstance(data, dict):
-        return set()
-    return {str(node) for node in data if node != "__interrupt__"}
-
-
 class _ChunkMessageRuns:
     """Turn live ``AIMessageChunk`` tuples into content-block protocol events."""
 
@@ -291,12 +285,20 @@ def _matching_chunk_runs(
     chunk_meta: dict[str, tuple[list[str], Mapping[str, Any]]],
     *,
     namespace: list[str],
-    nodes: set[str],
+    node: str,
+    task_id: str,
 ) -> list[str]:
+    """Return open chunk runs that belong to this specific Pregel task.
+
+    Two ``Send`` invocations of the same node share a parent namespace and
+    node name; the task id in ``langgraph_checkpoint_ns`` is what separates them.
+    """
+    suffix = f":{task_id}"
     matched: list[str] = []
     for run_id, (msg_namespace, meta) in chunk_meta.items():
-        node = meta.get("langgraph_node")
-        if msg_namespace == namespace and isinstance(node, str) and node in nodes:
+        meta_node = meta.get("langgraph_node")
+        checkpoint_ns = str(meta.get("langgraph_checkpoint_ns") or "")
+        if msg_namespace == namespace and meta_node == node and checkpoint_ns.endswith(suffix):
             matched.append(run_id)
     return matched
 
@@ -377,26 +379,18 @@ async def stream_protocol_events(
                 yield "messages", {"type": "event", "method": "messages", "params": params}
             continue
 
-        if method == "updates":
-            for finished in _emit_finished_chunks(
-                chunk_runs,
-                chunk_meta,
-                _matching_chunk_runs(chunk_meta, namespace=namespace, nodes=_updated_nodes(data)),
-                fallback_namespace=namespace,
-            ):
-                yield finished
-
         if method == "tasks":
             if isinstance(data, dict) and ("result" in data or "error" in data or data.get("interrupts")):
                 node = data.get("name")
-                nodes = {node} if isinstance(node, str) and node else set()
-                for finished in _emit_finished_chunks(
-                    chunk_runs,
-                    chunk_meta,
-                    _matching_chunk_runs(chunk_meta, namespace=namespace, nodes=nodes),
-                    fallback_namespace=namespace,
-                ):
-                    yield finished
+                task_id = data.get("id")
+                if isinstance(node, str) and node and isinstance(task_id, str) and task_id:
+                    for finished in _emit_finished_chunks(
+                        chunk_runs,
+                        chunk_meta,
+                        _matching_chunk_runs(chunk_meta, namespace=namespace, node=node, task_id=task_id),
+                        fallback_namespace=namespace,
+                    ):
+                        yield finished
             for event in lifecycle.observe(namespace, data):
                 yield "lifecycle", event
             yield "tasks", _protocol_event("tasks", _jsonable(data), namespace)

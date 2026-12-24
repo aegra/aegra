@@ -140,9 +140,16 @@ class TestStreamProtocolEvents:
             [
                 _part(
                     "messages",
-                    [AIMessageChunk(content="Hi", id="m1"), {"run_id": "r-1", "langgraph_node": "model"}],
+                    [
+                        AIMessageChunk(content="Hi", id="m1"),
+                        {
+                            "run_id": "r-1",
+                            "langgraph_node": "model",
+                            "langgraph_checkpoint_ns": "model:task-1",
+                        },
+                    ],
                 ),
-                _part("updates", {"model": {"messages": []}}),
+                _part("tasks", {"id": "task-1", "name": "model", "result": {}}),
             ]
         )
         out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
@@ -158,14 +165,29 @@ class TestStreamProtocolEvents:
             [
                 _part(
                     "messages",
-                    [AIMessageChunk(content="Hi", id="m1"), {"run_id": "r-1", "langgraph_node": "model_a"}],
+                    [
+                        AIMessageChunk(content="Hi", id="m1"),
+                        {
+                            "run_id": "r-1",
+                            "langgraph_node": "model_a",
+                            "langgraph_checkpoint_ns": "model_a:task-a",
+                        },
+                    ],
                 ),
                 _part("updates", {"model_b": {"messages": []}}),
+                _part("tasks", {"id": "task-b", "name": "model_b", "result": {}}),
                 _part(
                     "messages",
-                    [AIMessageChunk(content=" there", id="m1"), {"run_id": "r-1", "langgraph_node": "model_a"}],
+                    [
+                        AIMessageChunk(content=" there", id="m1"),
+                        {
+                            "run_id": "r-1",
+                            "langgraph_node": "model_a",
+                            "langgraph_checkpoint_ns": "model_a:task-a",
+                        },
+                    ],
                 ),
-                _part("updates", {"model_a": {"messages": []}}),
+                _part("tasks", {"id": "task-a", "name": "model_a", "result": {}}),
             ]
         )
         out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
@@ -185,6 +207,76 @@ class TestStreamProtocolEvents:
             and payload["params"]["data"].get("delta", {}).get("text") == " there"
         )
         assert second_delta_at < finish_at
+
+    async def test_sibling_send_task_result_does_not_close_the_other_chunk_run(self) -> None:
+        """Two Send invocations of one node must finish independently by task id."""
+        graph = _FakeGraph(
+            [
+                _part(
+                    "messages",
+                    [
+                        AIMessageChunk(content="A", id="ma"),
+                        {
+                            "run_id": "r-a",
+                            "langgraph_node": "model",
+                            "langgraph_checkpoint_ns": "model:task-a",
+                        },
+                    ],
+                ),
+                _part(
+                    "messages",
+                    [
+                        AIMessageChunk(content="B", id="mb"),
+                        {
+                            "run_id": "r-b",
+                            "langgraph_node": "model",
+                            "langgraph_checkpoint_ns": "model:task-b",
+                        },
+                    ],
+                ),
+                _part("tasks", {"id": "task-a", "name": "model", "result": {}}),
+                _part(
+                    "messages",
+                    [
+                        AIMessageChunk(content="B2", id="mb"),
+                        {
+                            "run_id": "r-b",
+                            "langgraph_node": "model",
+                            "langgraph_checkpoint_ns": "model:task-b",
+                        },
+                    ],
+                ),
+                _part("tasks", {"id": "task-b", "name": "model", "result": {}}),
+            ]
+        )
+        out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
+        starts = [
+            payload["params"]["data"]
+            for method, payload in out
+            if method == "messages" and payload["params"]["data"]["event"] == "message-start"
+        ]
+        finishes = [
+            payload["params"]["data"]
+            for method, payload in out
+            if method == "messages" and payload["params"]["data"]["event"] == "message-finish"
+        ]
+        assert [event.get("id") for event in starts] == ["ma", "mb"]
+        assert [event.get("run_id") for event in finishes] == ["r-a", "r-b"]
+        b_finish_at = next(
+            i
+            for i, (method, payload) in enumerate(out)
+            if method == "messages"
+            and payload["params"]["data"].get("event") == "message-finish"
+            and payload["params"]["data"].get("run_id") == "r-b"
+        )
+        b2_delta_at = next(
+            i
+            for i, (method, payload) in enumerate(out)
+            if method == "messages"
+            and payload["params"]["data"].get("event") == "content-block-delta"
+            and payload["params"]["data"].get("delta", {}).get("text") == "B2"
+        )
+        assert b2_delta_at < b_finish_at
 
     async def test_serializes_state_messages_on_values(self) -> None:
         graph = _FakeGraph([_part("values", {"messages": [HumanMessage(content="hi", id="m1")]})])

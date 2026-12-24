@@ -27,6 +27,28 @@ from tests.fixtures.database import (
 from tests.fixtures.session_fixtures import BasicSession, ThreadSession, override_session_dependency
 from tests.fixtures.test_helpers import DummyRun, DummyThread
 
+_PUBLISH_THREAD_STATE = threads_module._publish_thread_state
+
+
+@pytest.fixture(autouse=True)
+def _no_state_update_send(monkeypatch: pytest.MonkeyPatch) -> None:
+    """State updates here use mock graphs; the state_update send is tested on its own below."""
+    monkeypatch.setattr(threads_module, "_publish_thread_state", AsyncMock())
+
+
+def _saved_snapshot() -> Mock:
+    """The state a mock graph reads back after a state update."""
+    snapshot = Mock(spec=StateSnapshot)
+    snapshot.values = {"foo": "bar"}
+    snapshot.next = []
+    snapshot.tasks = []
+    snapshot.interrupts = []
+    snapshot.metadata = {}
+    snapshot.config = {"configurable": {"checkpoint_id": "new-cp"}}
+    snapshot.created_at = "2024-01-01T00:00:00Z"
+    snapshot.parent_config = None
+    return snapshot
+
 
 def create_get_graph_mock(return_value=None, side_effect=None):
     """Create a mock for langgraph_service.get_graph that works as an async context manager."""
@@ -915,6 +937,74 @@ class TestThreadUpdateState:
             mock_agent.aupdate_state.assert_called_once()
             call_args = mock_agent.aupdate_state.call_args
             assert call_args[0][1] == {"foo": "bar"}  # values
+
+    def test_update_state_sends_state_update_to_thread_streams(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The saved state goes to GET /threads/{id}/stream subscribers as state_update."""
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: object) -> object:
+                return thread
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
+        monkeypatch.setattr(threads_module, "_publish_thread_state", _PUBLISH_THREAD_STATE)
+        monkeypatch.setattr(threads_module, "store_thread_values", AsyncMock())
+        published = AsyncMock()
+        monkeypatch.setattr(threads_module, "publish_state_update", published)
+        client = make_client(app)
+
+        mock_agent = AsyncMock()
+        mock_agent.aget_state.return_value = _saved_snapshot()
+        bound = AsyncMock()
+        bound.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        mock_agent.with_config = Mock(return_value=bound)
+
+        with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
+            mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=mock_agent)
+            resp = client.post("/threads/test-123/state", json={"values": {"foo": "bar"}, "checkpoint_id": "old-cp"})
+
+        assert resp.status_code == 200
+        # Read through the unbound graph: the bound one would merge checkpoint old-cp back in.
+        bound.aget_state.assert_not_awaited()
+        published.assert_awaited_once()
+        thread_id, state = published.await_args.args
+        assert thread_id == "test-123"
+        assert published.await_args.kwargs == {"user_id": "test-user"}
+        assert state["values"] == {"foo": "bar"}
+        assert state["checkpoint"]["checkpoint_id"] == "new-cp"
+        # The thread's latest root state, not the checkpoint the update wrote to.
+        read_config = mock_agent.aget_state.await_args.args[0]
+        assert not {"checkpoint_id", "checkpoint_ns"} & read_config["configurable"].keys()
+
+    def test_update_state_succeeds_when_state_update_cannot_be_sent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A failed state_update send only logs; the state is already saved."""
+        app = create_test_app(include_runs=False, include_threads=True)
+        thread = _thread_row("test-123", metadata={"graph_id": "test-graph"})
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: object) -> object:
+                return thread
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "_get_session_maker", lambda: Session)
+        monkeypatch.setattr(threads_module, "_publish_thread_state", _PUBLISH_THREAD_STATE)
+        monkeypatch.setattr(threads_module, "store_thread_values", AsyncMock())
+        monkeypatch.setattr(threads_module, "publish_state_update", AsyncMock(side_effect=RuntimeError("redis down")))
+        client = make_client(app)
+
+        mock_agent = AsyncMock()
+        mock_agent.aupdate_state.return_value = {"configurable": {"checkpoint_id": "new-cp", "checkpoint_ns": ""}}
+        mock_agent.aget_state.return_value = _saved_snapshot()
+        mock_agent.with_config = Mock(return_value=mock_agent)
+
+        with patch("aegra_api.services.langgraph_service.get_langgraph_service") as mock_get_service:
+            mock_get_service.return_value.get_graph = create_get_graph_mock(return_value=mock_agent)
+            resp = client.post("/threads/test-123/state", json={"values": {"foo": "bar"}})
+
+        assert resp.status_code == 200
+        assert resp.json()["checkpoint"]["checkpoint_id"] == "new-cp"
 
     def test_update_state_no_graph(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Test updating state when thread has no graph."""

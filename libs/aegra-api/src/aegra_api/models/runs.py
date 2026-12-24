@@ -121,6 +121,10 @@ class RunCreate(BaseModel):
         ge=0,
         description="Delayed start is not supported yet: runs start at once, and a value above 0 returns 422.",
     )
+    strict_resume: bool | None = Field(
+        None,
+        description="Strict resume is not supported yet: unmatched resume answers are not refused, and true returns 422.",
+    )
     stream_resumable: bool | None = Field(
         None,
         description=(
@@ -190,6 +194,14 @@ class RunCreate(BaseModel):
         if after_seconds:
             raise ValueError("after_seconds is not supported yet: runs start immediately. Omit it or send 0.")
         return after_seconds
+
+    @field_validator("strict_resume", mode="after")
+    @classmethod
+    def reject_strict_resume(cls, strict_resume: bool | None) -> bool | None:
+        """A caller asking for this guard must not get a run without it."""
+        if strict_resume:
+            raise ValueError("strict_resume is not supported yet. Omit it or send false.")
+        return strict_resume
 
     @field_validator("metadata", mode="after")
     @classmethod

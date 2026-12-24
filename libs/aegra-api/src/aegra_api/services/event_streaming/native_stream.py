@@ -2,8 +2,8 @@
 
 ``astream(..., version="v2")`` yields ``StreamPart`` dicts. We convert those
 into the protocol events the session already consumes: content-block
-messages, subgraph lifecycle, and the values/updates/checkpoints/custom
-channels. Raw ``tasks`` parts stay internal — they only feed lifecycle.
+messages, subgraph lifecycle, and the values/updates/checkpoints/custom/tasks
+channels. ``tasks`` parts also feed subgraph lifecycle.
 
 The only message reshaping: ``messages`` events arrive as ``[event, metadata]``
 tuples, so we unwrap element 0 into ``params.data`` and lift the metadata's
@@ -19,14 +19,16 @@ from langchain_core.language_models._compat_bridge import chunks_to_events, mess
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGenerationChunk
 
+from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.runs import Durability
 
-# Protocol channels the session consumes; tasks feed subgraph lifecycle only.
+# Protocol channels the session consumes; tasks also feed subgraph lifecycle.
 _STREAM_MODES: tuple[str, ...] = ("values", "updates", "messages", "custom", "checkpoints", "tasks")
 # LangGraph attaches StreamMessagesHandlerV2 only when this private flag is set.
 _STREAM_MESSAGES_V2_KEY = "__pregel_stream_messages_v2"
 _INTERRUPT_KEYS = ("interrupt_before", "interrupt_after")
 _FINISH_MESSAGE_EVENTS = frozenset({"content-block-finish", "message-finish"})
+_SERIALIZER = GeneralSerializer()
 
 
 def unwrap_message_event(data: Any) -> dict[str, Any] | None:
@@ -108,6 +110,17 @@ def _as_event_dict(event: Mapping[str, Any]) -> dict[str, Any]:
     return dict(event)
 
 
+def _jsonable(value: Any) -> Any:
+    """Dump LangChain/LangGraph objects so in-memory and Redis brokers match."""
+    return _SERIALIZER.serialize(value)
+
+
+def _updated_nodes(data: Any) -> set[str]:
+    if not isinstance(data, dict):
+        return set()
+    return {str(node) for node in data if node != "__interrupt__"}
+
+
 class _ChunkMessageRuns:
     """Turn live ``AIMessageChunk`` tuples into content-block protocol events."""
 
@@ -139,11 +152,19 @@ class _ChunkMessageRuns:
         self._drop(run_id)
         return events[already:]
 
-    def finish_all(self) -> list[tuple[str, list[dict[str, Any]]]]:
-        return [(run_id, self.finish(run_id)) for run_id in list(self._chunks)]
+    def open_run_ids(self) -> list[str]:
+        return list(self._chunks)
 
     def saw_message_id(self, message_id: str | None) -> bool:
         return bool(message_id) and message_id in self._seen_ids
+
+    def run_id_for_message(self, message_id: str | None) -> str | None:
+        if not message_id:
+            return None
+        for run_id, stored_id in self._message_ids.items():
+            if stored_id == message_id:
+                return run_id
+        return None
 
     def _events_for(self, run_id: str) -> Iterator[Any]:
         chunks = (ChatGenerationChunk(message=chunk) for chunk in self._chunks[run_id])
@@ -161,6 +182,8 @@ class _SubgraphLifecycle:
     def __init__(self) -> None:
         self._seen: set[tuple[str, ...]] = set()
         self._open: dict[tuple[str, ...], str] = {}
+        # Pregel task_id -> triggering LLM tool_call_id, harvested from task input.
+        self._pending_tool_calls: dict[str, str] = {}
 
     def observe(self, namespace: list[str], data: Any) -> list[dict[str, Any]]:
         if not isinstance(data, dict):
@@ -168,6 +191,7 @@ class _SubgraphLifecycle:
         ns = tuple(namespace)
         if "result" in data or "error" in data or data.get("interrupts"):
             return self._close_children(ns, data)
+        self._record_pending_tool_calls(data)
         return self._open_namespace(ns, data)
 
     def finish(self) -> list[dict[str, Any]]:
@@ -175,17 +199,43 @@ class _SubgraphLifecycle:
         self._open.clear()
         return events
 
+    def _record_pending_tool_calls(self, data: dict[str, Any]) -> None:
+        task_id = data.get("id")
+        if not isinstance(task_id, str):
+            return
+        payload = data.get("input")
+        tool_call_id: str | None = None
+        if isinstance(payload, dict) and isinstance(payload.get("tool_call"), dict):
+            candidate = payload["tool_call"].get("id")
+            if isinstance(candidate, str):
+                tool_call_id = candidate
+        elif isinstance(payload, list):
+            for tool_call in payload:
+                if isinstance(tool_call, dict) and isinstance(tool_call.get("id"), str):
+                    tool_call_id = tool_call["id"]
+                    break
+        if tool_call_id is not None:
+            self._pending_tool_calls[task_id] = tool_call_id
+
     def _open_namespace(self, ns: tuple[str, ...], data: dict[str, Any]) -> list[dict[str, Any]]:
         if not ns or ns in self._seen:
             return []
-        graph_name, trigger_call_id = _parse_ns_segment(ns[-1])
+        parsed_name, trigger_call_id = _parse_ns_segment(ns[-1])
         if trigger_call_id is None:
             return []
+        raw_metadata = data.get("metadata")
+        metadata = raw_metadata if isinstance(raw_metadata, dict) else {}
+        agent_name = metadata.get("lc_agent_name")
+        graph_name = agent_name if isinstance(agent_name, str) and agent_name else parsed_name
         self._seen.add(ns)
         self._open[ns] = trigger_call_id
         payload: dict[str, Any] = {"event": "started", "namespace": list(ns), "trigger_call_id": trigger_call_id}
         if graph_name:
             payload["graph_name"] = graph_name
+        if isinstance(agent_name, str) and agent_name:
+            tool_call_id = self._pending_tool_calls.get(trigger_call_id)
+            if tool_call_id:
+                payload["cause"] = {"type": "toolCall", "tool_call_id": tool_call_id}
         return [_protocol_event("lifecycle", payload, [])]
 
     def _close_children(self, ns: tuple[str, ...], data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -237,6 +287,35 @@ def _message_events(
     return []
 
 
+def _matching_chunk_runs(
+    chunk_meta: dict[str, tuple[list[str], Mapping[str, Any]]],
+    *,
+    namespace: list[str],
+    nodes: set[str],
+) -> list[str]:
+    matched: list[str] = []
+    for run_id, (msg_namespace, meta) in chunk_meta.items():
+        node = meta.get("langgraph_node")
+        if msg_namespace == namespace and isinstance(node, str) and node in nodes:
+            matched.append(run_id)
+    return matched
+
+
+def _emit_finished_chunks(
+    chunk_runs: _ChunkMessageRuns,
+    chunk_meta: dict[str, tuple[list[str], Mapping[str, Any]]],
+    run_ids: list[str],
+    *,
+    fallback_namespace: list[str],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    for run_id in run_ids:
+        events = chunk_runs.finish(run_id)
+        msg_namespace, meta = chunk_meta.pop(run_id, (fallback_namespace, {}))
+        for event in events:
+            params = _with_message_routing({"namespace": msg_namespace, "data": event}, event, meta)
+            yield "messages", {"type": "event", "method": "messages", "params": params}
+
+
 async def stream_protocol_events(
     *,
     graph: Any,
@@ -275,24 +354,19 @@ async def stream_protocol_events(
         namespace = _namespace_of(part)
         data = part.get("data")
 
-        if method != "messages":
-            for run_id, events in chunk_runs.finish_all():
-                msg_namespace, meta = chunk_meta.pop(run_id, (namespace, {}))
-                for event in events:
-                    params = _with_message_routing({"namespace": msg_namespace, "data": event}, event, meta)
-                    yield "messages", {"type": "event", "method": "messages", "params": params}
-
-        if method == "tasks":
-            for event in lifecycle.observe(namespace, data):
-                yield "lifecycle", event
-            continue
-
         if method == "messages":
             metadata = _message_metadata(data)
             payload = _message_payload(data)
             run_id = str(metadata.get("run_id") or "")
             if isinstance(payload, AIMessageChunk) and run_id:
                 chunk_meta[run_id] = (namespace, metadata)
+            elif isinstance(payload, BaseMessage) and not isinstance(payload, AIMessageChunk):
+                finish_id = run_id or chunk_runs.run_id_for_message(payload.id) or ""
+                if finish_id:
+                    for finished in _emit_finished_chunks(
+                        chunk_runs, chunk_meta, [finish_id], fallback_namespace=namespace
+                    ):
+                        yield finished
             events = _message_events(data, metadata, chunk_runs)
             for event in events:
                 params = _with_message_routing(
@@ -303,14 +377,45 @@ async def stream_protocol_events(
                 yield "messages", {"type": "event", "method": "messages", "params": params}
             continue
 
-        interrupts = part.get("interrupts") if method == "values" else None
-        yield method, _protocol_event(method, data, namespace, interrupts)
+        if method == "updates":
+            for finished in _emit_finished_chunks(
+                chunk_runs,
+                chunk_meta,
+                _matching_chunk_runs(chunk_meta, namespace=namespace, nodes=_updated_nodes(data)),
+                fallback_namespace=namespace,
+            ):
+                yield finished
 
-    for run_id, events in chunk_runs.finish_all():
-        msg_namespace, meta = chunk_meta.pop(run_id, ([], {}))
-        for event in events:
-            params = _with_message_routing({"namespace": msg_namespace, "data": event}, event, meta)
-            yield "messages", {"type": "event", "method": "messages", "params": params}
+        if method == "tasks":
+            if isinstance(data, dict) and ("result" in data or "error" in data or data.get("interrupts")):
+                node = data.get("name")
+                nodes = {node} if isinstance(node, str) and node else set()
+                for finished in _emit_finished_chunks(
+                    chunk_runs,
+                    chunk_meta,
+                    _matching_chunk_runs(chunk_meta, namespace=namespace, nodes=nodes),
+                    fallback_namespace=namespace,
+                ):
+                    yield finished
+            for event in lifecycle.observe(namespace, data):
+                yield "lifecycle", event
+            yield "tasks", _protocol_event("tasks", _jsonable(data), namespace)
+            continue
+
+        interrupts = part.get("interrupts") if method == "values" else None
+        yield (
+            method,
+            _protocol_event(
+                method,
+                _jsonable(data),
+                namespace,
+                _jsonable(interrupts) if interrupts is not None else None,
+            ),
+        )
+
+    for finished in _emit_finished_chunks(chunk_runs, chunk_meta, chunk_runs.open_run_ids(), fallback_namespace=[]):
+        yield finished
+    chunk_meta.clear()
     for event in lifecycle.finish():
         yield "lifecycle", event
 

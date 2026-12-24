@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import START, MessagesState, StateGraph
 
@@ -152,7 +152,50 @@ class TestStreamProtocolEvents:
         assert kinds[-1] == "message-finish"
         assert out[0][1]["params"]["node"] == "model"
 
-    async def test_tasks_become_subgraph_lifecycle_and_are_not_forwarded(self) -> None:
+    async def test_unrelated_updates_do_not_close_an_open_chunk_run(self) -> None:
+        """A parallel node finishing must not end another node's in-flight message."""
+        graph = _FakeGraph(
+            [
+                _part(
+                    "messages",
+                    [AIMessageChunk(content="Hi", id="m1"), {"run_id": "r-1", "langgraph_node": "model_a"}],
+                ),
+                _part("updates", {"model_b": {"messages": []}}),
+                _part(
+                    "messages",
+                    [AIMessageChunk(content=" there", id="m1"), {"run_id": "r-1", "langgraph_node": "model_a"}],
+                ),
+                _part("updates", {"model_a": {"messages": []}}),
+            ]
+        )
+        out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
+        kinds = [payload["params"]["data"]["event"] for method, payload in out if method == "messages"]
+        assert kinds.count("message-start") == 1
+        assert kinds[-1] == "message-finish"
+        finish_at = next(
+            i
+            for i, (method, payload) in enumerate(out)
+            if method == "messages" and payload["params"]["data"]["event"] == "message-finish"
+        )
+        second_delta_at = next(
+            i
+            for i, (method, payload) in enumerate(out)
+            if method == "messages"
+            and payload["params"]["data"].get("event") == "content-block-delta"
+            and payload["params"]["data"].get("delta", {}).get("text") == " there"
+        )
+        assert second_delta_at < finish_at
+
+    async def test_serializes_state_messages_on_values(self) -> None:
+        graph = _FakeGraph([_part("values", {"messages": [HumanMessage(content="hi", id="m1")]})])
+        out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
+        message = out[0][1]["params"]["data"]["messages"][0]
+        assert isinstance(message, dict)
+        assert message["type"] == "human"
+        assert message["content"] == "hi"
+        assert message["id"] == "m1"
+
+    async def test_tasks_are_forwarded_and_drive_subgraph_lifecycle(self) -> None:
         ns = ["sub:task-1"]
         graph = _FakeGraph(
             [
@@ -162,10 +205,39 @@ class TestStreamProtocolEvents:
             ]
         )
         out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
-        assert [method for method, _event in out] == ["lifecycle", "lifecycle"]
-        assert out[0][1]["params"]["data"]["event"] == "started"
-        assert out[0][1]["params"]["data"]["namespace"] == ns
-        assert out[1][1]["params"]["data"]["event"] == "completed"
+        assert [method for method, _event in out] == ["tasks", "lifecycle", "tasks", "lifecycle", "tasks"]
+        lifecycle = [payload for method, payload in out if method == "lifecycle"]
+        assert lifecycle[0]["params"]["data"]["event"] == "started"
+        assert lifecycle[0]["params"]["data"]["namespace"] == ns
+        assert lifecycle[1]["params"]["data"]["event"] == "completed"
+        tasks = [payload for method, payload in out if method == "tasks"]
+        assert [payload["params"]["data"]["id"] for payload in tasks] == ["task-1", "inner", "task-1"]
+
+    async def test_named_subagent_lifecycle_keeps_agent_name_and_tool_cause(self) -> None:
+        ns = ["tools:task-1"]
+        graph = _FakeGraph(
+            [
+                _part(
+                    "tasks",
+                    {
+                        "id": "task-1",
+                        "name": "tools",
+                        "input": {"tool_call": {"id": "call-9", "name": "research"}},
+                    },
+                    namespace=[],
+                ),
+                _part(
+                    "tasks",
+                    {"id": "inner", "name": "model", "metadata": {"lc_agent_name": "researcher"}},
+                    namespace=ns,
+                ),
+                _part("tasks", {"id": "task-1", "name": "tools", "result": {}}, namespace=[]),
+            ]
+        )
+        out = [pair async for pair in stream_protocol_events(graph=graph, input_data={}, config={})]
+        started = next(payload["params"]["data"] for method, payload in out if method == "lifecycle")
+        assert started["graph_name"] == "researcher"
+        assert started["cause"] == {"type": "toolCall", "tool_call_id": "call-9"}
 
     @pytest.mark.parametrize("mode", ["sync", "async", "exit"])
     async def test_forwards_durability_to_astream(self, mode: Durability) -> None:
@@ -203,3 +275,7 @@ class TestStreamProtocolEvents:
         assert messages[0]["params"]["data"]["event"] == "message-start"
         assert all(payload["params"]["node"] == "model" for payload in messages)
         assert all(payload["params"]["data"].get("run_id") for payload in messages)
+        values = [payload["params"]["data"] for method, payload in out if method == "values"]
+        assert values
+        assert all(isinstance(message, dict) for snapshot in values for message in snapshot.get("messages", []))
+        assert any(method == "tasks" for method, _payload in out)

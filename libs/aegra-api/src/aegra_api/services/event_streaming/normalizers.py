@@ -100,17 +100,24 @@ def strip_interrupts(payload: Any) -> tuple[list[dict[str, Any]], Any]:
 def normalize_state_payload(value: Any) -> Any:
     """Recursively normalize a state payload: message shapes in, ``__interrupt__`` out."""
     if isinstance(value, list):
-        return [
-            _normalize_message(item) if _is_state_message(item) else normalize_state_payload(item) for item in value
-        ]
+        normalized: list[Any] = []
+        for item in value:
+            dumped = _state_message_dict(item)
+            normalized.append(_normalize_message(dumped) if dumped is not None else normalize_state_payload(item))
+        return normalized
     if not isinstance(value, dict):
-        return value
+        dumped = _state_message_dict(value)
+        return _normalize_message(dumped) if dumped is not None else value
     out: dict[str, Any] = {}
     for key, entry in value.items():
         if key == "__interrupt__":
             continue
         if key == "messages" and isinstance(entry, list):
-            out[key] = [_normalize_message(item) if _is_state_message(item) else item for item in entry]
+            messages: list[Any] = []
+            for item in entry:
+                dumped = _state_message_dict(item)
+                messages.append(_normalize_message(dumped) if dumped is not None else item)
+            out[key] = messages
             continue
         out[key] = normalize_state_payload(entry)
     return out
@@ -124,11 +131,22 @@ def _message_type(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _is_state_message(value: Any) -> bool:
-    if not isinstance(value, dict):
-        return False
-    msg_type = _message_type(value.get("type"))
-    return msg_type is not None and msg_type in _STATE_MESSAGE_TYPES
+def _state_message_dict(value: Any) -> dict[str, Any] | None:
+    """Return a message dict when *value* is a state message object or mapping."""
+    if isinstance(value, dict):
+        candidate = value
+    else:
+        dump = getattr(value, "model_dump", None)
+        if not callable(dump):
+            return None
+        dumped = dump()
+        if not isinstance(dumped, dict):
+            return None
+        candidate = dumped
+    msg_type = _message_type(candidate.get("type"))
+    if msg_type is None or msg_type not in _STATE_MESSAGE_TYPES:
+        return None
+    return candidate
 
 
 def _normalize_message(value: dict[str, Any]) -> dict[str, Any]:

@@ -18,7 +18,7 @@ from aegra_api.core.redis_manager import redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.otel import flush_otel_spans
 from aegra_api.services.broker import broker_manager
-from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
+from aegra_api.services.event_streaming.native_stream import stream_protocol_events
 from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
 from aegra_api.services.run_status import finalize_run, start_run
@@ -293,14 +293,14 @@ async def _stream_native_v2(
     run_config: dict[str, Any],
     result: _GraphResult,
 ) -> None:
-    """Stream via the native v3 protocol producer (Agent Protocol v2).
+    """Stream via the astream v2 protocol producer (Agent Protocol v2).
 
     Each native event goes into the broker as ``(method, protocol_event)``.
     Interrupts ride on a ``values`` event's ``params.interrupts``; the final
     state is the last ``values`` event's ``params.data``.
     """
     run_id = job.identity.run_id
-    async for method, event in stream_native_v3_events(
+    async for method, event in stream_protocol_events(
         graph=graph,
         input_data=execution_input,
         config=run_config,

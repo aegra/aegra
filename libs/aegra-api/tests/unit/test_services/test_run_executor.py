@@ -217,7 +217,7 @@ class TestStreamNativeV2InterruptDetection:
     async def _run(self, *events: tuple[str, dict]) -> bool:
         result = _GraphResult()
         with (
-            patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
+            patch.object(run_executor_module, "stream_protocol_events", _v3_stream(*events)),
             patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
@@ -250,7 +250,7 @@ class TestStreamNativeV2Output:
     async def _result(*events: tuple[str, dict[str, Any]]) -> _GraphResult:
         result = _GraphResult()
         with (
-            patch.object(run_executor_module, "stream_native_v3_events", _v3_stream(*events)),
+            patch.object(run_executor_module, "stream_protocol_events", _v3_stream(*events)),
             patch.object(run_executor_module, "broker_manager") as bm,
             patch.object(run_executor_module, "streaming_service") as ss,
         ):
@@ -315,7 +315,7 @@ class TestDurabilityForwarding:
     @pytest.mark.parametrize("durability", ["exit", None])
     async def test_native_v2_stream_receives_job_durability(self, durability: Durability | None) -> None:
         stream = MagicMock(return_value=_empty_async_gen())
-        with patch.object(run_executor_module, "stream_native_v3_events", stream):
+        with patch.object(run_executor_module, "stream_protocol_events", stream):
             await _stream_native_v2(self._job(durability), MagicMock(), {"msg": "x"}, {}, _GraphResult())
 
         assert stream.call_args.kwargs["durability"] == durability

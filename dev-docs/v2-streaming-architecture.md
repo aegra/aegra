@@ -45,9 +45,9 @@ Resume is **a new run on the same open stream**, not a new connection. Hold this
 
 ```
 LangGraph graph
-  │  astream_events(version="v3")            engine emits protocol-shaped events
+  │  astream(version="v2")                   StreamParts converted to protocol events
   ▼
-services/event_streaming/native_stream.py    thin: forward, unwrap [event,meta] msg tuples
+services/event_streaming/native_stream.py    convert chunks, serialize state, derive subgraph lifecycle
   │  (method, event) pairs
   ▼
 services/broker.py  (in-memory)  OR  redis_broker.py  (prod)
@@ -65,8 +65,8 @@ Which file when X breaks:
 
 | Symptom | File |
 | --- | --- |
-| wrong event *content* (tool call malformed, message shape) | `normalizers.py` |
-| event on wrong channel / missing lifecycle / seq off / interrupt not split | `session.py` |
+| wrong event *content* (tool call malformed, message shape) | `native_stream.py` + `normalizers.py` |
+| event on wrong channel / missing lifecycle / seq off / interrupt not split | `native_stream.py` + `session.py` |
 | one consumer gets events, another doesn't / HITL watcher blind | `broker.py` / `redis_broker.py` |
 | run won't start / resume rejected / auth | `commands.py` + `run_preparation.py` |
 | everything v2 dead / 503 | `capabilities.py` + `FF_V2_EVENT_STREAMING` |

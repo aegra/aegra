@@ -681,8 +681,8 @@ class EventStreamingSettings(EnvBase):
     On by default — it's a new endpoint set the LangGraph SDK targets and
     has no v1 to break. The flag is a kill switch: set false to disable v2
     serving (requests return 503 with an enable hint) and roll back without
-    a redeploy. Also requires a langgraph/langchain-core new enough to emit
-    native v3 events (enforced by event_streaming.capabilities; otherwise 503).
+    a redeploy. Also requires a langchain-core new enough to convert chat
+    messages into content-block stream events (enforced by capabilities; otherwise 503).
     """
 
     FF_V2_EVENT_STREAMING: bool = True

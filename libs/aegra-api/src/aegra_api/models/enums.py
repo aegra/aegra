@@ -12,6 +12,9 @@ RunStatus = Literal[
     "interrupted",
 ]
 
+# The run statuses that never change again; join, stream, cancel and the worker poll all stop on them.
+TERMINAL_RUN_STATUSES: frozenset[str] = frozenset({"success", "error", "timeout", "interrupted"})
+
 # Thread status enum
 ThreadStatus = Literal[
     "idle",

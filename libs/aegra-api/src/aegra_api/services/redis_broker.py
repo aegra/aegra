@@ -13,11 +13,13 @@ import contextlib
 import json
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 
+import anyio
 import structlog
 from redis import RedisError
+from redis.asyncio.client import PubSub
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.redis_manager import redis_manager
@@ -71,6 +73,22 @@ def _backoff_delay(attempt: int) -> float:
     delay = min(_BACKOFF_BASE * (_BACKOFF_FACTOR**attempt), _BACKOFF_MAX)
     jitter = random.uniform(0, delay * 0.25)  # noqa: S311  # nosec B311
     return delay + jitter
+
+
+async def _close_pubsub(pubsub: PubSub) -> None:
+    """Drop a dedicated pub/sub connection and return its slot to the pool.
+
+    Shielded because sse-starlette's anyio cancel is re-delivered at every await,
+    which would stop ``aclose()`` before it releases the connection (#845).
+    Closing the socket also drops its subscriptions, so no UNSUBSCRIBE is sent.
+    """
+    with anyio.CancelScope(shield=True):
+        try:
+            if pubsub.connection is not None:
+                # nowait: a shielded wait for the peer to close could hang.
+                await pubsub.connection.disconnect(nowait=True)
+        finally:
+            await pubsub.aclose()
 
 
 class RedisRunBroker(BaseRunBroker):
@@ -181,9 +199,10 @@ class RedisRunBroker(BaseRunBroker):
         attempt = 0
         while not self._finished:
             try:
-                async for event_id, payload in self._subscribe_and_listen():
-                    attempt = 0
-                    yield event_id, payload
+                async with contextlib.aclosing(self._subscribe_and_listen()) as events:
+                    async for event_id, payload in events:
+                        attempt = 0
+                        yield event_id, payload
                 # Clean exit from _subscribe_and_listen (end event or finished)
                 break
             except RedisError as e:
@@ -195,18 +214,18 @@ class RedisRunBroker(BaseRunBroker):
                 )
                 await asyncio.sleep(delay)
 
-    async def _subscribe_and_listen(self) -> AsyncIterator[tuple[str, Any]]:
+    async def _subscribe_and_listen(self) -> AsyncGenerator[tuple[str, Any], None]:
         """Subscribe to the channel and yield events until end or disconnect."""
         client = redis_manager.get_client()
         pubsub = client.pubsub()
-        await pubsub.subscribe(self._channel)
-
-        # After subscribing, check if the run already ended (closes the race where
-        # the end event was published before we subscribed on this instance).
-        end_already_in_buffer = await self._check_end_in_buffer()
-
         last_yielded_event_id: str | None = None
         try:
+            await pubsub.subscribe(self._channel)
+
+            # After subscribing, check if the run already ended (closes the race where
+            # the end event was published before we subscribed on this instance).
+            end_already_in_buffer = await self._check_end_in_buffer()
+
             while True:
                 message = await pubsub.get_message(
                     ignore_subscribe_messages=True,
@@ -239,8 +258,7 @@ class RedisRunBroker(BaseRunBroker):
                     self._finished = True
                     break
         finally:
-            await pubsub.unsubscribe(self._channel)
-            await pubsub.aclose()
+            await _close_pubsub(pubsub)
 
     async def _check_end_in_buffer(self) -> bool:
         """Check if an 'end' event is already in the replay buffer.
@@ -451,9 +469,9 @@ class RedisBrokerManager(BaseBrokerManager):
         """Subscribe to cancel channel and process commands until stopped."""
         client = redis_manager.get_client()
         pubsub = client.pubsub()
-        await pubsub.subscribe(self._cancel_channel)
-
         try:
+            await pubsub.subscribe(self._cancel_channel)
+
             while self._running:
                 message = await pubsub.get_message(
                     ignore_subscribe_messages=True,
@@ -473,8 +491,7 @@ class RedisBrokerManager(BaseBrokerManager):
                 except (json.JSONDecodeError, KeyError, ValueError) as e:
                     logger.warning(f"Invalid cancel message: {e}")
         finally:
-            await pubsub.unsubscribe(self._cancel_channel)
-            await pubsub.aclose()
+            await _close_pubsub(pubsub)
 
     async def _execute_cancel(self, run_id: str, *, emit_end_event: bool = True) -> None:
         """Cancel a locally-owned task and signal the broker."""

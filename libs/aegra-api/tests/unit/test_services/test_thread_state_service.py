@@ -1,11 +1,15 @@
 """Unit tests for ThreadStateService."""
 
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
 import pytest
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, convert_to_messages
 
+from aegra_api.core.serializers.langgraph import with_message_roles
+from aegra_api.models.runs import Run, RunCreate
 from aegra_api.services.thread_state_service import ThreadStateService, ThreadValues
 from tests.fixtures.langgraph import make_interrupt, make_snapshot, make_task
 
@@ -50,6 +54,59 @@ def test_convert_snapshot_to_thread_state_basic():
     assert task["interrupts"] == [{"value": "Provide value:", "id": TEST_INTERRUPT_ID}]
 
     assert result.interrupts == [{"value": "Provide value:", "id": TEST_INTERRUPT_ID}]
+
+
+@pytest.mark.parametrize("output", [0, [], False, "hello", [1, 2]])
+def test_run_serializes_non_object_output(output: Any) -> None:
+    run = Run.model_construct(output=output)
+    assert run.model_dump(mode="json", include={"output"}, warnings="error") == {"output": output}
+
+
+@pytest.mark.parametrize(
+    "message", [HumanMessage(content="hi"), SystemMessage(content="hi"), ToolMessage(content="hi", tool_call_id="1")]
+)
+def test_message_roles_round_trip(message: HumanMessage | SystemMessage | ToolMessage) -> None:
+    response = with_message_roles({"messages": [message]})
+    request = RunCreate(assistant_id="a", input=response)
+    assert convert_to_messages(request.input["messages"]) == [message]
+    assert response["messages"][0]["type"] == message.type
+
+
+def test_message_roles_preserve_repeated_write_envelopes() -> None:
+    first = AIMessage(content="first").model_dump()
+    second = AIMessage(content="second").model_dump()
+    writes = {"$writes": [[first], [second]]}
+
+    response = with_message_roles({"messages": writes})
+
+    assert response["messages"] == {"$writes": [[{**first, "role": "ai"}], [{**second, "role": "ai"}]]}
+    assert "role" not in first
+    assert writes["$writes"] == [[first], [second]]
+
+
+def test_snapshot_message_roles_preserve_custom_values() -> None:
+    human = HumanMessage(content="hello", id="human-1")
+    tool = ToolMessage(content="result", tool_call_id="call-1").model_dump()
+    custom = {"content": "graph item", "type": "custom"}
+    preserved = {**human.model_dump(), "role": "user"}
+    values = {"messages": [human, tool, custom, preserved], "nested": {"messages": [custom]}}
+    snapshot = make_snapshot(values, {"configurable": {}})
+
+    result = ThreadStateService().convert_snapshot_to_thread_state(snapshot, "thread-123")
+
+    cached = ThreadStateService().extract_thread_values(snapshot, "thread-123")
+    assert "role" not in cached.values["messages"][0]
+    assert with_message_roles(result.values) == {
+        "messages": [
+            {**human.model_dump(), "role": "human"},
+            {**tool, "role": "tool"},
+            custom,
+            preserved,
+        ],
+        "nested": {"messages": [custom]},
+    }
+    assert values["messages"][0] is human
+    assert "role" not in tool
 
 
 def test_convert_snapshot_to_thread_state_subgraphs_recurses():

@@ -27,6 +27,7 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
 from aegra_api.core.orm import _get_session_maker, get_session
+from aegra_api.core.serializers.langgraph import normalize_message_roles, with_message_roles
 from aegra_api.models import (
     Thread,
     ThreadCheckpoint,
@@ -113,6 +114,24 @@ def _resolve_sort(request: ThreadSearchRequest) -> tuple[Any, bool]:
 # --- Helper for safe ORM -> Pydantic conversion (Test/Mock compatible) ---
 
 
+def _state_response(state: ThreadState) -> ThreadState:
+    """Add message roles at the HTTP boundary, keeping the cached snapshot unchanged."""
+    values = with_message_roles(state.values)
+    tasks = [_task_response(task) for task in state.tasks]
+    if values is state.values and all(new is old for new, old in zip(tasks, state.tasks, strict=True)):
+        return state
+    return state.model_copy(update={"values": values, "tasks": tasks})
+
+
+def _task_response(task: dict[str, Any]) -> dict[str, Any]:
+    result = with_message_roles(task.get("result"))
+    child = task.get("state")
+    child_response = _state_response(child) if isinstance(child, ThreadState) else child
+    if result is task.get("result") and child_response is child:
+        return task
+    return {**task, "result": result, "state": child_response}
+
+
 def _serialize_thread_summary(thread_orm: ThreadORM, default_metadata: dict[str, Any] | None = None) -> ThreadSummary:
     """
     Safely converts ThreadORM to ThreadSummary model using dictionary construction.
@@ -185,7 +204,7 @@ def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | 
     return Thread.model_validate(
         {
             **_serialize_thread_summary(thread_orm, default_metadata).model_dump(),
-            "values": values if isinstance(values, dict) else None,
+            "values": with_message_roles(values) if isinstance(values, dict) else None,
             "interrupts": interrupts if isinstance(interrupts, dict) else {},
         }
     )
@@ -209,7 +228,7 @@ def _project_thread(thread_orm: ThreadORM, request: ThreadSearchRequest, state_f
     full = _serialize_thread_summary(thread_orm).model_dump()
     if "values" in state_fields:
         values = getattr(thread_orm, "values_json", None)
-        full["values"] = values if isinstance(values, dict) else None
+        full["values"] = with_message_roles(values) if isinstance(values, dict) else None
     if "interrupts" in state_fields:
         interrupts = getattr(thread_orm, "interrupts_json", None)
         full["interrupts"] = interrupts if isinstance(interrupts, dict) else {}
@@ -535,7 +554,7 @@ async def get_thread_state(
                     checkpoint_ns,
                 )
 
-                return thread_state
+                return _state_response(thread_state)
         except HTTPException:
             raise
         except Exception as e:
@@ -638,7 +657,9 @@ async def update_thread_state(
                     # If as_node is not provided, we need to determine a safe node to use
                     # For state updates without as_node, we'll use None which should just update state
                     # without triggering execution, but the graph may still validate the state
-                    updated_config = await agent.aupdate_state(config, update_values, as_node=request.as_node)
+                    updated_config = await agent.aupdate_state(
+                        config, normalize_message_roles(update_values), as_node=request.as_node
+                    )
                 except Exception as update_error:
                     logger.exception(
                         "aupdate_state failed for thread %s: %s",
@@ -748,7 +769,7 @@ async def get_thread_state_at_checkpoint(
                     subgraphs=subgraphs or False,
                 )
 
-                return thread_checkpoint
+                return _state_response(thread_checkpoint)
         except HTTPException:
             raise
         except Exception as e:
@@ -879,7 +900,7 @@ async def get_thread_history_post(
         # Convert outside the async with so the graph context is closed first
         thread_states = thread_state_service.convert_snapshots_to_thread_states(state_snapshots, thread_id)
 
-        return thread_states
+        return [_state_response(state) for state in thread_states]
 
     except HTTPException:
         raise

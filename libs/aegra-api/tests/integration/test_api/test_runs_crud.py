@@ -619,9 +619,11 @@ class TestRunWithInput:
 class TestListRunsSelect:
     """GET /threads/{thread_id}/runs?select=..."""
 
-    def _client(self) -> TestClient:
+    def _client(self, output: dict[str, Any] | None = None) -> TestClient:
         app = create_test_app(include_runs=True, include_threads=False)
-        runs = [_run_row("run-1", status="success", output_data={"messages": ["big"]})]
+        runs = [
+            _run_row("run-1", status="success", output_data=output if output is not None else {"messages": ["big"]})
+        ]
 
         class Session(DummySessionBase):
             async def scalars(self, _stmt: Any) -> Any:
@@ -639,6 +641,15 @@ class TestListRunsSelect:
 
         assert resp.status_code == 200
         assert resp.json() == [{"run_id": "run-1", "status": "success"}]
+
+    def test_selected_output_adds_roles_without_mutating_output(self) -> None:
+        message = {"type": "ai", "content": "hello", "additional_kwargs": {}, "response_metadata": {}}
+
+        resp = self._client({"messages": [message]}).get("/threads/test-thread-123/runs?select=output")
+
+        assert resp.status_code == 200
+        assert resp.json() == [{"output": {"messages": [{**message, "role": "ai"}]}}]
+        assert "role" not in message
 
     def test_without_select_rows_keep_every_field(self) -> None:
         resp = self._client().get("/threads/test-thread-123/runs")
@@ -1300,6 +1311,24 @@ class TestRunFieldContract:
 
 class TestGetRunWithNonObjectOutput:
     """A finished run whose graph returned a list or a scalar must be readable, not a 500."""
+
+    def test_get_run_adds_roles_without_mutating_output(self) -> None:
+        app = create_test_app(include_runs=True, include_threads=False)
+        message = {"type": "ai", "content": "hello", "additional_kwargs": {}, "response_metadata": {}}
+        output = {"messages": [message]}
+        run = _run_row(status="success", input_data=["x"], output_data=output)
+
+        class Session(DummySessionBase):
+            async def scalar(self, _stmt: Any) -> Any:
+                return run
+
+        override_session_dependency(app, Session)
+
+        resp = make_client(app).get("/threads/test-thread-123/runs/test-run-123")
+
+        assert resp.status_code == 200
+        assert resp.json()["output"]["messages"] == [{**message, "role": "ai"}]
+        assert "role" not in message
 
     @pytest.mark.parametrize("output", [["a", "b"], "done", 7])
     def test_get_run_returns_the_stored_output(self, output: Any) -> None:

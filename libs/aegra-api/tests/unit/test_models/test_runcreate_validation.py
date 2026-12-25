@@ -4,6 +4,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from langchain_core.messages import HumanMessage, convert_to_messages
 from pydantic import ValidationError
 
 from aegra_api.models import runs as runs_models
@@ -196,6 +197,37 @@ class TestRunCreateInput:
     def test_non_dict_input_is_still_exclusive_with_command(self) -> None:
         with pytest.raises(ValidationError, match="mutually exclusive"):
             RunCreate(assistant_id="agent", input=["a"], command={"resume": "ok"})
+
+    def test_compact_message_round_trip_keeps_metadata_clean(self) -> None:
+        message = {"type": "human", "role": "human", "content": "hello"}
+        custom = {"type": "custom", "role": "custom", "content": "graph item"}
+        request = RunCreate(assistant_id="agent", input={"messages": [message, custom]})
+
+        normalized, preserved = request.input["messages"]
+        assert convert_to_messages([normalized]) == [HumanMessage(content="hello")]
+        assert preserved == custom
+        assert message["type"] == "human"
+
+    def test_compact_message_with_extra_keys_keeps_them_and_drops_duplicate_type(self) -> None:
+        message = {"type": "human", "role": "human", "content": "hello", "trace_id": "t-1"}
+        request = RunCreate(assistant_id="agent", input={"messages": [message]})
+
+        normalized = request.input["messages"][0]
+        assert normalized == {"role": "human", "content": "hello", "trace_id": "t-1"}
+        assert convert_to_messages([normalized]) == [
+            HumanMessage(content="hello", additional_kwargs={"trace_id": "t-1"})
+        ]
+        assert message["type"] == "human"
+
+    def test_single_message_round_trip_keeps_metadata_clean(self) -> None:
+        message = {"type": "human", "role": "human", "content": "hello"}
+        request = RunCreate(assistant_id="agent", input={"messages": message})
+
+        assert convert_to_messages([request.input["messages"]]) == [HumanMessage(content="hello")]
+
+    @pytest.mark.parametrize("messages", ["hello", None, {"type": "custom", "role": "custom", "content": "x"}])
+    def test_other_messages_values_are_left_alone(self, messages: Any) -> None:
+        assert RunCreate(assistant_id="agent", input={"messages": messages}).input == {"messages": messages}
 
 
 class TestRunCreateIfNotExists:

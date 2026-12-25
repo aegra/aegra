@@ -34,9 +34,8 @@ async def upgrade_langgraph_schema() -> None:
     async with await AsyncConnection.connect(
         settings.db.database_url_sync, autocommit=True, prepare_threshold=None, row_factory=dict_row
     ) as conn:
-        # Serialize concurrent upgrade jobs, such as per-replica init containers.
-        # The lock stays on this connection until it closes; LangGraph's migrations
-        # include CREATE INDEX CONCURRENTLY, so setup cannot run inside a transaction.
+        # Serialize upgrades until this connection closes. CREATE INDEX CONCURRENTLY
+        # requires setup to stay outside a transaction.
         await conn.execute("SELECT pg_advisory_lock(%s)", (_LANGGRAPH_SETUP_LOCK_KEY,))
         await _setup_schema(AsyncPostgresSaver(conn=conn), AsyncPostgresStore(conn=conn, index=index))
 

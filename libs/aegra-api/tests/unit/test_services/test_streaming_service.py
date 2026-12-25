@@ -337,6 +337,42 @@ class TestStreamingService:
             assert len(events) == 4
             assert events == ["sse5", "sse6", "sse7", "sse8"]
 
+    async def test_terminal_run_with_expired_replay_does_not_wait_for_live_events(self) -> None:
+        """A blank broker created during replay must not keep a finished run open."""
+        service = StreamingService()
+        run = Run(
+            run_id="run-123",
+            status="success",
+            user_id="user-1",
+            thread_id="thread-1",
+            assistant_id="agent",
+            input={"message": "hello"},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+
+        mock_broker = MagicMock()
+        mock_broker.replay = AsyncMock(return_value=[])
+
+        def fail_aiter() -> None:
+            raise AssertionError("a terminal run without a live producer must not subscribe")
+
+        mock_broker.aiter = fail_aiter
+
+        with (
+            patch("aegra_api.services.streaming_service.broker_manager") as mock_manager,
+            patch("aegra_api.services.streaming_service.active_runs", {}),
+        ):
+            mock_manager.get_or_create_broker.return_value = mock_broker
+            mock_manager.get_broker.return_value = mock_broker
+
+            events: list[str] = []
+            async for event in service.stream_run_execution(run, last_event_id="run-123_event_5"):
+                events.append(event)
+
+            assert events == []
+            mock_broker.replay.assert_awaited_once_with("run-123_event_5")
+
     async def test_interrupt_run_delegates_to_broker_manager(self) -> None:
         """Test run interruption delegates to broker_manager"""
         service = StreamingService()

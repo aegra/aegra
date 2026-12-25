@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import psycopg
 import pytest
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, convert_to_messages
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, convert_to_messages
 
 from aegra_api.core.serializers.langgraph import with_message_roles
 from aegra_api.models.runs import Run, RunCreate
@@ -70,6 +70,18 @@ def test_message_roles_round_trip(message: HumanMessage | SystemMessage | ToolMe
     request = RunCreate(assistant_id="a", input=response)
     assert convert_to_messages(request.input["messages"]) == [message]
     assert response["messages"][0]["type"] == message.type
+
+
+def test_message_roles_preserve_repeated_write_envelopes() -> None:
+    first = AIMessage(content="first").model_dump()
+    second = AIMessage(content="second").model_dump()
+    writes = {"$writes": [[first], [second]]}
+
+    response = with_message_roles({"messages": writes})
+
+    assert response["messages"] == {"$writes": [[{**first, "role": "ai"}], [{**second, "role": "ai"}]]}
+    assert "role" not in first
+    assert writes["$writes"] == [[first], [second]]
 
 
 def test_snapshot_message_roles_preserve_custom_values() -> None:

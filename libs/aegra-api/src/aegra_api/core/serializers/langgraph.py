@@ -53,14 +53,23 @@ def normalize_message_roles(values: Any) -> Any:
     return {**values, "messages": normalize_messages(values["messages"])}
 
 
+def _messages_with_roles(messages: Any) -> Any:
+    if isinstance(messages, (list, tuple)):
+        return [_with_message_role(message) for message in messages]
+    if isinstance(messages, dict) and isinstance(messages.get("$writes"), list):
+        return {**messages, "$writes": [_messages_with_roles(write) for write in messages["$writes"]]}
+    return _with_message_role(messages)
+
+
 def with_message_roles(values: Any) -> Any:
     """Expose the roles of LangGraph messages in HTTP state and run results."""
     if not isinstance(values, dict) or "messages" not in values:
         return values
     messages = values["messages"]
-    if isinstance(messages, (list, tuple)):
-        return {**values, "messages": [_with_message_role(message) for message in messages]}
-    return {**values, "messages": _with_message_role(messages)}
+    converted = _messages_with_roles(messages)
+    if converted is messages:
+        return values
+    return {**values, "messages": converted}
 
 
 class LangGraphSerializer(Serializer):

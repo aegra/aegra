@@ -411,3 +411,23 @@ def test_history_task_results_include_message_roles(client: TestClient, as_list:
     assert message["role"] == message["type"] == "ai"
     assert state["values"]["messages"][0]["role"] == "human"
     assert result["messages"] is reply or result["messages"] == [reply]
+
+
+def test_history_task_results_include_repeated_message_write_roles(client: TestClient) -> None:
+    first = AIMessage(content="first", id="ai-1")
+    second = AIMessage(content="second", id="ai-2")
+    writes = [[first], [second]]
+    result = {"messages": {"$writes": writes}}
+    snapshot = make_snapshot(
+        {"messages": [HumanMessage(content="hello")]}, {"configurable": {}}, tasks=[make_task(result=result)]
+    )
+
+    with patch_langgraph_service(agent=FakeAgent([snapshot])):
+        resp = client.get("/threads/11111111-1111-1111-1111-111111111111/history")
+
+    assert resp.status_code == 200, resp.text
+    state = resp.json()[0]
+    envelope = state["tasks"][0]["result"]["messages"]
+    assert [[message["role"] for message in write] for write in envelope["$writes"]] == [["ai"], ["ai"]]
+    assert [[message.type for message in write] for write in writes] == [["ai"], ["ai"]]
+    assert writes == [[first], [second]]

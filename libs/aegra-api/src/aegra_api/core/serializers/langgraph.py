@@ -27,37 +27,40 @@ def _with_message_role(message: Any) -> Any:
     return {**message, "role": message_type}
 
 
-def normalize_message_list(messages: list[Any]) -> list[Any]:
+def _normalize_message(message: Any) -> Any:
+    if (
+        isinstance(message, dict)
+        and "content" in message
+        and isinstance(role := message.get("role"), str)
+        and role == message.get("type")
+        and role in _LANGCHAIN_MESSAGE_ROLES
+    ):
+        return {key: value for key, value in message.items() if key != "type"}
+    return message
+
+
+def normalize_messages(messages: Any) -> Any:
     """Avoid passing a mirrored type to LangChain as extra message metadata."""
-    normalized = []
-    for item in messages:
-        if (
-            isinstance(item, dict)
-            and "content" in item
-            and isinstance(role := item.get("role"), str)
-            and role == item.get("type")
-            and role in _LANGCHAIN_MESSAGE_ROLES
-        ):
-            item = item.copy()
-            del item["type"]
-        normalized.append(item)
-    return normalized
+    # add_messages accepts a bare message as well as a list.
+    if isinstance(messages, list):
+        return [_normalize_message(message) for message in messages]
+    return _normalize_message(messages)
 
 
 def normalize_message_roles(values: Any) -> Any:
-    if not isinstance(values, dict) or not isinstance(values.get("messages"), list):
+    if not isinstance(values, dict) or "messages" not in values:
         return values
-    return {**values, "messages": normalize_message_list(values["messages"])}
+    return {**values, "messages": normalize_messages(values["messages"])}
 
 
 def with_message_roles(values: Any) -> Any:
     """Expose the roles of LangGraph messages in HTTP state and run results."""
-    if not isinstance(values, dict):
+    if not isinstance(values, dict) or "messages" not in values:
         return values
-    messages = values.get("messages")
-    if not isinstance(messages, (list, tuple)):
-        return values
-    return {**values, "messages": [_with_message_role(message) for message in messages]}
+    messages = values["messages"]
+    if isinstance(messages, (list, tuple)):
+        return {**values, "messages": [_with_message_role(message) for message in messages]}
+    return {**values, "messages": _with_message_role(messages)}
 
 
 class LangGraphSerializer(Serializer):

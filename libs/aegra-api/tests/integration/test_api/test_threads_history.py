@@ -4,6 +4,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, HumanMessage
 
 from aegra_api.core.orm import (
     get_session as core_get_session,  # for dependency override
@@ -12,7 +13,7 @@ from aegra_api.core.orm import (
 # Reuse shared test helpers
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import DummySessionBase, override_get_session_dep
-from tests.fixtures.langgraph import FakeAgent, make_snapshot, patch_langgraph_service
+from tests.fixtures.langgraph import FakeAgent, make_snapshot, make_task, patch_langgraph_service
 from tests.fixtures.test_helpers import DummyThread
 
 
@@ -390,3 +391,23 @@ def test_post_history_session_released_before_state_history_iterates(monkeypatch
     assert resp.status_code == 200, resp.text
     assert session_closed, "session was never released"
     assert len(resp.json()) == 1
+
+
+@pytest.mark.parametrize("as_list", [True, False])
+def test_history_task_results_include_message_roles(client: TestClient, as_list: bool) -> None:
+    reply = AIMessage(content="hi", id="ai-1")
+    result = {"messages": [reply] if as_list else reply}
+    snapshot = make_snapshot(
+        {"messages": [HumanMessage(content="hello")]}, {"configurable": {}}, tasks=[make_task(result=result)]
+    )
+
+    with patch_langgraph_service(agent=FakeAgent([snapshot])):
+        resp = client.get("/threads/11111111-1111-1111-1111-111111111111/history")
+
+    assert resp.status_code == 200, resp.text
+    state = resp.json()[0]
+    messages = state["tasks"][0]["result"]["messages"]
+    message = messages[0] if as_list else messages
+    assert message["role"] == message["type"] == "ai"
+    assert state["values"]["messages"][0]["role"] == "human"
+    assert result["messages"] is reply or result["messages"] == [reply]

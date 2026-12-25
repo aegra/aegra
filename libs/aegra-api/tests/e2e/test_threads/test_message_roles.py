@@ -49,3 +49,19 @@ async def test_thread_state_and_run_output_expose_message_roles() -> None:
     updated_human = updated["messages"][0]
     assert updated_human["id"] == human["id"]
     assert updated_human["additional_kwargs"] == human["additional_kwargs"]
+
+    await client.threads.update_state(thread_id, {"messages": compact_message}, as_node="respond")
+    refreshed = await client.threads.get_state(thread_id)
+    assert refreshed["values"]["messages"][0]["additional_kwargs"] == human["additional_kwargs"]
+
+    full_history = await client.threads.get_history(thread_id, limit=20)
+    results = [
+        task["result"]
+        for entry in full_history
+        for task in entry["tasks"]
+        if task["name"] == "respond" and task.get("result")
+    ]
+    assert results
+    for result in results:
+        messages = result["messages"] if isinstance(result["messages"], list) else [result["messages"]]
+        assert all(message["role"] == message["type"] == "ai" for message in messages)

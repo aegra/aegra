@@ -1,8 +1,7 @@
 """Integration tests for the MCP endpoint."""
 
 import json
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,8 +11,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langgraph_sdk import Auth
 
-from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
+from aegra_api.adapters.mcp_adapter import mount_mcp
 from aegra_api.core import auth_handlers
+from aegra_api.core.route_merger import mcp_lifespan
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
 from aegra_api.services.assistant_service import AssistantService
@@ -30,14 +30,8 @@ _INIT_PARAMS: dict[str, Any] = {
 }
 
 
-@asynccontextmanager
-async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    async with mcp_lifespan():
-        yield
-
-
 def _make_mcp_app(*, cors_config: dict[str, Any] | None = None) -> FastAPI:
-    app = FastAPI(lifespan=_lifespan)
+    app = FastAPI(lifespan=mcp_lifespan)
     mount_mcp(app, cors_config=cors_config or {"allow_origins": ["*"]})
     return app
 
@@ -136,7 +130,7 @@ def test_mcp_without_cors_config_accepts_only_loopback_origins(
     monkeypatch: pytest.MonkeyPatch, origin: str, expected: int
 ) -> None:
     monkeypatch.setattr("aegra_api.adapters.mcp_adapter.load_http_config", lambda: None)
-    app = FastAPI(lifespan=_lifespan)
+    app = FastAPI(lifespan=mcp_lifespan)
     mount_mcp(app)
     with (
         TestClient(app) as client,

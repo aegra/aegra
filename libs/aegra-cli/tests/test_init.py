@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 from click.testing import CliRunner
 
 import aegra_cli.commands.init  # noqa: F401 — ensure module is loaded
@@ -414,15 +415,16 @@ class TestInitFileContents:
         slug = slugify("test-graph")
         assert config["graphs"][slug] == f"./src/{slug}/graph.py:graph"
 
+    @pytest.mark.parametrize("template", ["1", "2"])
     def test_pyproject_toml_has_aegra_dep(
-        self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path
+        self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path, template: str
     ) -> None:
         project_dir = tmp_path / "test-pyproject"
-        result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", "1"])
+        result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", template])
         assert result.exit_code == 0
 
         content = (project_dir / "pyproject.toml").read_text()
-        assert "aegra-cli" in content
+        assert "aegra-cli[mcp]>=" in content
         assert "langgraph" in content
         assert "langchain-openai" in content
         assert "langchain-anthropic" in content

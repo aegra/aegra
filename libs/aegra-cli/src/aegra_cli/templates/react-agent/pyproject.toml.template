@@ -5,7 +5,7 @@ description = "$project_name"
 requires-python = ">=3.12"
 
 dependencies = [
-    "aegra-cli>=$aegra_version",
+    "aegra-cli[mcp]>=$aegra_version",
     "langgraph>=1.2.16",
     "langchain>=0.3.14",
     "langchain-openai>=0.3.0",

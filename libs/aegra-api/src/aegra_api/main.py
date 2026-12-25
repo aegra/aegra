@@ -3,6 +3,7 @@
 import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
 import structlog
@@ -12,11 +13,11 @@ from fastapi.dependencies.utils import get_parameterless_sub_dependant
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute, APIRouter
+from packaging.specifiers import SpecifierSet
 from starlette.requests import HTTPConnection
 from starlette.routing import compile_path
 
 from aegra_api import __version__
-from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
 from aegra_api.api.assistants import router as assistants_router
 from aegra_api.api.crons import router as crons_router
 from aegra_api.api.event_streaming import router as event_streaming_router
@@ -24,7 +25,7 @@ from aegra_api.api.runs import router as runs_router
 from aegra_api.api.stateless_runs import router as stateless_runs_router
 from aegra_api.api.store import router as store_router
 from aegra_api.api.threads import router as threads_router
-from aegra_api.config import CorsConfig, HttpConfig, get_config_dir, load_http_config
+from aegra_api.config import ConfigError, CorsConfig, HttpConfig, get_config_dir, load_http_config
 from aegra_api.core.app_loader import load_custom_app
 from aegra_api.core.auth_deps import require_auth
 from aegra_api.core.auth_enforcement import apply_auth_enforcement
@@ -34,6 +35,7 @@ from aegra_api.core.health import router as health_router
 from aegra_api.core.migrations import run_migrations_async
 from aegra_api.core.redis_manager import redis_manager
 from aegra_api.core.route_merger import (
+    mcp_lifespan,
     merge_exception_handlers,
     merge_lifespans,
 )
@@ -66,6 +68,7 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
 
 setup_logging()
 logger = structlog.getLogger(__name__)
+_MCP_INSTALL_HINT = "Install aegra-api[mcp] or aegra-cli[mcp] to enable /mcp."
 
 # Default CORS headers required for LangGraph SDK stream reconnection
 DEFAULT_EXPOSE_HEADERS = ["Content-Location", "Location"]
@@ -88,7 +91,7 @@ def _log_connection_help(error: Exception) -> None:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """FastAPI lifespan context manager for startup/shutdown"""
     # Resolve the durability default up front: an invalid value fails the boot, not every run.
     get_default_durability()
@@ -175,8 +178,8 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
             await thread_ttl_sweeper.start()
             stack.push_async_callback(thread_ttl_sweeper.stop)
 
-        async with mcp_lifespan():
-            yield
+        await stack.enter_async_context(mcp_lifespan(app))
+        yield
 
 
 # Define core exception handlers
@@ -469,6 +472,28 @@ def _include_core_routers(app: FastAPI) -> None:
     apply_auth_enforcement(app)
 
 
+def _mcp_enabled(http_config: HttpConfig | None) -> bool:
+    """Honor explicit configuration and auto-detect the optional SDK otherwise."""
+    disabled = (http_config or {}).get("disable_mcp")
+    if disabled:
+        return False
+    try:
+        sdk_version = version("mcp")
+    except PackageNotFoundError:
+        sdk_version = None
+    if sdk_version and sdk_version in SpecifierSet(">=1.30,<2"):
+        return True
+
+    if disabled is False:
+        raise ConfigError(_MCP_INSTALL_HINT)
+    logger.warning(
+        "MCP endpoint /mcp is not being served: no compatible MCP SDK is installed. "
+        + _MCP_INSTALL_HINT
+        + " Set http.disable_mcp to true to silence this warning."
+    )
+    return False
+
+
 def create_app() -> FastAPI:
     """Create and configure the FastAPI application.
 
@@ -529,8 +554,13 @@ def create_app() -> FastAPI:
 
         application.get("/")(root_handler)
 
-    # Mount MCP adapter unless disabled
-    if not (http_config or {}).get("disable_mcp", False):
+    application.state.aegra_mcp_enabled = _mcp_enabled(http_config)
+    if application.state.aegra_mcp_enabled:
+        try:
+            from aegra_api.adapters.mcp_adapter import mount_mcp
+        except ImportError as exc:
+            raise ConfigError(_MCP_INSTALL_HINT) from exc
+
         mount_mcp(application, cors_config=cors_config)
 
     setup_prometheus_metrics(application)

@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import anyio
 import pytest
+import redis.asyncio as aioredis
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from aegra_api.services.redis_broker import (
@@ -772,3 +776,128 @@ class TestRedisBrokerManager:
 
             await manager.stop()
             assert manager._running is False
+
+
+class _StubRedisServer:
+    """Speaks just enough RESP2 for pub/sub, so tests use real sockets and a real pool."""
+
+    def __init__(self, stall_on: str | None = None) -> None:
+        self._stall_on = stall_on
+        self.stalled = asyncio.Event()
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            # The client dropping the socket mid-command is what these tests provoke.
+            with suppress(ConnectionError, asyncio.IncompleteReadError):
+                while header := await reader.readline():
+                    args: list[str] = []
+                    for _ in range(int(header[1:])):
+                        size = int((await reader.readline())[1:])
+                        args.append((await reader.readexactly(size + 2))[:-2].decode())
+
+                    command = args[0].upper()
+                    if command == self._stall_on:
+                        self.stalled.set()
+                    elif command == "SUBSCRIBE":
+                        event = json.dumps({"event_id": "evt-1", "payload": ["values", {}]})
+                        writer.write(self._push("subscribe", args[1]) + b":1\r\n")
+                        writer.write(self._push("message", args[1], event))
+                    elif command == "LRANGE":
+                        writer.write(b"*0\r\n")
+                    else:
+                        writer.write(b"+OK\r\n")
+                    await writer.drain()
+        finally:
+            writer.close()
+
+    @staticmethod
+    def _push(*parts: str) -> bytes:
+        body = "".join(f"${len(part)}\r\n{part}\r\n" for part in parts)
+        return f"*3\r\n{body}".encode()
+
+
+@asynccontextmanager
+async def _redis_client(server: _StubRedisServer) -> AsyncIterator[aioredis.Redis]:
+    listener = await asyncio.start_server(server.handle, "127.0.0.1", 0)
+    port = listener.sockets[0].getsockname()[1]
+    client = aioredis.Redis(host="127.0.0.1", port=port, protocol=2, decode_responses=True)
+    try:
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            yield client
+    finally:
+        await client.aclose()
+        listener.close()
+
+
+def _checked_out(client: aioredis.Redis) -> int:
+    return len(client.connection_pool._in_use_connections)
+
+
+class TestPubSubPoolRelease:
+    """A pub/sub consumer that stops early must give its connection back (#845)."""
+
+    def _make_broker(self) -> RedisRunBroker:
+        return RedisRunBroker("run-123", "run-channel", "run-cache", "run-counter")
+
+    @pytest.mark.asyncio
+    async def test_sse_cancel_while_waiting_for_next_event(self) -> None:
+        async with _redis_client(_StubRedisServer()) as client:
+            received = asyncio.Event()
+
+            async def consume() -> None:
+                async for _ in self._make_broker().aiter():
+                    received.set()
+
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(consume)
+                    await received.wait()
+                    await asyncio.sleep(0.02)  # let the consumer block on the next read
+                    tg.cancel_scope.cancel()
+
+            assert _checked_out(client) == 0
+
+    @pytest.mark.asyncio
+    async def test_sse_cancel_during_replay_buffer_check(self) -> None:
+        server = _StubRedisServer(stall_on="LRANGE")
+        async with _redis_client(server) as client:
+
+            async def consume() -> None:
+                async for _ in self._make_broker().aiter():
+                    pass
+
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(consume)
+                    await server.stalled.wait()
+                    tg.cancel_scope.cancel()
+
+            assert _checked_out(client) == 0
+
+    @pytest.mark.asyncio
+    async def test_closing_iterator_early(self) -> None:
+        async with _redis_client(_StubRedisServer()) as client:
+            events = self._make_broker().aiter()
+            async with asyncio.timeout(5):
+                await anext(events)
+                assert _checked_out(client) == 1
+                await events.aclose()
+
+            assert _checked_out(client) == 0
+
+    @pytest.mark.asyncio
+    async def test_cancel_listener_stop(self) -> None:
+        async with _redis_client(_StubRedisServer()) as client:
+            manager = RedisBrokerManager()
+            manager._running = True
+            listener = asyncio.create_task(manager._subscribe_and_handle_cancels())
+            async with asyncio.timeout(5):
+                while _checked_out(client) == 0:
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.02)
+                listener.cancel()
+                with suppress(asyncio.CancelledError):
+                    await listener
+
+            assert _checked_out(client) == 0

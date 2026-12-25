@@ -41,7 +41,10 @@ Filter on `type` instead.
 
 You can send these messages back in run inputs, thread state updates, `command.update`, and `command.goto` inputs.
 When `role` and `type` match for a LangChain message, Aegra drops the duplicate `type` before
-passing the message to LangChain.
+passing the message to LangChain. This applies to any message dict with a known LangChain role,
+including dicts that carry extra keys: the other keys are kept (LangChain may place unknown keys
+in `additional_kwargs`), but the top-level `type` is removed. Custom items whose `role` is not a
+LangChain role are left unchanged.
 
 ### Runs and execution
 

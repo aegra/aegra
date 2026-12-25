@@ -208,6 +208,17 @@ class TestRunCreateInput:
         assert preserved == custom
         assert message["type"] == "human"
 
+    def test_compact_message_with_extra_keys_keeps_them_and_drops_duplicate_type(self) -> None:
+        message = {"type": "human", "role": "human", "content": "hello", "trace_id": "t-1"}
+        request = RunCreate(assistant_id="agent", input={"messages": [message]})
+
+        normalized = request.input["messages"][0]
+        assert normalized == {"role": "human", "content": "hello", "trace_id": "t-1"}
+        assert convert_to_messages([normalized]) == [
+            HumanMessage(content="hello", additional_kwargs={"trace_id": "t-1"})
+        ]
+        assert message["type"] == "human"
+
     def test_single_message_round_trip_keeps_metadata_clean(self) -> None:
         message = {"type": "human", "role": "human", "content": "hello"}
         request = RunCreate(assistant_id="agent", input={"messages": message})

@@ -787,26 +787,26 @@ class _StubRedisServer:
 
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            while header := await reader.readline():
-                args: list[str] = []
-                for _ in range(int(header[1:])):
-                    size = int((await reader.readline())[1:])
-                    args.append((await reader.readexactly(size + 2))[:-2].decode())
+            # The client dropping the socket mid-command is what these tests provoke.
+            with suppress(ConnectionError, asyncio.IncompleteReadError):
+                while header := await reader.readline():
+                    args: list[str] = []
+                    for _ in range(int(header[1:])):
+                        size = int((await reader.readline())[1:])
+                        args.append((await reader.readexactly(size + 2))[:-2].decode())
 
-                command = args[0].upper()
-                if command == self._stall_on:
-                    self.stalled.set()
-                elif command == "SUBSCRIBE":
-                    event = json.dumps({"event_id": "evt-1", "payload": ["values", {}]})
-                    writer.write(self._push("subscribe", args[1]) + b":1\r\n")
-                    writer.write(self._push("message", args[1], event))
-                elif command == "LRANGE":
-                    writer.write(b"*0\r\n")
-                else:
-                    writer.write(b"+OK\r\n")
-                await writer.drain()
-        except (ConnectionError, asyncio.IncompleteReadError):
-            pass
+                    command = args[0].upper()
+                    if command == self._stall_on:
+                        self.stalled.set()
+                    elif command == "SUBSCRIBE":
+                        event = json.dumps({"event_id": "evt-1", "payload": ["values", {}]})
+                        writer.write(self._push("subscribe", args[1]) + b":1\r\n")
+                        writer.write(self._push("message", args[1], event))
+                    elif command == "LRANGE":
+                        writer.write(b"*0\r\n")
+                    else:
+                        writer.write(b"+OK\r\n")
+                    await writer.drain()
         finally:
             writer.close()
 

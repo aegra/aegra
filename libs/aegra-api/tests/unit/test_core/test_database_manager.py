@@ -350,13 +350,17 @@ async def test_upgrade_closes_connection_on_setup_failure() -> None:
         patch("aegra_api.core.database.AsyncPostgresStore") as store,
     ):
         conn = connect.return_value.__aenter__.return_value
-        saver.return_value.setup = AsyncMock()
+        order: list[str] = []
+        conn.execute = AsyncMock(side_effect=lambda *args, **kwargs: order.append("lock"))
+        saver.return_value.setup = AsyncMock(side_effect=lambda *args, **kwargs: order.append("saver"))
         store.return_value.setup = AsyncMock(side_effect=RuntimeError("setup failed"))
         with pytest.raises(RuntimeError, match="setup failed"):
             await upgrade_langgraph_schema()
 
         assert connect.await_args.args == (settings.db.database_url_sync,)
         assert connect.await_args.kwargs["autocommit"] is True
+        conn.execute.assert_awaited_once_with("SELECT pg_advisory_lock(%s)", (0x41454752414C4701,))
+        assert order == ["lock", "saver"]
         saver.assert_called_once_with(conn=conn)
         store.assert_called_once_with(conn=conn, index=None)
         saver.return_value.setup.assert_awaited_once_with()

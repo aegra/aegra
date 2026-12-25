@@ -218,6 +218,8 @@ RUN_MIGRATIONS_ON_STARTUP=false
 
 With this setting, startup opens the database pools and skips both Alembic and LangGraph schema setup. Run `aegra db upgrade` before deploying replicas, even if Alembic is already at head. The command also migrates the checkpointer and store tables. Use the same store configuration as the replicas so the job creates any configured search index. The migration role needs schema creation privileges. Grant the runtime role access to the resulting tables.
 
+`aegra db upgrade` holds a session-level PostgreSQL advisory lock while applying LangGraph migrations, so run the upgrade job over a direct or session-pooled connection rather than a transaction-pooling proxy such as PgBouncer.
+
 Run migrations once per release using one of:
 
 - **Helm pre-upgrade Job** that runs `aegra db upgrade` (recommended)

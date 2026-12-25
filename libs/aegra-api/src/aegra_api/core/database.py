@@ -13,6 +13,10 @@ from aegra_api.settings import settings
 
 logger = structlog.get_logger(__name__)
 
+# Session-level PostgreSQL advisory lock key for out-of-band LangGraph schema setup.
+# ASCII "AEGRALG" plus 0x01; held on the dedicated connection until it closes.
+_LANGGRAPH_SETUP_LOCK_KEY = 0x41454752414C4701
+
 
 async def _setup_schema(checkpointer: AsyncPostgresSaver, store: AsyncPostgresStore) -> None:
     await checkpointer.setup()
@@ -20,12 +24,20 @@ async def _setup_schema(checkpointer: AsyncPostgresSaver, store: AsyncPostgresSt
 
 
 async def upgrade_langgraph_schema() -> None:
-    """Apply LangGraph migrations from the CLI without opening the application pools."""
+    """Apply LangGraph migrations from the CLI without opening the application pools.
+
+    Uses a session-level advisory lock, so run upgrades over a direct or
+    session-pooled PostgreSQL connection rather than a transaction-pooling proxy.
+    """
     store_config = load_store_config()
     index = store_config.get("index") if store_config else None
     async with await AsyncConnection.connect(
         settings.db.database_url_sync, autocommit=True, prepare_threshold=None, row_factory=dict_row
     ) as conn:
+        # Serialize concurrent upgrade jobs, such as per-replica init containers.
+        # The lock stays on this connection until it closes; LangGraph's migrations
+        # include CREATE INDEX CONCURRENTLY, so setup cannot run inside a transaction.
+        await conn.execute("SELECT pg_advisory_lock(%s)", (_LANGGRAPH_SETUP_LOCK_KEY,))
         await _setup_schema(AsyncPostgresSaver(conn=conn), AsyncPostgresStore(conn=conn, index=index))
 
 

@@ -578,11 +578,11 @@ def test_stateless_run_cannot_bypass_thread_handler(monkeypatch: pytest.MonkeyPa
     cleanup that this mocked app cannot serve.
     """
     auth = Auth()
-    seen: list[tuple[str, str]] = []
+    seen: list[tuple[str, str, str | None]] = []
 
     @auth.on.threads
     async def deny_threads(ctx: Any, value: Any) -> bool:
-        seen.append((ctx.resource, ctx.action))
+        seen.append((ctx.resource, ctx.action, value.get("protocol")))
         return False
 
     app = _build_app(auth, monkeypatch)
@@ -590,7 +590,9 @@ def test_stateless_run_cannot_bypass_thread_handler(monkeypatch: pytest.MonkeyPa
     with TestClient(app, raise_server_exceptions=False) as client:
         client.post("/runs", json={"assistant_id": "agent", "input": {}})
 
-    assert ("threads", "create_run") in seen, "a stateless run reached execution without consulting @auth.on.threads"
+    assert ("threads", "create_run", "v1") in seen, (
+        "a stateless run reached execution without consulting @auth.on.threads"
+    )
 
 
 def test_enforcer_authenticates_rather_than_reading_an_unset_scope() -> None:
@@ -678,6 +680,19 @@ def test_v2_run_start_authorizes_like_v1_run_create(
         ("assistants", "read", "restricted-agent"),
         ("threads", "read", None),
     ]
+
+
+def test_v2_stream_handler_can_deny_checkpoint_subscriptions(monkeypatch: pytest.MonkeyPatch) -> None:
+    auth = Auth()
+
+    @auth.on.threads.read
+    async def allow_channels(ctx: Any, value: Any) -> bool:
+        return value.get("protocol") != "v2" or "checkpoints" not in value["channels"]
+
+    with TestClient(_build_app(auth, monkeypatch)) as client:
+        response = client.post("/threads/t-1/stream/events", json={"channels": ["messages", "checkpoints"]})
+
+    assert response.status_code == 403
 
 
 def test_v2_run_start_denied_by_create_run_handler_starts_no_run(

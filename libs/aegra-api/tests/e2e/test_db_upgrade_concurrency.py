@@ -12,18 +12,31 @@ from aegra_api.core import database
 from aegra_api.settings import settings
 
 
+def _lock_identity() -> tuple[int, int]:
+    key = database._LANGGRAPH_SETUP_LOCK_KEY
+    return (key >> 32) & 0xFFFFFFFF, key & 0xFFFFFFFF
+
+
+async def _count_matching_locks(observer: psycopg.AsyncConnection, *, waiter: bool) -> int:
+    classid, objid = _lock_identity()
+    cursor = await observer.execute(
+        "SELECT count(*) FROM pg_locks "
+        "WHERE locktype = 'advisory' "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+        "AND classid = %s AND objid = %s AND objsubid = 1 "
+        "AND (NOT %s OR NOT granted)",
+        (classid, objid, waiter),
+    )
+    row = await cursor.fetchone()
+    assert row is not None
+    return int(row[0])
+
+
 async def _wait_for_advisory_waiter(observer: psycopg.AsyncConnection, timeout: float = 10.0) -> None:
-    """Wait until another database session is blocked on an advisory lock."""
+    """Wait until another session is blocked on this upgrade lock."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        cursor = await observer.execute(
-            "SELECT count(*) FROM pg_locks "
-            "WHERE locktype = 'advisory' AND NOT granted "
-            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
-        )
-        row = await cursor.fetchone()
-        assert row is not None
-        if row[0]:
+        if await _count_matching_locks(observer, waiter=True):
             return
         await asyncio.sleep(0.05)
     raise AssertionError("upgrade did not block on the advisory lock")
@@ -32,23 +45,19 @@ async def _wait_for_advisory_waiter(observer: psycopg.AsyncConnection, timeout: 
 @pytest.mark.e2e
 async def test_concurrent_upgrade_waits_for_the_lock_holder() -> None:
     """A second upgrade waits while the first holds the session advisory lock."""
-    holder = await psycopg.AsyncConnection.connect(settings.db.database_url_sync, autocommit=True)
-    holder_closed = False
-    upgrade = asyncio.create_task(database.upgrade_langgraph_schema())
+    upgrade: asyncio.Task[None] | None = None
     try:
-        await holder.execute("SELECT pg_advisory_lock(%s)", (database._LANGGRAPH_SETUP_LOCK_KEY,))
-        await _wait_for_advisory_waiter(holder)
-        assert not upgrade.done()
-
-        await holder.close()
-        holder_closed = True
+        async with await psycopg.AsyncConnection.connect(settings.db.database_url_sync, autocommit=True) as holder:
+            await holder.execute("SELECT pg_advisory_lock(%s)", (database._LANGGRAPH_SETUP_LOCK_KEY,))
+            upgrade = asyncio.create_task(database.upgrade_langgraph_schema())
+            await _wait_for_advisory_waiter(holder)
+            assert not upgrade.done()
 
         await asyncio.wait_for(upgrade, timeout=30.0)
     finally:
-        if not holder_closed:
-            await holder.close()
-        if not upgrade.done():
-            upgrade.cancel()
+        if upgrade is not None:
+            if not upgrade.done():
+                upgrade.cancel()
             await asyncio.gather(upgrade, return_exceptions=True)
 
 
@@ -86,6 +95,7 @@ async def test_failed_upgrade_releases_the_lock_for_the_next_attempt(monkeypatch
             with pytest.raises(RuntimeError, match="setup failed"):
                 await asyncio.wait_for(first, timeout=10.0)
             await asyncio.wait_for(second, timeout=30.0)
+            assert await _count_matching_locks(observer, waiter=False) == 0
         finally:
             await observer.close()
 

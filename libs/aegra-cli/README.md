@@ -127,7 +127,7 @@ aegra dev [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host HOST` | `127.0.0.1` | Host to bind the server to |
+| `--host HOST` | `127.0.0.1` | Host to bind the server to (`HOST` in `.env` overrides the default) |
 | `--port PORT` | `2026` | Port to bind the server to |
 | `--app APP` | `aegra_api.main:app` | Application import path |
 | `-c, --config PATH` | | Path to aegra.json config file |
@@ -154,7 +154,7 @@ aegra dev --config ./aegra.json --env-file ./.env
 aegra dev --no-db-check
 ```
 
-The server automatically restarts when code changes are detected.
+The server automatically restarts when code changes are detected. It prints a warning when it binds to a non-loopback address and `aegra.json` has no `auth.path`.
 
 ---
 
@@ -170,7 +170,7 @@ aegra serve [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host HOST` | `0.0.0.0` | Host to bind the server to |
+| `--host HOST` | `0.0.0.0` | Host to bind the server to (`HOST` in `.env` overrides the default) |
 | `--port PORT` | `2026` | Port to bind the server to |
 | `--app APP` | `aegra_api.main:app` | Application import path |
 | `-c, --config PATH` | | Path to aegra.json config file |
@@ -273,8 +273,8 @@ REDIS_PASSWORD=change-me
 # Authentication
 AUTH_TYPE=noop  # Options: noop, custom
 
-# Server (for aegra dev)
-HOST=0.0.0.0
+# Server
+# HOST=0.0.0.0  # Unset: aegra dev uses 127.0.0.1, aegra serve uses 0.0.0.0
 PORT=2026
 
 # Configuration

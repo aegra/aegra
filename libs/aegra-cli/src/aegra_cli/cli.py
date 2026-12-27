@@ -199,6 +199,24 @@ def get_project_slug(config_path: Path | None) -> str:
     return slugify(Path.cwd().name)
 
 
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def _has_auth_path(config_path: Path) -> bool:
+    """True when the config names an auth module. The server loads it even with AUTH_TYPE=noop."""
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        # The server reports a broken config itself.
+        return False
+    auth = config.get("auth") if isinstance(config, dict) else None
+    return isinstance(auth, dict) and bool(auth.get("path"))
+
+
 def ensure_docker_files(project_path: Path, slug: str) -> Path:
     """Ensure docker-compose.yml and Dockerfile exist.
 
@@ -440,6 +458,14 @@ def dev(
             border_style="green",
         )
     )
+
+    # .env files copied from older examples still carry HOST=0.0.0.0.
+    if not _is_loopback(host) and not _has_auth_path(resolved_config):
+        console.print(
+            f"[yellow]Warning:[/yellow] No auth configured and the server listens on {host}, "
+            "so any machine that can reach it can call the API.\n"
+            "[dim]For local use, remove HOST from .env or pass --host 127.0.0.1.[/dim]"
+        )
 
     # Build command. If debug_port is provided, wrap uvicorn with debugpy.
     cmd_uvicorn = ["-m", "uvicorn", app, "--host", host, "--port", str(port)]

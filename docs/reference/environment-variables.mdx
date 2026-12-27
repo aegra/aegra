@@ -94,7 +94,7 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `HOST` | `0.0.0.0` | Server host |
+| `HOST` | unset | Address the server binds to. When unset, `aegra dev` uses `127.0.0.1` and `aegra serve` uses `0.0.0.0`. The `--host` flag wins over it. The generated API container reads `.env` too, so `HOST=127.0.0.1` there makes it unreachable from outside |
 | `PORT` | `2026` | Server port |
 | `SERVER_URL` | `http://localhost:2026` | Public-facing server URL |
 

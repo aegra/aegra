@@ -20,6 +20,7 @@ from aegra_cli.cli import (
     get_project_slug,
 )
 from aegra_cli.env import load_env_file
+from aegra_cli.templates import render_env_example
 from aegra_cli.utils.container_runtime import (
     ContainerRuntime,
     ProjectOwnership,
@@ -71,6 +72,17 @@ def create_mock_popen(returncode: int = 0):
     mock_process.wait.return_value = returncode
     mock_process.returncode = returncode
     return mock_process
+
+
+def _shipped_env_example(source: str) -> str:
+    if source == "template":
+        return render_env_example({"slug": "my_app"})
+    repo_root = Path(__file__).resolve().parents[3]
+    return (repo_root / ".env.example").read_text(encoding="utf-8")
+
+
+def _bound_host(argv: list[str]) -> str:
+    return argv[argv.index("--host") + 1]
 
 
 class ServeLaunch:
@@ -297,6 +309,93 @@ class TestDevCommand:
                 call_args = mock_popen.call_args[0][0]
                 host_idx = call_args.index("--host")
                 assert call_args[host_idx + 1] == "0.0.0.0"
+
+    @pytest.mark.parametrize("source", ["repo", "template"])
+    def test_dev_binds_loopback_with_shipped_env_example(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source: str,
+    ) -> None:
+        """The .env that dev copies from .env.example must not widen the default bind."""
+        monkeypatch.delenv("HOST", raising=False)
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            Path(".env.example").write_text(_shipped_env_example(source), encoding="utf-8")
+
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch("aegra_cli.cli.subprocess.Popen") as mock_popen,
+            ):
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check"])
+
+            assert result.exit_code == 0, result.output
+            assert Path(".env").exists()
+            assert _bound_host(mock_popen.call_args[0][0]) == "127.0.0.1"
+            assert "No auth configured" not in result.output
+
+    @pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5", "my-laptop.local"])
+    def test_dev_warns_when_env_host_is_not_loopback_without_auth(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        host: str,
+    ) -> None:
+        monkeypatch.delenv("HOST", raising=False)
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            Path(".env").write_text(f"AUTH_TYPE=noop\nHOST={host}\n")
+
+            with (
+                patch.dict(os.environ, {}, clear=False),
+                patch("aegra_cli.cli.subprocess.Popen") as mock_popen,
+            ):
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check"])
+
+            assert result.exit_code == 0, result.output
+            assert _bound_host(mock_popen.call_args[0][0]) == host
+            assert "No auth configured" in result.output
+
+    @pytest.mark.parametrize(
+        ("host", "config"),
+        [
+            ("127.0.0.1", '{"graphs": {}}'),
+            ("::1", '{"graphs": {}}'),
+            ("localhost", '{"graphs": {}}'),
+            ("0.0.0.0", '{"graphs": {}, "auth": {"path": "./auth.py:auth"}}'),
+        ],
+    )
+    def test_dev_does_not_warn_on_loopback_or_with_auth(
+        self, cli_runner: CliRunner, tmp_path: Path, host: str, config: str
+    ) -> None:
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text(config)
+
+            with patch("aegra_cli.cli.subprocess.Popen") as mock_popen:
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check", "--host", host])
+
+            assert result.exit_code == 0, result.output
+            assert _bound_host(mock_popen.call_args[0][0]) == host
+            assert "No auth configured" not in result.output
+
+    @pytest.mark.parametrize("config", ["not json", "[]", '{"graphs": {}, "auth": null}'])
+    def test_dev_warns_and_starts_when_config_has_no_readable_auth(
+        self, cli_runner: CliRunner, tmp_path: Path, config: str
+    ) -> None:
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text(config)
+
+            with patch("aegra_cli.cli.subprocess.Popen") as mock_popen:
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check", "--host", "0.0.0.0"])
+
+            assert result.exit_code == 0, result.output
+            assert "No auth configured" in result.output
 
     def test_dev_custom_app(self, cli_runner: CliRunner, tmp_path: Path) -> None:
         """Test that dev command accepts custom app path."""
@@ -1527,6 +1626,27 @@ class TestServeCommand:
                 cmd = serve_launch.argv
                 host_idx = cmd.index("--host")
                 assert cmd[host_idx + 1] == "192.168.1.5"
+
+    @pytest.mark.parametrize("source", ["repo", "template"])
+    def test_serve_binds_all_interfaces_with_shipped_env_example(
+        self,
+        cli_runner: CliRunner,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        serve_launch: ServeLaunch,
+        source: str,
+    ) -> None:
+        """The container runs serve with .env as its env_file and must stay reachable."""
+        monkeypatch.delenv("HOST", raising=False)
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            Path(".env").write_text(_shipped_env_example(source), encoding="utf-8")
+
+            with patch.dict(os.environ, {}, clear=False):
+                result = cli_runner.invoke(cli, ["serve"])
+
+            assert result.exit_code == 0, result.output
+            assert _bound_host(serve_launch.argv) == "0.0.0.0"
 
     def test_serve_uvicorn_not_installed(
         self, cli_runner: CliRunner, tmp_path: Path, serve_launch: ServeLaunch

@@ -29,7 +29,7 @@ What it does:
 <Accordion title="aegra dev options">
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host` | `127.0.0.1` | Host to bind to |
+| `--host` | `127.0.0.1` | Host to bind to. `HOST` in the environment or `.env` overrides the default |
 | `--port` | `2026` | Port to bind to |
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 | `--env-file` / `-e` | `.env` | Path to `.env` file |
@@ -117,7 +117,7 @@ This runs uvicorn directly without starting PostgreSQL. You provide a running da
 <Accordion title="aegra serve options">
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host` | `0.0.0.0` | Host to bind to |
+| `--host` | `0.0.0.0` | Host to bind to. `HOST` in the environment or `.env` overrides the default |
 | `--port` | `2026` | Port to bind to |
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 </Accordion>

@@ -52,7 +52,7 @@ What it does:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host` | `127.0.0.1` | Host to bind to |
+| `--host` | `127.0.0.1` | Host to bind to. `HOST` in the environment or `.env` overrides the default |
 | `--port` | `2026` | Port to bind to |
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 | `--env-file` / `-e` | `.env` | Path to `.env` file |
@@ -62,6 +62,10 @@ What it does:
 | `--debug-port` | — | When set, run the server under `debugpy` and listen on this port (enables remote debugging) |
 | `--wait-for-client` | `false` | When used with `--debug-port`, `debugpy` will wait for a debugger client to attach before starting the app |
 | `--debug-host` | - | Host for the debugger to bind to (defaults to loopback). Binding to a non-loopback address is unsafe. |
+
+<Note>
+`aegra dev` prints a warning when it binds to a non-loopback address and `aegra.json` has no `auth.path`, because any machine that can reach the port can then call the API. A `.env` copied from an example shipped with 0.14.0 or earlier contains `HOST=0.0.0.0`. Remove that line to listen on `127.0.0.1` only.
+</Note>
 
 ---
 
@@ -82,7 +86,7 @@ What it does:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host` | `0.0.0.0` | Host to bind to |
+| `--host` | `0.0.0.0` | Host to bind to. `HOST` in the environment or `.env` overrides the default |
 | `--port` | From env or `2026` | Port to bind to |
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 

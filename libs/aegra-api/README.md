@@ -101,7 +101,7 @@ POSTGRES_DB=aegra
 AUTH_TYPE=noop  # Options: noop, custom
 
 # Server
-HOST=0.0.0.0
+# HOST=0.0.0.0  # Unset: aegra dev uses 127.0.0.1, aegra serve uses 0.0.0.0
 PORT=2026
 
 # Configuration

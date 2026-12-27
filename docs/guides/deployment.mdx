@@ -54,9 +54,9 @@ What it does:
 6. Workers start automatically and begin processing runs from the Redis job queue — see the [worker architecture guide](/guides/worker-architecture) for details on job dispatch, concurrency, and crash recovery
 
 The generated `docker-compose.yml` includes:
-- PostgreSQL with pgvector
-- Redis for job dispatch, SSE pub/sub, and crash recovery
-- Your app container built from `Dockerfile`
+- PostgreSQL with pgvector, published on `127.0.0.1` only. `POSTGRES_PASSWORD` must be set; `aegra init` writes a random one into `.env`
+- Redis for job dispatch, SSE pub/sub, and crash recovery, not published to the host and protected by `REDIS_PASSWORD` (also generated into `.env`)
+- Your app container built from `Dockerfile`, the only service published on all interfaces
 - Health checks on both PostgreSQL and the API
 - `restart: unless-stopped` on all services — containers automatically restart on crashes or failed health checks, but respect manual `docker compose stop`
 - Volume mounts for your source code and config

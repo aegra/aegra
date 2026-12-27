@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from click.testing import CliRunner
+from dotenv import dotenv_values
 
 from aegra_cli.cli import (
     cli,
@@ -377,6 +378,46 @@ class TestDevCommand:
 
                 assert result.exit_code == 0
                 assert "Loaded environment from" in result.output
+
+    def test_dev_creates_env_with_random_passwords_from_blank_example(
+        self, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            Path(".env.example").write_text(
+                "POSTGRES_USER=myapp\nPOSTGRES_PASSWORD=\nREDIS_PASSWORD=\n", encoding="utf-8"
+            )
+
+            with (
+                patch("aegra_cli.cli.subprocess.Popen") as mock_popen,
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check"])
+
+            assert result.exit_code == 0
+            env = dotenv_values(".env")
+            assert env["POSTGRES_USER"] == "myapp"
+            assert env["POSTGRES_PASSWORD"] and len(env["POSTGRES_PASSWORD"]) >= 32
+            assert env["REDIS_PASSWORD"] and len(env["REDIS_PASSWORD"]) >= 32
+            assert env["POSTGRES_PASSWORD"] != env["REDIS_PASSWORD"]
+            assert "POSTGRES_PASSWORD=\n" in Path(".env.example").read_text(encoding="utf-8")
+
+    def test_dev_keeps_existing_env_untouched(self, cli_runner: CliRunner, tmp_path: Path) -> None:
+        with cli_runner.isolated_filesystem(temp_dir=tmp_path):
+            Path("aegra.json").write_text('{"graphs": {}}')
+            Path(".env.example").write_text("POSTGRES_PASSWORD=\n", encoding="utf-8")
+            Path(".env").write_text("POSTGRES_PASSWORD=\n", encoding="utf-8")
+
+            with (
+                patch("aegra_cli.cli.subprocess.Popen") as mock_popen,
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                mock_popen.return_value = create_mock_popen(0)
+                result = cli_runner.invoke(cli, ["dev", "--no-db-check"])
+
+            assert result.exit_code == 0
+            assert Path(".env").read_text(encoding="utf-8") == "POSTGRES_PASSWORD=\n"
 
     def test_dev_with_debug_port_wraps_debugpy(self, cli_runner: CliRunner, tmp_path: Path) -> None:
         """Test that providing --debug-port wraps uvicorn with debugpy listen."""

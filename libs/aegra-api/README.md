@@ -35,7 +35,7 @@ aegra init
 cd <your-project>
 
 # Configure environment
-cp .env.example .env
+# .env was created by aegra init with random DB and Redis passwords
 # Add your OPENAI_API_KEY to .env
 
 # Install dependencies and start developing
@@ -53,7 +53,7 @@ pip install aegra-api
 
 # Set environment variables
 export POSTGRES_USER=aegra
-export POSTGRES_PASSWORD=aegra_secret
+export POSTGRES_PASSWORD=change-me
 export POSTGRES_HOST=localhost
 export POSTGRES_DB=aegra
 
@@ -93,7 +93,7 @@ The description is used for the graph's default assistant and synchronized on st
 ```bash
 # Database
 POSTGRES_USER=aegra
-POSTGRES_PASSWORD=aegra_secret
+POSTGRES_PASSWORD=change-me
 POSTGRES_HOST=localhost
 POSTGRES_DB=aegra
 

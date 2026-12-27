@@ -4,7 +4,6 @@ import importlib.util
 import ipaddress
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from aegra_cli.commands import init
 from aegra_cli.commands.db import db
 from aegra_cli.env import load_env_file
 from aegra_cli.templates import (
+    fill_env_secrets,
     get_docker_compose,
     get_dockerfile,
     slugify,
@@ -376,7 +376,8 @@ def dev(
         dot_env = resolved_config.parent / ".env"
         dot_env_example = resolved_config.parent / ".env.example"
         if not dot_env.exists() and dot_env_example.exists():
-            shutil.copy2(dot_env_example, dot_env)
+            example_text = dot_env_example.read_text(encoding="utf-8")
+            dot_env.write_text(fill_env_secrets(example_text), encoding="utf-8")
             console.print(f"[cyan]Created[/cyan] {dot_env} [dim](copied from .env.example)[/dim]")
 
     loaded_env = load_env_file(env_file)

@@ -3,7 +3,7 @@ title: "Environment variables"
 description: "Complete reference for all Aegra environment variables."
 ---
 
-Aegra is configured through environment variables in your `.env` file. Copy `.env.example` as a starting point:
+Aegra is configured through environment variables in your `.env` file. `aegra init` creates one with random `POSTGRES_PASSWORD` and `REDIS_PASSWORD` values, and `aegra dev` does the same from `.env.example` when `.env` is missing. Otherwise copy `.env.example` as a starting point:
 
 ```bash
 cp .env.example .env
@@ -74,7 +74,7 @@ POSTGRES_USER=user
 | `DATABASE_URL` | — | Full PostgreSQL connection string. Supports comma-separated hosts for [high availability](/guides/high-availability) (e.g. `host1:5432,host2:5432`) |
 | `POSTGRES_DB` | `aegra` | Database name |
 | `POSTGRES_HOST` | `localhost` | Database host |
-| `POSTGRES_PASSWORD` | `password` | Database password |
+| `POSTGRES_PASSWORD` | `password` | Database password. `aegra init` writes a random one into `.env`, and the generated `docker-compose.yml` refuses to start without it |
 | `POSTGRES_PORT` | `5432` | Port for direct connections and Docker's host mapping; the Compose API container always connects on internal port `5432` |
 | `POSTGRES_USER` | `user` | Database user |
 | `DB_ECHO_LOG` | `false` | Log all SQL statements |
@@ -127,6 +127,7 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 |----------|---------|-------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis for multi-instance SSE streaming and worker job dispatch |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. `redis+sentinel://` connects through Sentinel -- see below |
+| `REDIS_PASSWORD` | — | Read only by the `docker-compose.yml` that `aegra init` generates: it starts Redis with this password and builds the API container's `REDIS_URL` from it. `aegra init` writes a random one into `.env` |
 | `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Prefix for Redis pub/sub channels |
 | `REDIS_MAX_CONNECTIONS` | `250` | Maximum Redis connection pool size |
 

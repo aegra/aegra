@@ -31,7 +31,7 @@ aegra init
 
 # Follow the printed next steps
 cd <your-project>
-cp .env.example .env     # Add your OPENAI_API_KEY
+# Add your OPENAI_API_KEY to .env (init wrote it with random DB and Redis passwords)
 uv sync                  # Install dependencies
 uv run aegra dev         # Start PostgreSQL + dev server
 ```
@@ -100,6 +100,7 @@ aegra init --force
 - `aegra.json` - Graph configuration
 - `pyproject.toml` - Python project configuration
 - `.env.example` - Environment variable template
+- `.env` - Local settings with random `POSTGRES_PASSWORD` and `REDIS_PASSWORD` (never overwritten, even with `--force`)
 - `.gitignore` - Git ignore rules
 - `README.md` - Project readme
 - `src/<slug>/__init__.py` - Package init file
@@ -262,9 +263,12 @@ The CLI respects the following environment variables (typically set via `.env` f
 ```bash
 # Database
 POSTGRES_USER=aegra
-POSTGRES_PASSWORD=aegra_secret
+POSTGRES_PASSWORD=change-me  # aegra init writes a random one
 POSTGRES_HOST=localhost
 POSTGRES_DB=aegra
+
+# Redis password for the generated docker-compose.yml (aegra init writes a random one)
+REDIS_PASSWORD=change-me
 
 # Authentication
 AUTH_TYPE=noop  # Options: noop, custom

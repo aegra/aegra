@@ -26,7 +26,9 @@ aegra init              # Prompts for location, template, and name
 aegra init ./my-agent   # Create at path (still prompts for template)
 ```
 
-Generates the project structure including `aegra.json`, `Dockerfile`, `docker-compose.yml`, `.env.example`, and a starter graph based on the selected template.
+Generates the project structure including `aegra.json`, `Dockerfile`, `docker-compose.yml`, `.env.example`, and a starter graph based on the selected template. It also writes `.env` with a random `POSTGRES_PASSWORD` and `REDIS_PASSWORD`. An existing `.env` is never overwritten, even with `--force`, because PostgreSQL keeps the password its data volume was created with.
+
+The generated `docker-compose.yml` publishes PostgreSQL on `127.0.0.1` only and does not publish Redis. Redis requires `REDIS_PASSWORD`, and the API container reaches both over the compose network.
 
 **Templates:**
 - **simple-chatbot** — Basic conversational agent

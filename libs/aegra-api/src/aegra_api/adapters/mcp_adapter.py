@@ -83,7 +83,12 @@ def _fit_tool_name(base: str, *parts: str) -> str:
     return f"{stem}_{suffix}"
 
 
-def tool_name_for_assistant(assistant: Assistant, taken: set[str]) -> str:
+def tool_name_for_assistant(
+    assistant: Assistant,
+    taken: set[str],
+    *,
+    counters: dict[tuple[str, int], int] | None = None,
+) -> str:
     """Assign a tool name; on collision append a short ``assistant_id`` suffix."""
     base = clean_tool_name(assistant.name)
     if base not in taken:
@@ -92,11 +97,22 @@ def tool_name_for_assistant(assistant: Assistant, taken: set[str]) -> str:
     candidate = _fit_tool_name(base, suffix)
     if candidate not in taken:
         return candidate
+    # Share ``counters`` across one naming pass: it skips numbers already seen taken for a
+    # prefix, so N colliding assistants cost O(N) instead of O(N^2). Names stay identical.
+    counters = {} if counters is None else counters
     n = 2
     while True:
-        numbered = _fit_tool_name(base, suffix, str(n))
+        digits = str(n)
+        numbered = _fit_tool_name(base, suffix, digits)
+        key = (numbered[: -len(digits)], len(digits))
+        resume = counters.get(key, n)
+        if resume > n:
+            n = resume
+            continue
         if numbered not in taken:
+            counters[key] = n
             return numbered
+        counters[key] = n + 1
         n += 1
 
 
@@ -265,10 +281,11 @@ async def _tools_from_assistants(
     service: AssistantService,
     *,
     taken: set[str],
+    counters: dict[tuple[str, int], int],
 ) -> list[mcp_types.Tool]:
     tools: list[mcp_types.Tool] = []
     for assistant in assistants:
-        name = tool_name_for_assistant(assistant, taken)
+        name = tool_name_for_assistant(assistant, taken, counters=counters)
         # Reserve before schema lookup so list/call naming stays aligned when schema fails.
         taken.add(name)
         schema = await _input_schema_for_assistant(service, assistant)
@@ -299,9 +316,10 @@ async def _list_tools_for_user(user: User, *, cursor: str | None) -> mcp_types.L
         prior = await _fetch_assistants_up_to(service, limit=offset)
         page = await _fetch_assistants_page(service, offset=offset, limit=_TOOL_PAGE_SIZE)
         taken: set[str] = set()
+        counters: dict[tuple[str, int], int] = {}
         for assistant in prior:
-            taken.add(tool_name_for_assistant(assistant, taken))
-        tools = await _tools_from_assistants(page, service, taken=taken)
+            taken.add(tool_name_for_assistant(assistant, taken, counters=counters))
+        tools = await _tools_from_assistants(page, service, taken=taken, counters=counters)
         next_cursor = str(offset + _TOOL_PAGE_SIZE) if len(page) >= _TOOL_PAGE_SIZE else None
         return mcp_types.ListToolsResult(tools=tools, nextCursor=next_cursor)
 
@@ -309,11 +327,12 @@ async def _list_tools_for_user(user: User, *, cursor: str | None) -> mcp_types.L
 async def _resolve_assistant_for_tool(service: AssistantService, tool_name: str) -> Assistant:
     """Find the assistant that list would expose under ``tool_name`` (same naming rules)."""
     taken: set[str] = set()
+    counters: dict[tuple[str, int], int] = {}
     offset = 0
     while True:
         batch = await _fetch_assistants_page(service, offset=offset, limit=100)
         for assistant in batch:
-            name = tool_name_for_assistant(assistant, taken)
+            name = tool_name_for_assistant(assistant, taken, counters=counters)
             taken.add(name)
             if name == tool_name:
                 return assistant

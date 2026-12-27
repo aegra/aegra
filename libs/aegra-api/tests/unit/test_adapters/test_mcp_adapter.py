@@ -1,6 +1,7 @@
 """Unit tests for the MCP adapter helpers and handlers."""
 
 import json
+import time
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -103,6 +104,66 @@ def test_tool_name_collision_with_max_length_names_terminates() -> None:
     assert len(name2) <= 128
     assert len(name3) <= 128
     assert len({name1, name2, name3}) == 3
+
+
+def _name_all(assistants: list[Assistant], *, share_counters: bool) -> list[str]:
+    taken: set[str] = set()
+    counters: dict[tuple[str, int], int] = {}
+    names: list[str] = []
+    for assistant in assistants:
+        name = tool_name_for_assistant(assistant, taken, counters=counters if share_counters else None)
+        taken.add(name)
+        names.append(name)
+    return names
+
+
+def test_naming_10000_assistants_sharing_name_and_id_prefix_is_fast_and_unique() -> None:
+    assistants = [_assistant(assistant_id=f"aaaaaaaa-{i:06d}", name="x") for i in range(10_000)]
+
+    start = time.perf_counter()
+    names = _name_all(assistants, share_counters=True)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0
+    assert len(set(names)) == 10_000
+    assert names[:3] == ["x", "x_aaaaaaaa", "x_aaaaaaaa_2"]
+    assert names[-1] == "x_aaaaaaaa_9999"
+
+
+def test_naming_long_names_that_truncate_to_one_stem_is_fast_and_unique() -> None:
+    # Distinct 128-char bases whose suffixed forms truncate to the same stem share one numbered namespace.
+    assistants = [
+        _assistant(assistant_id=f"aaaaaaaa-{i:06d}-{copy}", name="A" * 119 + f"{i:09d}")
+        for i in range(5_000)
+        for copy in range(2)
+    ]
+
+    start = time.perf_counter()
+    names = _name_all(assistants, share_counters=True)
+    elapsed = time.perf_counter() - start
+
+    assert elapsed < 1.0
+    assert len(set(names)) == len(assistants)
+    assert all(len(name) <= 128 for name in names)
+
+
+def test_shared_counters_give_the_same_names_as_probing_from_two() -> None:
+    assistants = (
+        [_assistant(assistant_id=f"aaaaaaaa-{i:04d}", name="x") for i in range(120)]
+        + [
+            _assistant(assistant_id="pre-1", name="x_bbbbbbbb_3"),
+            _assistant(assistant_id="pre-2", name="x_bbbbbbbb_11"),
+        ]
+        + [_assistant(assistant_id=f"bbbbbbbb-{i:04d}", name="x") for i in range(30)]
+        + [
+            _assistant(assistant_id=f"aaaaaaaa-{i:04d}-{c}", name="B" * 119 + f"{i:09d}")
+            for i in range(40)
+            for c in "xy"
+        ]
+        + [_assistant(assistant_id=f"aaaaaaaa-late-{i}", name="x") for i in range(5)]
+    )
+
+    assert _name_all(assistants, share_counters=True) == _name_all(assistants, share_counters=False)
 
 
 def test_inline_json_schema_resolves_defs_and_ensures_object() -> None:
@@ -248,6 +309,58 @@ async def test_list_tools_for_user_uses_assistant_search() -> None:
     assert result.tools[0].name == "Support_Bot"
     assert result.tools[0].title == "Support Bot"
     service.search_assistants.assert_awaited()
+
+
+def _paged_service(assistants: list[Assistant]) -> MagicMock:
+    async def _search(request: Any, **_kwargs: Any) -> list[Assistant]:
+        return assistants[request.offset : request.offset + request.limit]
+
+    service = MagicMock()
+    service.search_assistants = AsyncMock(side_effect=_search)
+    return service
+
+
+def _session_maker() -> MagicMock:
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=MagicMock())
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=session_cm)
+
+
+@pytest.mark.asyncio
+async def test_list_tools_with_cursor_past_10000_same_named_assistants_is_fast() -> None:
+    user = User(identity="alice", is_authenticated=True, permissions=[])
+    assistants = [_assistant(assistant_id=f"aaaaaaaa-{i:06d}", name="x") for i in range(10_000)]
+    service = _paged_service(assistants)
+
+    with (
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=_session_maker()),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
+    ):
+        start = time.perf_counter()
+        result = await mcp_adapter._list_tools_for_user(user, cursor="10100")
+        elapsed = time.perf_counter() - start
+
+    assert result.tools == []
+    assert result.nextCursor is None
+    assert elapsed < 1.0
+
+
+@pytest.mark.asyncio
+async def test_resolve_tool_over_10000_same_named_assistants_is_fast() -> None:
+    assistants = [_assistant(assistant_id=f"aaaaaaaa-{i:06d}", name="x") for i in range(10_000)]
+    service = _paged_service(assistants)
+
+    start = time.perf_counter()
+    last = await mcp_adapter._resolve_assistant_for_tool(service, "x_aaaaaaaa_9999")
+    with pytest.raises(McpError) as exc:
+        await mcp_adapter._resolve_assistant_for_tool(service, "missing")
+    elapsed = time.perf_counter() - start
+
+    assert last.assistant_id == "aaaaaaaa-009999"
+    assert exc.value.error.code == INVALID_PARAMS
+    assert elapsed < 2.0
 
 
 @pytest.mark.asyncio

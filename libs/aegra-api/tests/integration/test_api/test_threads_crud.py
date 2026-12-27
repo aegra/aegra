@@ -19,6 +19,7 @@ from aegra_api.api import threads as threads_module
 from aegra_api.core import orm as orm_module
 from aegra_api.core.orm import get_session as core_get_session
 from aegra_api.settings import settings
+from aegra_api.utils.json_path import ExtractPath
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import (
     DummyScalarResult,
@@ -1868,6 +1869,9 @@ class TestSearchSelectAndExtract:
             ({"extract": {"status": "values.a"}}, "is a thread field name"),
             ({"extract": {"a": "config.configurable.thread_id"}}, "must start with one of"),
             ({"extract": {"a": "values.messages[-1"}}, "malformed"),
+            ({"extract": {"a": "values." + "k" * 256}}, "the limit is 256"),
+            ({"extract": {"a": "values" + ".k" * 33}}, "more than 32 steps"),
+            ({"extract": {"a" * 65: "values.a"}}, "the limit is 64"),
             ({"values": "done"}, "valid dictionary"),
         ],
     )
@@ -1878,6 +1882,44 @@ class TestSearchSelectAndExtract:
 
         assert resp.status_code == 422
         assert message in resp.text
+
+    def test_ten_long_extract_paths_over_many_rows_return_422_before_the_query(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_cached_thread_row(f"t-{i}") for i in range(1000)], statements)
+        path = "metadata" + ".a" * 50_000
+        body = {"limit": 1000, "select": ["thread_id"], "extract": {f"p{i}": path for i in range(10)}}
+
+        started = time.perf_counter()
+        resp = client.post("/threads/search", json=body)
+        elapsed = time.perf_counter() - started
+
+        assert resp.status_code == 422
+        assert "the limit is 256" in resp.text
+        assert statements == []
+        assert elapsed < 2
+
+    def test_extract_parses_each_path_once_per_request_not_per_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[str] = []
+        real_parse = threads_module.parse_extract_path
+
+        def counting_parse(path: str) -> ExtractPath:
+            calls.append(path)
+            return real_parse(path)
+
+        monkeypatch.setattr(threads_module, "parse_extract_path", counting_parse)
+        client = _search_client([_cached_thread_row(f"t-{i}") for i in range(50)], [])
+        deep_path = "metadata" + ".a" * 32
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["thread_id"], "extract": {"last": "values.messages[-1].content", "deep": deep_path}},
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body) == 50
+        assert all(row["extracted"] == {"last": "done", "deep": None} for row in body)
+        assert sorted(calls) == sorted(["values.messages[-1].content", deep_path])
 
     def test_search_schema_items_require_no_field_and_carry_extracted(self) -> None:
         schema = _search_client([], []).get("/openapi.json").json()

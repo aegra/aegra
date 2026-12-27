@@ -6,7 +6,14 @@ import pytest
 from langgraph_sdk.schema import ThreadSelectField as SdkThreadSelectField
 from pydantic import ValidationError
 
-from aegra_api.models.threads import MAX_EXTRACT_PATHS, Thread, ThreadSearchRequest, ThreadSelectField
+from aegra_api.models.threads import (
+    MAX_EXTRACT_ALIAS_LENGTH,
+    MAX_EXTRACT_PATHS,
+    Thread,
+    ThreadSearchRequest,
+    ThreadSelectField,
+)
+from aegra_api.utils.json_path import MAX_EXTRACT_PATH_LENGTH, MAX_EXTRACT_PATH_STEPS
 
 # The SDK also offers these, but Aegra keeps thread config and context off search results.
 _SDK_FIELDS_AEGRA_REJECTS = {"config", "context"}
@@ -86,6 +93,23 @@ class TestExtract:
     def test_rejects_a_non_string_path(self) -> None:
         with pytest.raises(ValidationError):
             ThreadSearchRequest.model_validate({"extract": {"a": 1}})
+
+    def test_accepts_an_alias_at_the_length_limit(self) -> None:
+        alias = "a" * MAX_EXTRACT_ALIAS_LENGTH
+
+        assert ThreadSearchRequest(extract={alias: "values.a"}).extract == {alias: "values.a"}
+
+    def test_rejects_an_alias_over_the_length_limit(self) -> None:
+        with pytest.raises(ValidationError, match=f"the limit is {MAX_EXTRACT_ALIAS_LENGTH}"):
+            ThreadSearchRequest(extract={"a" * (MAX_EXTRACT_ALIAS_LENGTH + 1): "values.a"})
+
+    def test_rejects_a_path_over_the_length_limit(self) -> None:
+        with pytest.raises(ValidationError, match=f"the limit is {MAX_EXTRACT_PATH_LENGTH}"):
+            ThreadSearchRequest(extract={"a": "values." + "k" * MAX_EXTRACT_PATH_LENGTH})
+
+    def test_rejects_a_path_over_the_step_limit(self) -> None:
+        with pytest.raises(ValidationError, match=f"more than {MAX_EXTRACT_PATH_STEPS} steps"):
+            ThreadSearchRequest(extract={"a": "values" + "[0]" * (MAX_EXTRACT_PATH_STEPS + 1)})
 
 
 class TestFilters:

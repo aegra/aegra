@@ -6269,7 +6269,7 @@
               }
             ],
             "title": "Extract",
-            "description": "Up to 10 paths to read from each thread, keyed by alias, e.g. `{\"last_message\": \"values.messages[-1]\"}`. Paths start at `values`, `metadata`, `interrupts` and use `.key` and `[index]` steps; negative indexes count from the end. Results go under `extracted`; a path that is missing reads null."
+            "description": "Up to 10 paths to read from each thread, keyed by alias (at most 64 characters), e.g. `{\"last_message\": \"values.messages[-1]\"}`. Paths start at `values`, `metadata`, `interrupts` and use `.key` and `[index]` steps; negative indexes count from the end. A path is at most 256 characters and 32 steps. Results go under `extracted`; a path that is missing reads null."
           },
           "limit": {
             "anyOf": [

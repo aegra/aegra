@@ -258,7 +258,7 @@ threads = await client.threads.search(
 
 - `select` takes `thread_id`, `status`, `metadata`, `created_at`, `updated_at`, `values` and `interrupts`. Any other name returns 422. Without `select`, or with an empty list, you get the full thread. An empty `ids` list filters nothing.
 - `extract` maps an alias to a path. A path starts at `values`, `metadata` or `interrupts` and continues with `.key` and `[index]` steps. Negative indexes count from the end. A path that doesn't resolve reads `null`, and so does any key starting with `_`.
-- `extract` takes at most 10 paths. An alias must be a plain identifier and must not be a thread field name. Each of these returns 422.
+- `extract` takes at most 10 paths. A path is at most 256 characters and 32 steps. An alias must be a plain identifier of at most 64 characters and must not be a thread field name. Breaking any of these rules returns 422.
 
 ## Listing threads
 

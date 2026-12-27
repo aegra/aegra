@@ -1268,6 +1268,19 @@ class TestRunFieldContract:
         assert resp.status_code == 200
         mock_executor.submit.assert_awaited_once()
 
+    def test_strict_resume_is_422(self) -> None:
+        resp, mock_executor, _added = self._post({"strict_resume": True})
+
+        assert resp.status_code == 422
+        assert "strict_resume is not supported" in resp.text
+        mock_executor.submit.assert_not_awaited()
+
+    def test_strict_resume_false_starts_the_run(self) -> None:
+        resp, mock_executor, _added = self._post({"strict_resume": False})
+
+        assert resp.status_code == 200
+        mock_executor.submit.assert_awaited_once()
+
     @pytest.mark.parametrize("value", [["a", "b"], "hello", 7, True])
     def test_non_dict_input_is_queued_stored_and_returned(self, value: Any) -> None:
         resp, mock_executor, added = self._post({"input": value})

@@ -46,6 +46,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Any JSON run input | Supported | `input` takes any JSON value (object, list, string, number, boolean), for graphs whose input is not an object. The `Run` response returns it as sent, and returns a non-object `output` the same way. |
 | Missing-thread behavior (`if_not_exists`) | Supported | `create` (the default) creates the thread, `reject` returns `404`. LangGraph Platform defaults to `reject`. A stateless run always gets its own thread, so the field has no effect there. |
 | Delayed runs (`after_seconds`) | Coming soon | Runs start at once. A value above `0` returns `422` instead of being ignored. Tracked in [#574](https://github.com/aegra/aegra/issues/574). |
+| Strict resume (`strict_resume`) | Coming soon | A resume that answers an interrupt that is not waiting is not refused. `true` returns `422` instead of being ignored. |
 | Unknown run and cron fields | Supported | A request field Aegra does not declare is dropped and logged at warning level with its name, so a client sending something the server does not act on shows up in the log. |
 | Checkpoint durability | Supported | `durability` (`sync`, `async`, `exit`) per run or cron, deprecated `checkpoint_during` alias, server default via `checkpointer.durability` or `AEGRA_CHECKPOINT_DURABILITY`. |
 | Cron / scheduled jobs | Supported | Create, read, update, delete, search, and count scheduled jobs, including metadata filtering. Standard and seconds-level cron expressions. IANA timezone support. |

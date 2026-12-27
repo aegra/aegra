@@ -25,13 +25,19 @@ from sse_starlette import EventSourceResponse
 from aegra_api.api import event_streaming as es_module
 from aegra_api.core.auth_deps import get_current_user, require_auth
 from aegra_api.models.auth import User
-from aegra_api.models.event_streaming import EventStreamRequest
+from aegra_api.models.event_streaming import (
+    MAX_NAMESPACE_SEGMENT_LENGTH,
+    MAX_NAMESPACE_SEGMENTS,
+    MAX_STREAM_NAMESPACES,
+    EventStreamRequest,
+)
 from aegra_api.models.runs import RunCreate
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming import capabilities as caps
 from aegra_api.services.event_streaming import commands as cmd_module
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.event_streaming.session import ThreadEventSession
+from tests.fixtures.clients import create_test_app, make_client
 
 _USER = "test-user"
 
@@ -80,6 +86,13 @@ def _make_app(
     monkeypatch.setattr(es_module, "_get_session_maker", lambda: lambda: _Session(owner=owner, run_ids=run_ids))
     app.include_router(es_module.router)
     return app
+
+
+def _stream_client(monkeypatch: pytest.MonkeyPatch, *, run_ids: list[str]) -> TestClient:
+    app = create_test_app(include_runs=False, include_threads=False)
+    monkeypatch.setattr(es_module, "_get_session_maker", lambda: lambda: _Session(owner=_USER, run_ids=run_ids))
+    app.include_router(es_module.router)
+    return make_client(app)
 
 
 def _single_model_graph() -> CompiledStateGraph:
@@ -279,6 +292,51 @@ class TestStreamRoute:
         client = TestClient(_make_app(monkeypatch, owner="other-user"))
         resp = client.post("/threads/t1/stream/events", json={"channels": ["messages"]})
         assert resp.status_code == 404
+
+    @pytest.mark.parametrize(
+        ("namespaces", "message"),
+        [
+            ([["x"]] * (MAX_STREAM_NAMESPACES + 1), f"at most {MAX_STREAM_NAMESPACES} items"),
+            ([["x"] * (MAX_NAMESPACE_SEGMENTS + 1)], f"at most {MAX_NAMESPACE_SEGMENTS} items"),
+            ([["x" * (MAX_NAMESPACE_SEGMENT_LENGTH + 1)]], f"at most {MAX_NAMESPACE_SEGMENT_LENGTH} characters"),
+        ],
+    )
+    def test_namespaces_over_a_limit_is_422(
+        self, monkeypatch: pytest.MonkeyPatch, namespaces: list[list[str]], message: str
+    ) -> None:
+        monkeypatch.setattr(es_module, "ThreadEventSession", partial(ThreadEventSession, idle_grace_seconds=0.01))
+        client = _stream_client(monkeypatch, run_ids=[])
+
+        resp = client.post("/threads/t1/stream/events", json={"channels": ["messages"], "namespaces": namespaces})
+
+        assert resp.status_code == 422
+        error = resp.json()["detail"][0]
+        assert error["loc"][:2] == ["body", "namespaces"]
+        assert message in error["msg"]
+
+    def test_full_namespace_list_streams_only_matching_subgraphs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        run_id = f"run-{uuid.uuid4().hex[:8]}"
+
+        async def seed() -> None:
+            broker = broker_manager.get_or_create_broker(run_id)
+            for index, node in enumerate(("writer", "researcher", "critic")):
+                params = {"namespace": [f"{node}:{uuid.uuid4()}"], "data": {"event": "message-start", "id": node}}
+                event = {"type": "event", "method": "messages", "params": params}
+                await broker.put(f"{run_id}_event_{index}", ("messages", event))
+            await broker.put(f"{run_id}_event_end", ("end", {"status": "success"}))
+
+        asyncio.run(seed())
+        monkeypatch.setattr(es_module, "ThreadEventSession", partial(ThreadEventSession, idle_grace_seconds=0.01))
+        client = _stream_client(monkeypatch, run_ids=[run_id])
+        namespaces = [[f"other_{i}"] for i in range(MAX_STREAM_NAMESPACES - 1)] + [["researcher"]]
+
+        resp = client.post("/threads/t1/stream/events", json={"channels": ["messages"], "namespaces": namespaces})
+
+        assert resp.status_code == 200
+        envelopes = [
+            json.loads(line.removeprefix("data: ")) for line in resp.text.splitlines() if line.startswith("data: ")
+        ]
+        assert [e["params"]["data"]["id"] for e in envelopes] == ["researcher"]
 
     def test_stream_emits_v2_frames(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """A run on the thread streams content-block frames over SSE."""

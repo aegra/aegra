@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -536,6 +537,42 @@ class TestNamespaceFilter:
         events = await _collect(_make_session("t1", channels={"values"}, run_ids=("run-1",), namespaces=[["sub_a"]]))
         # seq 1 = running seed (lifecycle channel, unsubscribed), 2 = filtered sub_b.
         assert [(e["params"]["data"], e["seq"]) for e in events] == [({"b": 2}, 3)]
+
+    async def test_empty_prefix_includes_every_subgraph(self, manager: BrokerManager) -> None:
+        await _seed(
+            manager,
+            "run-1",
+            [("values", _protocol_event("values", {"a": 1}, namespace=["sub_a:1"])), ("end", {"status": "success"})],
+        )
+        events = await _collect(_make_session("t1", channels={"values"}, run_ids=("run-1",), namespaces=[["x"], []]))
+        assert [e["params"]["data"] for e in events] == [{"a": 1}]
+
+    async def test_depth_still_applies_to_a_namespace_that_matches(self, manager: BrokerManager) -> None:
+        await _seed(
+            manager,
+            "run-1",
+            [
+                ("values", _protocol_event("values", {"top": 1}, namespace=["sub_a:1"])),
+                ("values", _protocol_event("values", {"deep": 2}, namespace=["sub_a:1", "sub_b:2"])),
+                ("end", {"status": "success"}),
+            ],
+        )
+        session = _make_session("t1", channels={"values"}, run_ids=("run-1",), namespaces=[["sub_a"]], depth=1)
+        assert [e["params"]["data"] for e in await _collect(session)] == [{"top": 1}]
+
+    async def test_replay_time_does_not_grow_with_the_namespace_list(self, manager: BrokerManager) -> None:
+        """Comparing each of 2,000 events with each of 20,000 prefixes takes over ten seconds."""
+        event = ("values", _protocol_event("values", {"a": 1}, namespace=["sub_a:1"]))
+        await _seed(manager, "run-1", [event] * 2000 + [("end", {"status": "success"})])
+        namespaces = [[f"other_{i}"] for i in range(20_000)]
+        session = _make_session("t1", channels={"values"}, run_ids=("run-1",), namespaces=namespaces)
+
+        started = time.perf_counter()
+        events = await _collect(session)
+        elapsed = time.perf_counter() - started
+
+        assert events == []
+        assert elapsed < 3
 
 
 class TestUpdatesInterruptHandling:

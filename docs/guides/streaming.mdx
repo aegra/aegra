@@ -360,6 +360,15 @@ curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \
   -d '{"channels": ["messages", "values", "lifecycle"]}'
 ```
 
+Two optional fields narrow the stream to some subgraphs. Events from the root graph pass both of them.
+
+| Field | Effect |
+|:--|:--|
+| `namespaces` | Keeps events whose subgraph path starts with one of these prefixes, for example `[["researcher"]]`. A segment without a `:` matches the node name of any task; `researcher:<task_id>` matches that one task. An empty list filters nothing. |
+| `depth` | Keeps events at most this many subgraph levels below the root. |
+
+`namespaces` takes at most 1000 prefixes. A prefix is at most 32 segments, and a segment at most 512 characters. A longer value returns `422`.
+
 The client reads each frame's `data:` line — a protocol event envelope. `seq` is the cursor you echo back as `since`; `event_id` dedups across reconnects; `params.data` is the payload and `params.namespace` the subgraph path:
 
 ```

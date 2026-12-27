@@ -4665,18 +4665,21 @@
               {
                 "items": {
                   "items": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 512
                   },
-                  "type": "array"
+                  "type": "array",
+                  "maxItems": 32
                 },
-                "type": "array"
+                "type": "array",
+                "maxItems": 1000
               },
               {
                 "type": "null"
               }
             ],
             "title": "Namespaces",
-            "description": "Subgraph namespace prefixes to include."
+            "description": "Subgraph namespace prefixes to include: at most 1000 prefixes of at most 32 segments, each segment at most 512 characters."
           },
           "depth": {
             "anyOf": [

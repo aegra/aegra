@@ -275,10 +275,10 @@ class TestStreamingService:
         with (
             patch("aegra_api.services.streaming_service.broker_manager") as mock_manager,
             patch("aegra_api.services.streaming_service._FINISHED_RUN_EVENT_GRACE_SECS", 0.05),
+            patch.object(service, "_convert_raw_to_sse", AsyncMock(return_value="sse5")),
         ):
             mock_manager.get_or_create_broker.return_value = mock_broker
             mock_manager.get_broker.return_value = mock_broker
-            service._convert_raw_to_sse = AsyncMock(return_value="sse5")  # type: ignore[assignment]
 
             async with asyncio.timeout(2):
                 events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_4")]
@@ -309,10 +309,12 @@ class TestStreamingService:
         mock_broker.replay = AsyncMock(return_value=[])
         mock_broker.aiter = late_final_events
 
-        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
+        with (
+            patch("aegra_api.services.streaming_service.broker_manager") as mock_manager,
+            patch.object(service, "_convert_raw_to_sse", AsyncMock(side_effect=["sse-error", "sse-end"])),
+        ):
             mock_manager.get_or_create_broker.return_value = mock_broker
             mock_manager.get_broker.return_value = mock_broker
-            service._convert_raw_to_sse = AsyncMock(side_effect=["sse-error", "sse-end"])  # type: ignore[assignment]
 
             async with asyncio.timeout(2):
                 events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_5")]

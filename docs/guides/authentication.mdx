@@ -342,7 +342,7 @@ To let your handlers decide who reads and runs an assistant, set `assistant_acce
 }
 ```
 
-In this mode Aegra drops the owner check from assistant reads (get, search, count, list, versions, schemas, graph and subgraphs) and from the assistant lookup of a run and of a cron create or update. What `assistants.read` and `assistants.search` return is then the only boundary: a filter scopes the query, `False` denies, and `None` or `True` admits every assistant. Update, delete and set-latest still require the caller to own the assistant.
+In this mode Aegra drops the owner check from assistant reads (get, search, count, list, versions, schemas, graph and subgraphs) and from the assistant lookup of a run and of a cron create or update. The [MCP endpoint](/guides/mcp) lists and calls assistants through search and runs, so its tools follow the same rule. What `assistants.read` and `assistants.search` return is then the only boundary: a filter scopes the query, `False` denies, and `None` or `True` admits every assistant. Update, delete and set-latest still require the caller to own the assistant.
 
 For team sharing, stamp the team on create and update, and filter reads by it. The assistants Aegra creates carry `created_by: "system"` in their metadata, so add that branch to keep them visible to everyone. Every key the filter reads must be set by your handler, never taken from the request: a caller who could send `created_by: "system"` would show an assistant to every team.
 

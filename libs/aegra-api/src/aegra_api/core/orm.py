@@ -14,6 +14,7 @@ Nothing is auto-imported by FastAPI yet; routers will `from ...core.db import ge
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -40,9 +41,17 @@ _logger = structlog.getLogger(__name__)
 # exceeds a few dozen levels; Python's default frame limit is ~1000. 200 is
 # well above any legitimate payload and well below the interpreter ceiling.
 _MAX_STRIP_DEPTH = 200
+_COLLISION_KEY_LOG_LEN = 64
 
 
-def _strip_null_bytes(value: Any, _depth: int = 0) -> Any:
+@dataclass
+class _StripStats:
+    depth_exceeded: int = 0
+    key_collisions: int = 0
+    first_collision_key: Any = None
+
+
+def _strip_null_bytes(value: Any) -> Any:
     """Recursively strip U+0000 from strings inside JSON-compatible structures.
 
     Postgres JSONB rejects \\u0000 with UntranslatableCharacterError; agent
@@ -53,24 +62,38 @@ def _strip_null_bytes(value: Any, _depth: int = 0) -> Any:
     payload than that is almost certainly adversarial, and letting Postgres
     reject it surfaces a clearer signal than a RecursionError at bind time.
     """
-    if _depth >= _MAX_STRIP_DEPTH:
-        _logger.warning("jsonb_strip_depth_exceeded", depth=_depth, type=type(value).__name__)
+    stats = _StripStats()
+    result = _strip_walk(value, 0, stats)
+    # One line per bind: a per-value warning lets one wide payload flood the log.
+    if stats.depth_exceeded:
+        _logger.warning("jsonb_strip_depth_exceeded", max_depth=_MAX_STRIP_DEPTH, values=stats.depth_exceeded)
+    if stats.key_collisions:
+        first_key = stats.first_collision_key
+        if isinstance(first_key, str):
+            first_key = first_key[:_COLLISION_KEY_LOG_LEN]
+        _logger.warning("jsonb_strip_key_collision", collisions=stats.key_collisions, first_key=first_key)
+    return result
+
+
+def _strip_walk(value: Any, depth: int, stats: _StripStats) -> Any:
+    if depth >= _MAX_STRIP_DEPTH:
+        stats.depth_exceeded += 1
         return value
     if isinstance(value, str):
         return value.replace("\x00", "") if "\x00" in value else value
     if isinstance(value, dict):
         result: dict[Any, Any] = {}
         for k, v in value.items():
-            stripped_k = _strip_null_bytes(k, _depth + 1)
+            stripped_k = _strip_walk(k, depth + 1, stats)
             if stripped_k in result:
-                # Two distinct raw keys collapsed to the same stripped key — the
-                # earlier value is being dropped by last-wins. Surface so silent
-                # data loss is visible in logs.
-                _logger.warning("jsonb_strip_key_collision", stripped_key=stripped_k)
-            result[stripped_k] = _strip_null_bytes(v, _depth + 1)
+                # Two raw keys collapsed into one and last-wins drops the earlier value.
+                if not stats.key_collisions:
+                    stats.first_collision_key = stripped_k
+                stats.key_collisions += 1
+            result[stripped_k] = _strip_walk(v, depth + 1, stats)
         return result
     if isinstance(value, (list, tuple)):
-        return [_strip_null_bytes(v, _depth + 1) for v in value]
+        return [_strip_walk(v, depth + 1, stats) for v in value]
     return value
 
 
@@ -147,6 +170,12 @@ class Thread(Base):
     user_id: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
     updated_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))
+    # Plaintext copy of the latest checkpoint's values: checkpoint encryption must cover this column too.
+    values_json: Mapped[dict | None] = mapped_column("values_json", JsonbSafe, nullable=True)
+    # Pending interrupts keyed by task id, from the same checkpoint as values_json.
+    interrupts_json: Mapped[dict] = mapped_column("interrupts_json", JsonbSafe, server_default=text("'{}'::jsonb"))
+    # Writers only move this forward, so a late run cannot overwrite newer cached state.
+    values_checkpoint_id: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     # Indexes for performance
     __table_args__ = (Index("idx_thread_user", "user_id"),)
@@ -160,12 +189,12 @@ class Run(Base):
     thread_id: Mapped[str] = mapped_column(Text, ForeignKey("thread.thread_id", ondelete="CASCADE"), nullable=False)
     assistant_id: Mapped[str | None] = mapped_column(Text, ForeignKey("assistant.assistant_id", ondelete="CASCADE"))
     status: Mapped[str] = mapped_column(Text, server_default=text("'pending'"))
-    input: Mapped[dict | None] = mapped_column(JsonbSafe, server_default=text("'{}'::jsonb"))
+    input: Mapped[Any | None] = mapped_column(JsonbSafe, server_default=text("'{}'::jsonb"))
     # Some environments may not yet have a 'config' column; make it nullable without default to match existing DB.
     # If migrations add this column later, it's already represented here.
     config: Mapped[dict | None] = mapped_column(JsonbSafe, nullable=True)
     context: Mapped[dict | None] = mapped_column(JsonbSafe, nullable=True)
-    output: Mapped[dict | None] = mapped_column(JsonbSafe)
+    output: Mapped[Any | None] = mapped_column(JsonbSafe)
     error_message: Mapped[str | None] = mapped_column(Text)
     user_id: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), server_default=text("now()"))

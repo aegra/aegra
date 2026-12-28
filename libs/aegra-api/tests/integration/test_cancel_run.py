@@ -8,13 +8,22 @@ Addresses GitHub Issue #132: Cancel endpoint doesn't cancel asyncio task
 
 import asyncio
 import contextlib
+from datetime import UTC, datetime
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
+from aegra_api.api import runs as runs_module
 from aegra_api.core.active_runs import active_runs
+from aegra_api.core.orm import Run as RunORM
 from aegra_api.services.broker import RunBroker, broker_manager
 from aegra_api.services.streaming_service import streaming_service
+from tests.fixtures.clients import create_test_app, make_client
+from tests.fixtures.database import DummySessionBase
+from tests.fixtures.session_fixtures import override_session_dependency
 
 
 @pytest.mark.asyncio
@@ -151,3 +160,76 @@ class TestCancelRunStatusNotOverwritten:
 
         active_runs.pop(run_id, None)
         broker_manager._brokers.pop(run_id, None)
+
+
+class TestTimedOutRun:
+    """A run stored as `timeout` is finished: cancel leaves it alone and join answers at once."""
+
+    @pytest.fixture
+    def run(self) -> RunORM:
+        now = datetime.now(UTC)
+        return RunORM(
+            run_id="run-1",
+            thread_id="thread-1",
+            assistant_id="agent",
+            user_id="test-user",
+            status="timeout",
+            input={},
+            error_message="Run exceeded its time budget",
+            created_at=now,
+            updated_at=now,
+        )
+
+    @pytest.fixture
+    def reads(self) -> list[Any]:
+        return []
+
+    @pytest.fixture
+    def client(self, run: RunORM, reads: list[Any], monkeypatch: pytest.MonkeyPatch) -> TestClient:
+        class Session(DummySessionBase):
+            async def scalar(self, stmt: Any) -> RunORM:
+                reads.append(stmt)
+                return run
+
+            def expire_all(self) -> None:
+                return None
+
+        app = create_test_app(include_runs=True, include_threads=False)
+        override_session_dependency(app, Session)
+        monkeypatch.setattr(runs_module, "_get_session_maker", lambda: Session)
+        return make_client(app)
+
+    @pytest.mark.parametrize("action", ["cancel", "interrupt"])
+    def test_cancel_returns_the_run_unchanged_without_signalling(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch, action: str
+    ) -> None:
+        reconcile = AsyncMock(return_value=False)
+        request_cancel = AsyncMock()
+        monkeypatch.setattr(runs_module, "interrupt_unowned_run", reconcile)
+        monkeypatch.setattr(broker_manager, "request_cancel", request_cancel)
+
+        resp = client.post("/threads/thread-1/runs/run-1/cancel", params={"action": action})
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "timeout"
+        reconcile.assert_not_awaited()
+        request_cancel.assert_not_awaited()
+
+    def test_cancel_with_wait_stops_at_the_first_poll(self, client: TestClient, reads: list[Any]) -> None:
+        resp = client.post("/threads/thread-1/runs/run-1/cancel", params={"wait": 1})
+
+        assert resp.status_code == 200
+        assert resp.json()["status"] == "timeout"
+        assert len(reads) == 2
+
+    def test_join_returns_the_timeout_error_without_waiting(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        wait_body = MagicMock(return_value=iter([b"{}"]))
+        monkeypatch.setattr(runs_module, "heartbeat_wait_body", wait_body)
+
+        resp = client.get("/threads/thread-1/runs/run-1/join")
+
+        assert resp.status_code == 200
+        assert resp.json() == {"__error__": {"error": "TimeoutError", "message": "Run exceeded its time budget"}}
+        wait_body.assert_not_called()

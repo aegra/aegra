@@ -7,6 +7,7 @@ Aegra is an open-source, self-hosted alternative to LangSmith Deployments. This 
 ## Features
 
 - **Agent Protocol Compliant**: Works with Agent Chat UI, LangGraph Studio, CopilotKit
+- **MCP Support**: Exposes agents as MCP tools for Claude Desktop, Cursor, and other MCP clients
 - **Drop-in Replacement**: Compatible with the LangGraph SDK
 - **Self-Hosted**: Run on your own PostgreSQL database
 - **Streaming Support**: Real-time streaming of agent responses
@@ -34,7 +35,7 @@ aegra init
 cd <your-project>
 
 # Configure environment
-cp .env.example .env
+# .env was created by aegra init with random DB and Redis passwords
 # Add your OPENAI_API_KEY to .env
 
 # Install dependencies and start developing
@@ -52,7 +53,7 @@ pip install aegra-api
 
 # Set environment variables
 export POSTGRES_USER=aegra
-export POSTGRES_PASSWORD=aegra_secret
+export POSTGRES_PASSWORD=change-me
 export POSTGRES_HOST=localhost
 export POSTGRES_DB=aegra
 
@@ -92,7 +93,7 @@ The description is used for the graph's default assistant and synchronized on st
 ```bash
 # Database
 POSTGRES_USER=aegra
-POSTGRES_PASSWORD=aegra_secret
+POSTGRES_PASSWORD=change-me
 POSTGRES_HOST=localhost
 POSTGRES_DB=aegra
 
@@ -100,7 +101,7 @@ POSTGRES_DB=aegra
 AUTH_TYPE=noop  # Options: noop, custom
 
 # Server
-HOST=0.0.0.0
+# HOST=0.0.0.0  # Unset: aegra dev uses 127.0.0.1, aegra serve uses 0.0.0.0
 PORT=2026
 
 # Configuration
@@ -134,6 +135,7 @@ OTEL_TARGETS=LANGFUSE,PHOENIX
 | `/store/items/search` | POST | Semantic search |
 | `/store/namespaces` | POST | List store namespaces |
 | `/health` | GET | Health check |
+| `/mcp` | POST | MCP (Model Context Protocol) Streamable HTTP endpoint |
 
 ## Creating Graphs
 

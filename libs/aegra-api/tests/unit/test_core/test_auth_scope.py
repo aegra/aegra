@@ -32,13 +32,25 @@ def _maker_returning(row: str | None, seen: list[Any]) -> Callable[[], Callable[
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("filters", [None, {}, {"metadata": {}}])
+@pytest.mark.parametrize("filters", [None, {}])
 async def test_no_filter_skips_the_lookup(monkeypatch: pytest.MonkeyPatch, filters: dict[str, Any] | None) -> None:
     seen: list[Any] = []
     monkeypatch.setattr(auth_scope, "get_session_maker", _maker_returning(None, seen))
 
     await ensure_thread_visible("t-1", USER, filters)
 
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_empty_metadata_envelope_fails_closed_without_a_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[Any] = []
+    monkeypatch.setattr(auth_scope, "get_session_maker", _maker_returning("t-1", seen))
+
+    with pytest.raises(HTTPException) as exc:
+        await ensure_thread_visible("t-1", USER, {"metadata": {}})
+
+    assert exc.value.status_code == 500
     assert seen == []
 
 

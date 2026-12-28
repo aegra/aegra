@@ -24,13 +24,13 @@ from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker, get_session
 from aegra_api.core.sse import create_end_event, get_sse_headers, make_sse_response, sse_to_bytes
 from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
-from aegra_api.models.enums import RunCancellationAction
+from aegra_api.models.enums import TERMINAL_RUN_STATUSES, RunCancellationAction
 from aegra_api.models.errors import CONFLICT, NOT_FOUND, SSE_RESPONSE
 from aegra_api.models.runs import RunListItem, RunSelectField
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.run_preparation import _apply_create_run_auth, _prepare_run
 from aegra_api.services.run_status import interrupt_run_before_delete, interrupt_unowned_run
-from aegra_api.services.run_waiters import TERMINAL_STATES, encode_output, heartbeat_wait_body, run_result_body
+from aegra_api.services.run_waiters import encode_output, heartbeat_wait_body, run_result_body
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.webhook_delivery import job_for_run
 from aegra_api.settings import settings
@@ -53,7 +53,7 @@ async def _request_run_interruption(
     action: RunCancellationAction,
 ) -> None:
     """Interrupt a run without overwriting a terminal or live-owned run."""
-    if run_orm.status in TERMINAL_STATES:
+    if run_orm.status in TERMINAL_RUN_STATUSES:
         return
 
     reconciled = await interrupt_unowned_run(
@@ -80,13 +80,28 @@ async def _request_run_interruption(
         return
 
     await session.refresh(run_orm)
-    if run_orm.status in TERMINAL_STATES:
+    if run_orm.status in TERMINAL_RUN_STATUSES:
         return
 
     if action == "interrupt":
         await streaming_service.interrupt_run(run_orm.run_id)
     else:
         await streaming_service.cancel_run(run_orm.run_id)
+
+
+async def _ensure_thread_usable(
+    session: AsyncSession, thread_id: str, request: RunCreate, user: User
+) -> ThreadORM | None:
+    """404 for another user's thread, and for a missing one when the run sets if_not_exists='reject'.
+
+    Returns the thread, or None when it is missing and ``_prepare_run`` will create it.
+    """
+    thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
+    if thread is None and request.if_not_exists != "reject":
+        return None
+    if thread is None or thread.user_id != user.identity:
+        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    return thread
 
 
 @router.post("/threads/{thread_id}/runs", response_model=Run, responses={**NOT_FOUND, **CONFLICT})
@@ -103,11 +118,9 @@ async def create_run(
     endpoint to follow progress. Provide either `input` or `command` (for
     human-in-the-loop resumption) but not both.
     """
-    existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-    if existing_thread and existing_thread.user_id != user.identity:
-        raise HTTPException(404, f"Thread '{thread_id}' not found")
+    thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=existing_thread is not None)
+    await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
     _run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -136,13 +149,9 @@ async def create_and_stream_run(
     """
     maker = _get_session_maker()
     async with maker() as session:
-        existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-        if existing_thread and existing_thread.user_id != user.identity:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-        await _apply_create_run_auth(
-            user, thread_id, request, session=session, thread_exists=existing_thread is not None
-        )
+        await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
         run_id, run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -338,7 +347,7 @@ async def join_run(
         if not run_orm:
             raise HTTPException(404, f"Run '{run_id}' not found")
 
-        if run_orm.status in TERMINAL_STATES:
+        if run_orm.status in TERMINAL_RUN_STATUSES:
             return StreamingResponse(
                 iter([encode_output(run_result_body(run_orm, str(run_id)))]),
                 media_type="application/json",
@@ -383,13 +392,9 @@ async def wait_for_run(
 
     # Session block: all pre-execution DB work (validate, create run, submit)
     async with maker() as session:
-        existing_thread = await session.scalar(select(ThreadORM).where(ThreadORM.thread_id == thread_id))
-        if existing_thread and existing_thread.user_id != user.identity:
-            raise HTTPException(404, f"Thread '{thread_id}' not found")
+        thread = await _ensure_thread_usable(session, thread_id, request, user)
 
-        await _apply_create_run_auth(
-            user, thread_id, request, session=session, thread_exists=existing_thread is not None
-        )
+        await _apply_create_run_auth(user, thread_id, request, session=session, thread_exists=thread is not None)
 
         run_id, _run, _job = await _prepare_run(session, thread_id, request, user, initial_status="pending")
 
@@ -449,7 +454,7 @@ async def stream_run(
     # If already terminal and no Last-Event-ID, just emit end.
     # If Last-Event-ID is present, fall through to stream_run_execution
     # which will replay missed events from the buffer before ending.
-    if run_status in TERMINAL_STATES and not last_event_id:
+    if run_status in TERMINAL_RUN_STATUSES and not last_event_id:
         final_status = "error" if run_status == "error" else run_status
 
         async def generate_final() -> AsyncGenerator[str, None]:
@@ -533,7 +538,7 @@ async def cancel_run_endpoint(
             await asyncio.sleep(0.5)
             session.expire_all()  # sync method, clears cache
             fresh = await session.scalar(select(RunORM).where(RunORM.run_id == run_id))
-            if fresh and fresh.status in TERMINAL_STATES:
+            if fresh and fresh.status in TERMINAL_RUN_STATUSES:
                 break
 
     await session.refresh(run_orm)

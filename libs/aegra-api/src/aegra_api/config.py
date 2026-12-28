@@ -1,8 +1,8 @@
-"""Configuration management for Aegra HTTP settings"""
+"""Configuration management for Aegra settings (HTTP, auth, store)"""
 
 import json
 from pathlib import Path
-from typing import Literal, TypedDict, get_args
+from typing import Any, Literal, TypedDict, get_args
 
 import structlog
 
@@ -24,7 +24,7 @@ class CorsConfig(TypedDict, total=False):
 
 
 class HttpConfig(TypedDict, total=False):
-    """HTTP configuration options for custom routes"""
+    """HTTP configuration options for custom routes and protocol adapters"""
 
     app: str
     """Import path for custom Starlette/FastAPI app to mount"""
@@ -34,6 +34,8 @@ class HttpConfig(TypedDict, total=False):
     """Custom CORS configuration"""
     disable_webhooks: bool
     """Stop run-completion webhook calls; requests that set a webhook get a 422"""
+    disable_mcp: bool
+    """Disable MCP (Model Context Protocol) endpoint. Default: False (enabled)."""
 
 
 class WebhookUrlPolicyConfig(TypedDict, total=False):
@@ -183,7 +185,7 @@ def _resolve_config_path() -> Path | None:
     return None
 
 
-def load_config() -> dict | None:
+def load_config() -> dict[str, Any] | None:
     """Load full config file using standard resolution order.
 
     Returns:
@@ -327,6 +329,24 @@ def load_auth_config() -> AuthConfig | None:
 
     logger.info(f"Loaded auth config from {_resolve_config_path()}")
     return auth_config
+
+
+def get_extensions() -> dict[str, Any]:
+    """Return the application-owned `extensions` section of the resolved config file.
+
+    Aegra never reads or validates this section; it exists for the application's own settings.
+    """
+    config = load_config()
+    if config is None:
+        return {}
+
+    if "extensions" not in config:
+        return {}
+    extensions = config["extensions"]
+    if not isinstance(extensions, dict):
+        logger.warning(f"'extensions' in {_resolve_config_path()} is not a JSON object, ignoring it")
+        return {}
+    return extensions
 
 
 def get_config_dir() -> Path | None:

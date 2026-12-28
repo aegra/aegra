@@ -61,6 +61,7 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_auth_e2e.py` — Core auth flow (JWT, custom routes, error handling)
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
+- `test_handler_column_filters_e2e.py` — Handler filters on `graph_id` (assistants) and `status` (threads) match the real columns
 - `test_run_config_isolation_e2e.py` — A run's config or checkpoint cannot move it to another user's thread
 - `test_assistant_access_e2e.py` — Without `auth.assistant_access`, an assistant stays with its owner even when every handler allows
 - `test_shared_assistants_e2e.py` — Manual (`-m manual_auth`): with `auth.assistant_access` set to `handler` and `examples/team_assistants_auth_example.py`, a team shares its assistants; the file's docstring gives the server config
@@ -69,4 +70,5 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 
 - Tests skip automatically if the server is up but auth is not enabled (`check_server_has_auth`)
 - Token format for the mock handler: `mock-jwt-<user_id>-<role>-<team_id>`
+- Role `scoped` makes the mock handlers return column filters: `graph_id` `agent` on assistants search, `status` `idle` on threads search
 - Marker: `@pytest.mark.auth_only` (same pattern as `prod_only`)

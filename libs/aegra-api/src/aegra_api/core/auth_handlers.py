@@ -162,19 +162,17 @@ async def handle_event(
 
 def apply_handler_edits(
     request: BaseModel,
-    filters: Mapping[str, Any] | None,
     value: Mapping[str, Any],
     fields: Iterable[str],
 ) -> set[str]:
-    """Fold what an authorization handler set under ``fields`` into ``request``.
+    """Fold what an authorization handler set in place under ``fields`` into ``request``.
 
-    A handler edits a field by returning it in a dict or by mutating ``value`` in
-    place; the returned entry wins. The edit is merged over the request's own value,
-    so a handler adds to what the client sent.
+    A handler edits a field by mutating ``value`` in place. The dict a handler
+    returns is a filter, not an edit, so it is not read here. The edit is merged
+    over the request's own value, so a handler adds to what the client sent.
 
     Args:
         request: The request model the route persists.
-        filters: What ``handle_event`` returned for this dispatch.
         value: The dict the handler was given.
         fields: Dict-valued request fields a handler may edit.
 
@@ -184,8 +182,7 @@ def apply_handler_edits(
     """
     unset: set[str] = set()
     for field in fields:
-        source = filters if filters is not None and field in filters else value
-        edit = source.get(field)
+        edit = value.get(field)
         if not edit or not isinstance(edit, dict):
             continue
         current = getattr(request, field)

@@ -69,14 +69,14 @@ async def _authorize_cron_create(
     * thread-scoped create: ``crons.create`` → ``assistants.read`` → ``threads.read`` → ``threads.create_run``
     * stateless create:     ``crons.create`` → ``assistants.read`` → ``threads.search`` → ``threads.create_run``
 
-    The ``crons.create`` handler's metadata edits are folded into ``request``,
-    so the stored cron carries them.
+    The ``crons.create`` handler's in-place metadata edits are folded into
+    ``request``, so the stored cron carries them.
     """
     cron_value: dict[str, object] = request.model_dump()
     if thread_id is not None:
         cron_value["thread_id"] = thread_id
-    filters = await handle_event(build_auth_context(user, "crons", "create"), cron_value)
-    apply_handler_edits(request, filters, cron_value, _HANDLER_EDITABLE_FIELDS)
+    await handle_event(build_auth_context(user, "crons", "create"), cron_value)
+    apply_handler_edits(request, cron_value, _HANDLER_EDITABLE_FIELDS)
     await _authorize_cron_targets(user, request.assistant_id, thread_id, session=session)
     await _authorize_scheduled_run(
         user, request, assistant_id=request.assistant_id, payload=_build_payload(request), thread_id=thread_id
@@ -194,8 +194,8 @@ async def update_cron(
     for field in ("end_time", "webhook"):
         if field in request.model_fields_set:
             value[field] = getattr(request, field)
-    filters = await handle_event(ctx, value)
-    merge_metadata = "metadata" in apply_handler_edits(request, filters, value, _HANDLER_EDITABLE_FIELDS)
+    await handle_event(ctx, value)
+    merge_metadata = "metadata" in apply_handler_edits(request, value, _HANDLER_EDITABLE_FIELDS)
 
     cron = await service.get_owned_cron(cron_id, user.identity)
     patch_payload = _build_payload(request)

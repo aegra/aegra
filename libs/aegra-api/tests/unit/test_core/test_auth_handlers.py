@@ -430,56 +430,30 @@ class TestHandleEvent:
 
 
 class TestApplyHandlerEdits:
-    """apply_handler_edits folds a handler's edits into the request a route persists."""
+    """apply_handler_edits folds a handler's in-place edits into the request a route persists."""
 
     def test_merges_an_in_place_edit_over_the_clients_value(self) -> None:
         request = CronUpdate(metadata={"client": "sent"})
         value = {"metadata": {"client": "sent", "owner": "u"}}
 
-        unset = apply_handler_edits(request, None, value, ("metadata",))
+        unset = apply_handler_edits(request, value, ("metadata",))
 
         assert request.metadata == {"client": "sent", "owner": "u"}
         assert unset == set()
-
-    def test_a_returned_field_wins_over_the_in_place_edit(self) -> None:
-        request = CronUpdate(metadata={"client": "sent"})
-        value = {"metadata": {"ignored": True}}
-
-        apply_handler_edits(request, {"metadata": {"team": "a"}}, value, ("metadata",))
-
-        assert request.metadata == {"client": "sent", "team": "a"}
 
     def test_an_in_place_edit_wins_over_the_clients_value_for_the_same_key(self) -> None:
         request = CronUpdate(metadata={"client": "sent", "team_id": "spoofed"})
         value = {"metadata": {"client": "sent", "team_id": "team777"}}
 
-        apply_handler_edits(request, None, value, ("metadata",))
+        apply_handler_edits(request, value, ("metadata",))
 
         assert request.metadata == {"client": "sent", "team_id": "team777"}
 
-    def test_a_returned_field_wins_over_the_clients_value_for_the_same_key(self) -> None:
-        request = CronUpdate(metadata={"team_id": "spoofed"})
-        value = {"metadata": {"team_id": "spoofed"}}
-
-        apply_handler_edits(request, {"metadata": {"team_id": "team777"}}, value, ("metadata",))
-
-        assert request.metadata == {"team_id": "team777"}
-
-    def test_a_returned_filter_without_the_field_keeps_the_in_place_edit(self) -> None:
-        # The SDK's documented owner handler stamps value["metadata"] and returns a search filter.
-        request = CronUpdate()
-        value = {"metadata": {"owner": "u"}}
-
-        unset = apply_handler_edits(request, {"owner": "u"}, value, ("metadata",))
-
-        assert request.metadata == {"owner": "u"}
-        assert unset == {"metadata"}
-
     def test_ignores_edits_that_are_not_dicts(self) -> None:
         request = CronUpdate(config={"tags": ["a"]})
-        value = {"metadata": None, "config": "not a dict"}
+        value = {"metadata": None, "config": "not a dict", "context": ["x"]}
 
-        unset = apply_handler_edits(request, {"context": ["x"]}, value, ("metadata", "config", "context"))
+        unset = apply_handler_edits(request, value, ("metadata", "config", "context"))
 
         assert request.metadata is None
         assert request.config == {"tags": ["a"]}
@@ -489,7 +463,7 @@ class TestApplyHandlerEdits:
     def test_leaves_fields_it_is_not_given_alone(self) -> None:
         request = CronUpdate()
 
-        apply_handler_edits(request, None, {"context": {"tier": "gold"}}, ("metadata",))
+        apply_handler_edits(request, {"context": {"tier": "gold"}}, ("metadata",))
 
         assert request.context is None
 
@@ -497,7 +471,7 @@ class TestApplyHandlerEdits:
         request = CronUpdate(metadata={"client": "sent"})
         value = {"metadata": {"client": "sent", "owner": "u"}, "context": {"tier": "gold"}}
 
-        unset = apply_handler_edits(request, None, value, ("metadata", "config", "context"))
+        unset = apply_handler_edits(request, value, ("metadata", "config", "context"))
 
         assert request.context == {"tier": "gold"}
         assert unset == {"context"}

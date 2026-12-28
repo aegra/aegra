@@ -20,7 +20,7 @@ from sqlalchemy.orm import defer
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.auth_deps import auth_dependency, get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
-from aegra_api.core.auth_handlers import apply_handler_edits, build_auth_context, handle_event
+from aegra_api.core.auth_handlers import build_auth_context, handle_event
 from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.database import db_manager
 from aegra_api.core.orm import Run as RunORM
@@ -277,7 +277,17 @@ async def create_thread(
     ctx = build_auth_context(user, "threads", "create")
     value = request.model_dump()
     filters = await handle_event(ctx, value)
-    apply_handler_edits(request, filters, value, ("metadata",))
+
+    # If handler modified metadata, update request
+    if filters and "metadata" in filters:
+        handler_meta = filters["metadata"]
+        if isinstance(handler_meta, dict):
+            request.metadata = {**(request.metadata or {}), **handler_meta}
+    elif value.get("metadata"):
+        # Handler may have modified value dict directly
+        handler_meta = value["metadata"]
+        if isinstance(handler_meta, dict):
+            request.metadata = {**(request.metadata or {}), **handler_meta}
 
     thread_id = request.thread_id or str(uuid4())
     # Resolve before the insert so an invalid ttl request 422s without DB work.

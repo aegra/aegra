@@ -318,10 +318,9 @@ that metadata on the new thread. `@auth.on.crons.create` and
 stores it, so a `crons` filter on that metadata finds the cron. A cron handler's
 edits to `config`, `context` and `webhook` are not applied. To add `config` or
 `context` to a cron, return it from the `threads.create_run` handler; the cron
-keeps the webhook URL the client sent. A thread or cron handler can also return
-the `metadata` it sets in a dict; the returned dict wins over an in-place edit.
-On cron update, metadata only the handler set merges onto the stored metadata
-instead of replacing it.
+keeps the webhook URL the client sent. A dict a cron handler returns adds
+nothing to the cron. On cron update, metadata only the handler set merges onto
+the stored metadata instead of replacing it.
 
 To pin a run value from a `create_run` handler, set it in `config["configurable"]`.
 Before the run starts, Aegra moves root-level keys of `config` into `configurable`,

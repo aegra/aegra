@@ -851,11 +851,11 @@ async def _stamp_in_place(ctx: AuthContextWrapper, value: dict[str, Any]) -> Non
     return None
 
 
-async def _return_edits(ctx: AuthContextWrapper, value: dict[str, Any]) -> dict[str, Any] | None:
-    """A crons handler that returns its edits instead of mutating ``value``."""
+async def _stamp_and_return_a_dict(ctx: AuthContextWrapper, value: dict[str, Any]) -> dict[str, Any] | None:
+    """A crons handler that edits ``value`` in place and also returns a dict, which is a filter."""
     if ctx.resource != "crons":
         return None
-    value["metadata"] = {"ignored": True}
+    value["metadata"] = {"stamped": True}
     return {"metadata": {"team": "a"}, "config": {"tags": ["scheduled"]}}
 
 
@@ -893,17 +893,15 @@ class TestCreateKeepsHandlerEdits:
         assert request.context is None
 
     @pytest.mark.parametrize("path", ["/runs/crons", "/threads/t-001/runs/crons"])
-    def test_returned_metadata_wins_over_in_place_edits_and_config_is_not_stored(
-        self, client: TestClient, mock_cron_service: AsyncMock, path: str
-    ) -> None:
+    def test_a_returned_dict_is_not_stored(self, client: TestClient, mock_cron_service: AsyncMock, path: str) -> None:
         mock_cron_service.create_cron.return_value = AsyncMock()
 
-        with patch("aegra_api.api.crons.handle_event", side_effect=_return_edits):
+        with patch("aegra_api.api.crons.handle_event", side_effect=_stamp_and_return_a_dict):
             resp = client.post(path, json={**_CREATE_BODY, "config": {"recursion_limit": 5}})
 
         assert resp.status_code == 200, resp.text
         request = mock_cron_service.create_cron.await_args.args[0]
-        assert request.metadata == {"client": "sent", "team": "a"}
+        assert request.metadata == {"client": "sent", "stamped": True}
         assert request.config == {"recursion_limit": 5}
 
     def test_no_handler_edit_leaves_the_request_as_sent(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
@@ -959,6 +957,18 @@ class TestUpdateKeepsHandlerEdits:
         args = mock_cron_service.update_cron.await_args
         assert args.args[1].metadata == {"owner": "test-user"}
         assert args.args[1].context is None
+        assert args.kwargs["merge_metadata"] is True
+
+    def test_a_returned_dict_is_not_applied(self, client: TestClient, mock_cron_service: AsyncMock) -> None:
+        mock_cron_service.update_cron.return_value = _cron_response()
+
+        with patch("aegra_api.api.crons.handle_event", side_effect=_stamp_and_return_a_dict):
+            resp = client.patch("/runs/crons/cron-001", json={"enabled": False})
+
+        assert resp.status_code == 200, resp.text
+        args = mock_cron_service.update_cron.await_args
+        assert args.args[1].metadata == {"stamped": True}
+        assert args.args[1].config is None
         assert args.kwargs["merge_metadata"] is True
 
     def test_a_webhook_edit_is_not_applied(self, client: TestClient, mock_cron_service: AsyncMock) -> None:

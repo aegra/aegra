@@ -398,6 +398,9 @@ async def test_stream_reconnect_to_a_timed_out_run_without_stored_events_closes(
 
         response.raise_for_status()
         elog("Reconnect to timed-out run", {"body": response.text})
+        # Keepalive comments may precede the event, so compare only the SSE fields.
+        fields = [line for line in response.text.splitlines() if line and not line.startswith(":")]
+        assert fields == ["event: end", 'data: {"status":"timeout"}']
 
 
 @pytest.mark.e2e

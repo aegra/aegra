@@ -6,12 +6,16 @@ All external dependencies (database, run preparation) are mocked.
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 from fastapi import HTTPException
 
+from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
+from aegra_api.services import thread_ttl as thread_ttl_module
 from aegra_api.services.cron_scheduler import CronScheduler, _build_run_create
+from aegra_api.services.thread_ttl import ThreadTTLConfig
+from tests.fixtures.test_helpers import make_assistant
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -372,6 +376,40 @@ class TestFireCron:
             await scheduler._fire_cron(mock_session, cron)
 
         mock_schedule.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_kept_stateless_thread_gets_server_default_ttl_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The thread a kept stateless firing creates expires under the server TTL, like one from POST /threads."""
+        monkeypatch.setattr(
+            thread_ttl_module,
+            "get_thread_ttl_config",
+            lambda: ThreadTTLConfig(default_ttl=60, strategy="delete"),
+        )
+        cron = _make_cron_orm(assistant_id="test-assistant-123", thread_id=None, on_run_completed="keep")
+        cron.end_time = None
+        assistant = make_assistant()
+        added: list[object] = []
+        session = AsyncMock()
+        session.scalar = AsyncMock(
+            side_effect=lambda stmt: assistant if "from assistant" in str(stmt).lower() else None
+        )
+        session.add = MagicMock(side_effect=added.append)
+
+        with (
+            patch("aegra_api.services.cron_scheduler.uuid4", return_value="eph-thread-keep"),
+            patch("aegra_api.services.run_preparation.get_langgraph_service") as mock_service,
+            patch("aegra_api.services.run_preparation.executor") as mock_executor,
+        ):
+            mock_service.return_value.list_graphs.return_value = ["test-graph"]
+            mock_executor.submit = AsyncMock(return_value=None)
+            await CronScheduler._fire_cron(session, cron)
+
+        mock_executor.submit.assert_awaited_once()
+        ttl_rows = [obj for obj in added if isinstance(obj, ThreadTTLORM)]
+        assert len(ttl_rows) == 1, added
+        assert ttl_rows[0].thread_id == "eph-thread-keep"
+        assert ttl_rows[0].ttl_minutes == 60
+        assert ttl_rows[0].strategy == "delete"
 
     @pytest.mark.asyncio
     async def test_deletes_stateless_thread_when_run_setup_fails(self) -> None:

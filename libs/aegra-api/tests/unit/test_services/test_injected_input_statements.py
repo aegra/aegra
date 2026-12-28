@@ -61,6 +61,26 @@ def _sql(stmt: ClauseElement) -> tuple[str, dict[str, Any]]:
     return str(compiled), params
 
 
+def _where(stmt: ClauseElement) -> str:
+    """The statement's WHERE clause with every value rendered in place."""
+    text = str(stmt.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    return text.split("WHERE", 1)[1]
+
+
+def _assert_available_to_this_attempt(stmt: ClauseElement) -> None:
+    """The statement keeps to undelivered messages that are unclaimed, held by an ended run, or open to r1's attempt a1.
+
+    Outside a graph node the calling task is NULL.
+    """
+    where = _where(stmt)
+    assert "run_inputs.delivered IS false" in where
+    assert "run_inputs.taken_by_run IS NULL" in where
+    assert "run_inputs.taken_by_run = 'r1'" in where
+    assert "run_inputs.taken_by_attempt IS DISTINCT FROM 'a1'" in where
+    assert "run_inputs.taken_by_task IS NOT DISTINCT FROM NULL" in where
+    assert "runs.status IN ('pending', 'running')" in where
+
+
 def _scoped_to(stmt: ClauseElement, table: str, **columns: str) -> bool:
     """Whether the statement filters ``table`` on each column and binds each value."""
     text, params = _sql(stmt)
@@ -93,6 +113,7 @@ class TestReaderStatements:
         (stmt,) = session.statements
         assert _scoped_to(stmt, "run_inputs", thread_id="t1", user_id="u1")
         assert _sql(stmt)[0].rstrip().endswith("ORDER BY run_inputs.seq")
+        _assert_available_to_this_attempt(stmt)
 
     async def test_take_claims_within_the_callers_thread_for_this_attempt(self, session: _Session) -> None:
         session.claimed = ["m2", "m1"]
@@ -104,8 +125,9 @@ class TestReaderStatements:
         text, params = _sql(stmt)
         assert text.startswith("UPDATE run_inputs SET taken_by_run")
         assert _scoped_to(stmt, "run_inputs", thread_id="t1", user_id="u1")
-        assert "r1" in params.values()
-        assert "a1" in params.values()
+        assert params["taken_by_run"] == "r1"
+        assert params["taken_by_attempt"] == "a1"
+        _assert_available_to_this_attempt(stmt)
         assert session.commits == 1
 
     async def test_take_of_nothing_sends_no_statement(self, session: _Session) -> None:

@@ -1,8 +1,19 @@
 """Unit tests for the OpenTelemetry provider."""
 
+from collections.abc import Iterator
+from typing import TypedDict
 from unittest.mock import MagicMock, patch
 
 import pytest
+from langchain_core.runnables import RunnableConfig
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, StateGraph
+from langgraph.types import Command, interrupt
+from openinference.instrumentation.langchain import LangChainInstrumentor
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
 
 from aegra_api.observability.otel import OpenTelemetryProvider, flush_otel_spans
 from aegra_api.observability.span_enrichment import RunIdAwareIdGenerator
@@ -447,3 +458,62 @@ class TestFlushOtelSpans:
             mock_provider.force_flush.return_value = False
 
             assert flush_otel_spans() is False
+
+
+class _ApprovalState(TypedDict):
+    answer: str
+
+
+async def _ask_for_approval(state: _ApprovalState) -> _ApprovalState:
+    return {"answer": interrupt("approve?")}
+
+
+async def _fail(state: _ApprovalState) -> _ApprovalState:
+    raise ValueError("boom")
+
+
+@pytest.fixture
+def span_exporter() -> Iterator[InMemorySpanExporter]:
+    """Export spans from the real LangChain instrumentor into memory."""
+    exporter = InMemorySpanExporter()
+    tracer_provider = TracerProvider()
+    tracer_provider.add_span_processor(SimpleSpanProcessor(exporter))
+    instrumentor = LangChainInstrumentor()
+    # The instrumentor is a process-wide singleton that provider.setup() may have left active.
+    if instrumentor.is_instrumented_by_opentelemetry:
+        instrumentor.uninstrument()
+    instrumentor.instrument(tracer_provider=tracer_provider)
+    yield exporter
+    instrumentor.uninstrument()
+
+
+async def test_interrupted_and_resumed_run_has_no_error_spans(
+    span_exporter: InMemorySpanExporter, caplog: pytest.LogCaptureFixture
+) -> None:
+    graph = (
+        StateGraph(_ApprovalState)
+        .add_node("approval", _ask_for_approval)
+        .add_edge(START, "approval")
+        .compile(checkpointer=InMemorySaver())
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "thread-1"}}
+
+    interrupted = await graph.ainvoke({"answer": ""}, config)
+    resumed = await graph.ainvoke(Command(resume="yes"), config)
+
+    assert "__interrupt__" in interrupted
+    assert resumed["answer"] == "yes"
+    spans = span_exporter.get_finished_spans()
+    assert [span.name for span in spans].count("approval") == 2
+    assert [span.name for span in spans if span.status.status_code is StatusCode.ERROR] == []
+    assert "OpenInferenceTracer" not in caplog.text
+
+
+async def test_failing_node_still_has_error_span(span_exporter: InMemorySpanExporter) -> None:
+    graph = StateGraph(_ApprovalState).add_node("failing", _fail).add_edge(START, "failing").compile()
+
+    with pytest.raises(ValueError, match="boom"):
+        await graph.ainvoke({"answer": ""})
+
+    statuses = {span.name: span.status.status_code for span in span_exporter.get_finished_spans()}
+    assert statuses["failing"] is StatusCode.ERROR

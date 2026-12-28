@@ -96,6 +96,8 @@ Aegra uses a pure OpenTelemetry approach:
 
 This keeps overhead low and maintains compatibility with the entire OpenTelemetry ecosystem.
 
+A node that pauses at [`interrupt()`](/guides/human-in-the-loop) is not reported as an error. A node that raises an exception still gets a span with the `ERROR` status.
+
 ## Run metadata
 
 Each `POST /threads/{thread_id}/runs` (and `/runs/stream`, `/runs/wait`) request accepts an optional top-level `metadata` field whose key/value pairs are propagated onto the run's root OTEL span. This is the recommended channel for filterable trace attributes that aren't part of the LangGraph payload — tenant id, feature flag, environment tag, sub-agent type, and similar.

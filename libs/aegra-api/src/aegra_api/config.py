@@ -367,11 +367,15 @@ def setup_dependencies() -> None:
     add_dependency_paths(config.get("dependencies", []), config_dir=config_dir)
 
 
-def add_dependency_paths(dependencies: Sequence[str], *, config_dir: Path) -> None:
+def add_dependency_paths(dependencies: Sequence[str] | None, *, config_dir: Path) -> None:
     """Add dependency directories to ``sys.path``, the first one with the highest priority.
 
-    Relative paths are resolved against ``config_dir``. A missing directory is logged and skipped.
+    Relative paths are resolved against ``config_dir``. A missing directory is logged and skipped,
+    and an empty or null ``dependencies`` adds nothing.
     """
+    if not dependencies:
+        return
+
     # Iterate in reverse so first dependency in config has highest priority
     for dep in reversed(dependencies):
         dep_path = Path(dep)

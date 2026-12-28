@@ -303,6 +303,20 @@ def test_setup_dependencies_without_config_leaves_sys_path(tmp_path: Path, monke
     assert sys.path == before
 
 
+def test_setup_dependencies_with_null_dependencies_leaves_sys_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A null `dependencies` adds nothing, as an absent or empty one does."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(json.dumps({"graphs": {}, "dependencies": None}))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    before = list(sys.path)
+
+    setup_dependencies()
+
+    assert sys.path == before
+
+
 def test_get_extensions_returns_section_from_aegra_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "aegra.json").write_text(

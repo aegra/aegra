@@ -1,7 +1,7 @@
 import logging
 import re
-from typing import Annotated
-from urllib.parse import parse_qsl, quote_plus, urlencode
+from typing import Annotated, NamedTuple
+from urllib.parse import SplitResult, parse_qsl, quote_plus, unquote, urlencode, urlsplit
 
 from pydantic import BeforeValidator, Field, computed_field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -333,12 +333,191 @@ class ObservabilitySettings(EnvBase):
     PHOENIX_API_KEY: str | None = None
 
 
+SENTINEL_SCHEME = "redis+sentinel"
+SENTINEL_TLS_SCHEME = "rediss+sentinel"
+DEFAULT_SENTINEL_PORT = 26379
+MAX_PORT = 65535
+_SENTINEL_AUTH_PARAMS = frozenset({"sentinel_username", "sentinel_password"})
+# Named as redis-py names them on a rediss:// URL. Only accepted on the TLS scheme.
+_SENTINEL_TLS_PARAMS = frozenset(
+    {
+        "ssl_cert_reqs",
+        "ssl_ca_certs",
+        "ssl_ca_path",
+        "ssl_certfile",
+        "ssl_keyfile",
+        "ssl_password",
+        "ssl_check_hostname",
+    }
+)
+_SSL_CERT_REQS = frozenset({"none", "optional", "required"})
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSE_VALUES = frozenset({"0", "false", "no", "off"})
+
+
+class SentinelConfig(NamedTuple):
+    """A parsed ``redis+sentinel://`` or ``rediss+sentinel://`` URL."""
+
+    hosts: tuple[tuple[str, int], ...]
+    master_name: str
+    db: int
+    username: str | None
+    password: str | None
+    sentinel_username: str | None
+    sentinel_password: str | None
+    ssl: bool
+    ssl_options: dict[str, str | bool]
+
+
+def _parse_ssl_options(query: dict[str, str]) -> dict[str, str | bool]:
+    """Validate the ssl_* query parameters of a rediss+sentinel:// URL."""
+    options: dict[str, str | bool] = {}
+    for key in sorted(_SENTINEL_TLS_PARAMS & set(query)):
+        value = query[key]
+        if key == "ssl_check_hostname":
+            lowered = value.strip().lower()
+            if lowered in _TRUE_VALUES:
+                options[key] = True
+            elif lowered in _FALSE_VALUES:
+                options[key] = False
+            else:
+                msg = f"REDIS_URL ssl_check_hostname must be a boolean, got `{value}`"
+                raise ValueError(msg)
+        elif key == "ssl_cert_reqs":
+            if value not in _SSL_CERT_REQS:
+                msg = f"REDIS_URL ssl_cert_reqs must be one of {sorted(_SSL_CERT_REQS)}, got `{value}`"
+                raise ValueError(msg)
+            options[key] = value
+        else:
+            options[key] = value
+    return options
+
+
+def _split_redis_url(url: str) -> SplitResult:
+    """urlsplit REDIS_URL, naming the setting in stdlib's bare error for e.g. an unbalanced bracket."""
+    try:
+        return urlsplit(url)
+    except ValueError as exc:
+        msg = f"REDIS_URL is not a valid URL: {exc}"
+        raise ValueError(msg) from exc
+
+
+def _split_sentinel_hosts(netloc_hosts: str) -> tuple[tuple[str, int], ...]:
+    """Split a sentinel URL's comma-separated hosts: "host:port", bare "host" (port 26379),
+    or bracketed IPv6 such as "[::1]:26379".
+    """
+    hosts: list[tuple[str, int]] = []
+    for entry in netloc_hosts.split(","):
+        spec = entry.strip()
+        if not spec:
+            continue
+        if spec.startswith("["):
+            if "]" not in spec:
+                msg = f"Malformed IPv6 sentinel endpoint in REDIS_URL: `{spec}` -- missing closing bracket"
+                raise ValueError(msg)
+            bracket_end = spec.index("]")
+            host = spec[1:bracket_end]
+            rest = spec[bracket_end + 1 :]
+            if rest and not rest.startswith(":"):
+                # urlsplit rejects this first; this guards direct callers of the helper.
+                msg = f"Malformed sentinel endpoint in REDIS_URL: `{spec}`"
+                raise ValueError(msg)
+            port_str = rest[1:] if rest.startswith(":") else ""
+        else:
+            host, separator, port_str = spec.rpartition(":")
+            if not separator:
+                host, port_str = port_str, ""
+        if not host:
+            msg = f"Sentinel endpoint in REDIS_URL is missing a host: `{spec}`"
+            raise ValueError(msg)
+        if port_str and not port_str.isdigit():
+            msg = f"Non-integer port in REDIS_URL sentinel endpoint: `{spec}` -- got `{port_str}`"
+            raise ValueError(msg)
+        port = int(port_str) if port_str else DEFAULT_SENTINEL_PORT
+        if not 1 <= port <= MAX_PORT:
+            msg = f"Port out of range in REDIS_URL sentinel endpoint: `{spec}` -- got `{port}`"
+            raise ValueError(msg)
+        hosts.append((host, port))
+    if not hosts:
+        raise ValueError("REDIS_URL names no sentinel endpoints")
+    return tuple(hosts)
+
+
+def _parse_sentinel_url(url: str) -> SentinelConfig:
+    """Parse ``redis+sentinel://[user:pass@]host:port[,host:port]/master[/db]``. Userinfo authenticates the
+    data nodes, as in ``redis://``; ``sentinel_username`` / ``sentinel_password`` authenticate the sentinels.
+    """
+    split = _split_redis_url(url)
+    ssl_enabled = split.scheme == SENTINEL_TLS_SCHEME
+
+    authority = split.netloc
+    userinfo, _, hostpart = authority.rpartition("@")
+    username: str | None = None
+    password: str | None = None
+    if userinfo:
+        raw_user, _, raw_password = userinfo.partition(":")
+        username = unquote(raw_user) or None
+        password = unquote(raw_password) or None
+
+    hosts = _split_sentinel_hosts(hostpart)
+
+    segments = [segment for segment in split.path.split("/") if segment]
+    if not segments:
+        raise ValueError(
+            f"REDIS_URL is missing the master name. Expected {SENTINEL_SCHEME}://host:port/<master_name>[/<db>]"
+        )
+    if len(segments) > 2:
+        msg = f"REDIS_URL has too many path segments: `{split.path}`. Expected /<master_name>[/<db>]"
+        raise ValueError(msg)
+    master_name = unquote(segments[0])
+    db = 0
+    if len(segments) == 2:
+        if not segments[1].isdigit():
+            msg = f"Non-integer database index in REDIS_URL: `{segments[1]}`"
+            raise ValueError(msg)
+        db = int(segments[1])
+
+    query = dict(parse_qsl(split.query, keep_blank_values=True))
+    supported = _SENTINEL_AUTH_PARAMS | (_SENTINEL_TLS_PARAMS if ssl_enabled else frozenset())
+    unknown = sorted(set(query) - supported)
+    if unknown:
+        if not ssl_enabled and set(unknown) & _SENTINEL_TLS_PARAMS:
+            msg = (
+                f"TLS options {sorted(set(unknown) & _SENTINEL_TLS_PARAMS)} need the "
+                f"{SENTINEL_TLS_SCHEME}:// scheme; {SENTINEL_SCHEME}:// does not use TLS"
+            )
+            raise ValueError(msg)
+        msg = f"Unsupported query parameters in REDIS_URL: {unknown}. Supported: {sorted(supported)}"
+        raise ValueError(msg)
+
+    ssl_options = _parse_ssl_options(query)
+    if ssl_enabled:
+        # The redis>=5.0.0 floor admits async SSLConnection versions defaulting
+        # check_hostname to False, so pin it rather than inherit.
+        ssl_options.setdefault("ssl_check_hostname", True)
+
+    return SentinelConfig(
+        hosts=hosts,
+        master_name=master_name,
+        db=db,
+        username=username,
+        password=password,
+        sentinel_username=query.get("sentinel_username") or None,
+        sentinel_password=query.get("sentinel_password") or None,
+        ssl=ssl_enabled,
+        ssl_options=ssl_options,
+    )
+
+
 class RedisSettings(EnvBase):
     """Redis settings for the event broker.
 
     When REDIS_BROKER_ENABLED is True, SSE streaming uses Redis pub/sub
     instead of in-memory queues, enabling multi-instance deployments.
     """
+
+    # REDIS_URL can carry passwords, so validation errors must not echo it.
+    model_config = SettingsConfigDict(extra="ignore", hide_input_in_errors=True)
 
     REDIS_BROKER_ENABLED: bool = False
     REDIS_URL: str = "redis://localhost:6379/0"
@@ -350,6 +529,29 @@ class RedisSettings(EnvBase):
     # Non-negative retries after the initial attempt (up to 4 calls total) on
     # connection and timeout errors, with exponential backoff 50ms..1s.
     REDIS_RETRY_ATTEMPTS: int = Field(default=3, ge=0)
+    # Connect and read timeout (seconds) for sentinel queries and master commands in sentinel mode,
+    # so an unresponsive node fails fast and the next attempt rediscovers the master.
+    REDIS_SENTINEL_SOCKET_TIMEOUT: float = Field(default=5.0, gt=0)
+
+    @property
+    def sentinel(self) -> SentinelConfig | None:
+        """The parsed sentinel URL, or None for a direct connection."""
+        if _split_redis_url(self.REDIS_URL).scheme not in (SENTINEL_SCHEME, SENTINEL_TLS_SCHEME):
+            return None
+        return _parse_sentinel_url(self.REDIS_URL)
+
+    @property
+    def redacted_url(self) -> str:
+        """REDIS_URL cut to scheme and hosts, safe to log: userinfo and query can carry passwords."""
+        split = _split_redis_url(self.REDIS_URL)
+        return f"{split.scheme}://{split.netloc.rpartition('@')[2]}"
+
+    @model_validator(mode="after")
+    def _validate_redis_url(self) -> "RedisSettings":
+        """Parse a sentinel URL at startup so a typo fails before first connect."""
+        if _split_redis_url(self.REDIS_URL).scheme in (SENTINEL_SCHEME, SENTINEL_TLS_SCHEME):
+            _parse_sentinel_url(self.REDIS_URL)
+        return self
 
 
 class WorkerSettings(EnvBase):

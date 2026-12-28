@@ -22,6 +22,7 @@ from typing import Any
 
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.channels import is_supported_channel
+from aegra_api.services.event_streaming.namespaces import NamespacePrefixes
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
     normalize_input_requested,
@@ -66,7 +67,7 @@ class ThreadEventSession:
         self._channels = channels
         self._list_run_ids = list_run_ids
         self._since = since
-        self._namespaces = [tuple(prefix) for prefix in namespaces] if namespaces else None
+        self._namespaces = NamespacePrefixes(namespaces) if namespaces else None
         self._depth = depth
         self._idle_grace = idle_grace_seconds
         self._seq = 0
@@ -174,10 +175,16 @@ class ThreadEventSession:
         method, payload = _unwrap(raw_event)
         if method is None:
             return []
-        return self._emit(self._channel_events(method, payload), event_id)
+        return self._emit(self._channel_events(method, payload), event_id, node=_source_node(payload))
 
-    def _emit(self, channel_events: list[_ChannelEvent], event_id: str) -> list[dict[str, Any]]:
-        """Filter + seq a batch of channel events into wire envelopes."""
+    def _emit(
+        self, channel_events: list[_ChannelEvent], event_id: str, *, node: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Filter + seq a batch of channel events into wire envelopes.
+
+        ``node`` is the graph node that produced the source event; every event
+        projected from it carries the same node.
+        """
         envelopes: list[dict[str, Any]] = []
         for index, (channel, data, namespace) in enumerate(channel_events):
             # seq counts before channel filtering — absolute cursor, so a
@@ -196,6 +203,7 @@ class ThreadEventSession:
                     namespace=namespace,
                     seq=self._seq,
                     event_id=f"{event_id}:{index}",
+                    node=node,
                 )
             )
         return envelopes
@@ -364,7 +372,7 @@ class ThreadEventSession:
             return False
         if self._namespaces is None:
             return True
-        return any(_prefix_matches(namespace, prefix) for prefix in self._namespaces)
+        return self._namespaces.matches(namespace)
 
 
 def _namespace_depth(namespace: list[str]) -> int:
@@ -383,26 +391,6 @@ def _custom_events(method: str, data: Any, namespace: list[str]) -> list[_Channe
     return [("custom", wrapped, namespace)]
 
 
-def _prefix_matches(namespace: list[str], prefix: tuple[str, ...]) -> bool:
-    """True if *namespace* starts with *prefix*, ignoring dynamic ``:task_id`` suffixes.
-
-    Subgraph namespace segments carry a runtime task id (``node:<uuid>``); a
-    client's include-list uses the clean node name (``node``). Compare literally
-    first, then against the suffix-stripped segment when the prefix has no ``:``.
-    """
-    if len(prefix) > len(namespace):
-        return False
-    for i, segment in enumerate(prefix):
-        candidate = namespace[i]
-        if candidate == segment:
-            continue
-        if ":" in segment:
-            return False
-        if candidate.split(":", 1)[0] != segment:
-            return False
-    return True
-
-
 def _is_terminal(raw_event: Any) -> bool:
     """True for a run's final ``end`` / ``error`` broker event."""
     method, _ = _unwrap(raw_event)
@@ -414,6 +402,13 @@ def _unwrap(raw_event: Any) -> tuple[str | None, Any]:
     if isinstance(raw_event, (tuple, list)) and len(raw_event) == 2:
         return raw_event[0], raw_event[1]
     return None, None
+
+
+def _source_node(payload: Any) -> str | None:
+    """``params.node`` of a native producer event; ``None`` for terminal payloads or when unset."""
+    params = payload.get("params") if isinstance(payload, dict) else None
+    node = params.get("node") if isinstance(params, dict) else None
+    return node if isinstance(node, str) and node else None
 
 
 def _has_state(value: Any) -> bool:

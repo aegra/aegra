@@ -38,7 +38,7 @@ def error_envelope(error: str, message: str) -> dict[str, Any]:
     return {ERROR_KEY: {"error": error, "message": message}}
 
 
-def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = False) -> dict[str, Any]:
+def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = False) -> Any:
     """The run's output when it has one, otherwise an ``__error__`` envelope saying why not.
 
     An interrupt is a human-review pause rather than a failure, so it keeps
@@ -47,7 +47,7 @@ def run_result_body(run_orm: RunORM | None, run_id: str, *, timed_out: bool = Fa
     if run_orm is None:
         return error_envelope("RunNotFound", f"Run '{run_id}' no longer exists")
     if run_orm.status in _STATES_WITH_OUTPUT:
-        return run_orm.output or {}
+        return run_orm.output if run_orm.output is not None else {}
     if run_orm.status == "error":
         return error_envelope("Error", run_orm.error_message or "Run failed")
     if run_orm.status == "timeout":
@@ -67,7 +67,7 @@ async def read_run_result(
     user_id: str,
     *,
     timed_out: bool = False,
-) -> dict[str, Any]:
+) -> Any:
     """Open a short-lived DB session and build the run's final response body."""
     maker = _get_session_maker()
     async with maker() as session:
@@ -81,8 +81,8 @@ async def read_run_result(
     return run_result_body(run_orm, run_id, timed_out=timed_out)
 
 
-def encode_output(output: dict[str, Any]) -> bytes:
-    """Serialize a run output dict to JSON bytes."""
+def encode_output(output: Any) -> bytes:
+    """Serialize a run output to JSON bytes."""
     return json.dumps(output, default=str).encode()
 
 

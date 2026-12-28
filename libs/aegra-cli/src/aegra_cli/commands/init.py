@@ -12,6 +12,7 @@ from rich.console import Console
 
 from aegra_cli import __version__
 from aegra_cli.templates import (
+    fill_env_secrets,
     get_docker_compose,
     get_dockerfile,
     get_template_choices,
@@ -130,13 +131,14 @@ def init(path: str, template: int | None, name: str | None, force: bool) -> None
     - aegra.json: Graph configuration
     - pyproject.toml: Project dependencies
     - .env.example: Environment variable template
+    - .env: Local settings with random database and Redis passwords (never overwritten)
     - .gitignore: Standard Python gitignore
     - README.md: Project readme
     - src/<slug>/__init__.py: Package init
     - src/<slug>/graph.py: Template-specific graph
     - src/<slug>/state.py, prompts.py, context.py, utils.py: Shared modules
     - src/<slug>/tools.py: Tool definitions (ReAct agent only)
-    - docker-compose.yml: Docker Compose (PostgreSQL + API)
+    - docker-compose.yml: Docker Compose (PostgreSQL + Redis + API)
     - Dockerfile: Production container build
 
     Examples:
@@ -192,10 +194,10 @@ def init(path: str, template: int | None, name: str | None, force: bool) -> None
     files_created = 0
     files_skipped = 0
 
-    def _write(rel_path: str, content: str) -> None:
+    def _write(rel_path: str, content: str, *, allow_overwrite: bool = True) -> None:
         nonlocal files_created, files_skipped
         full = project_path / rel_path
-        if _write_file(full, content, force):
+        if _write_file(full, content, force and allow_overwrite):
             files_created += 1
         else:
             files_skipped += 1
@@ -221,8 +223,11 @@ def init(path: str, template: int | None, name: str | None, force: bool) -> None
         content = render_shared_template_file(shared_filename, variables)
         _write(dest, content)
 
-    # --- .env.example ---
-    _write(".env.example", render_env_example(variables))
+    # --- .env.example and .env ---
+    env_example = render_env_example(variables)
+    _write(".env.example", env_example)
+    # Even --force keeps .env: Postgres keeps the password its data volume was created with.
+    _write(".env", fill_env_secrets(env_example), allow_overwrite=False)
 
     # --- .gitignore ---
     _write(".gitignore", load_shared_file("gitignore"))
@@ -245,6 +250,7 @@ def init(path: str, template: int | None, name: str | None, force: bool) -> None
 
     click.echo(click.style("Next steps:", bold=True))
     click.echo(f"  cd {project_path.name}")
-    click.echo("  cp .env.example .env       # Configure your environment")
     click.echo("  uv sync                    # Install dependencies")
     click.echo("  uv run aegra dev           # Start developing!")
+    click.echo()
+    click.echo("Add your API keys to .env. It already holds random PostgreSQL and Redis passwords.")

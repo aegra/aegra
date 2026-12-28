@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from redis import RedisError
-from sqlalchemy import select, update
+from sqlalchemy import and_, or_, select, update
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
@@ -21,6 +21,7 @@ from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
 from aegra_api.services.webhook_delivery import RunOutcome, job_for_webhook, report_run
+from aegra_api.services.worker_executor import fail_malformed_runs, local_run_filter, malformed_run_filter
 from aegra_api.settings import settings
 
 logger = structlog.getLogger(__name__)
@@ -99,27 +100,32 @@ class LeaseReaper:
 
         Returns (crashed_run_ids, stuck_pending_run_ids) separately so retry
         budget is only charged to crashed runs, not stuck pending ones.
+        Also fails any malformed runs found in either category.
         """
         now = datetime.now(UTC)
+        expired = and_(RunORM.status == "running", RunORM.lease_expires_at < now)
+        stuck = and_(
+            RunORM.status == "pending",
+            RunORM.claimed_by.is_(None),
+            RunORM.created_at < now - timedelta(seconds=settings.worker.STUCK_PENDING_THRESHOLD_SECONDS),
+        )
+        crashed: list[str] = []
+        stuck_pending: list[str] = []
+        malformed: list[str] = []
+        local = local_run_filter()
+        invalid = malformed_run_filter()
         maker = _get_session_maker()
         async with maker() as session:
-            crashed_result = await session.execute(
-                select(RunORM.run_id).where(
-                    RunORM.status == "running",
-                    RunORM.lease_expires_at.isnot(None),
-                    RunORM.lease_expires_at < now,
-                )
-            )
-            crashed = [row[0] for row in crashed_result.fetchall()]
+            for condition, run_ids in ((expired, crashed), (stuck, stuck_pending)):
+                result = await session.execute(select(RunORM.run_id, invalid).where(condition, or_(local, invalid)))
+                for run_id, is_invalid in result.fetchall():
+                    if is_invalid:
+                        malformed.append(run_id)
+                    else:
+                        run_ids.append(run_id)
 
-            stuck_result = await session.execute(
-                select(RunORM.run_id).where(
-                    RunORM.status == "pending",
-                    RunORM.claimed_by.is_(None),
-                    RunORM.created_at < now - timedelta(seconds=settings.worker.STUCK_PENDING_THRESHOLD_SECONDS),
-                )
-            )
-            stuck_pending = [row[0] for row in stuck_result.fetchall()]
+            if malformed:
+                await fail_malformed_runs(session, and_(RunORM.run_id.in_(malformed), or_(expired, stuck)))
 
         return crashed, stuck_pending
 
@@ -147,6 +153,7 @@ class LeaseReaper:
                 .where(
                     RunORM.run_id.in_(run_ids),
                     RunORM.status == "running",
+                    local_run_filter(),
                     RunORM.lease_expires_at < now,
                 )
                 .with_for_update(skip_locked=True)

@@ -3,11 +3,33 @@
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from aegra_api.config import load_checkpointer_config, load_http_config, load_store_config, setup_dependencies
+from aegra_api import config as config_module
+from aegra_api.config import (
+    get_extensions,
+    load_checkpointer_config,
+    load_http_config,
+    load_store_config,
+    setup_dependencies,
+)
 from aegra_api.settings import settings
+
+
+@pytest.fixture(autouse=True)
+def _discover_config_from_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the config from the test's working directory, not an `AEGRA_CONFIG` set in the environment."""
+    monkeypatch.setattr(settings.app, "AEGRA_CONFIG", None)
+
+
+@pytest.fixture
+def logged_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Warnings the config module logs; structlog output does not reach caplog."""
+    recorded: list[str] = []
+    monkeypatch.setattr(config_module.logger, "warning", lambda event, *args, **kwargs: recorded.append(event))
+    return recorded
 
 
 def test_load_http_config_from_aegra_json(tmp_path, monkeypatch):
@@ -279,3 +301,99 @@ def test_setup_dependencies_without_config_leaves_sys_path(tmp_path: Path, monke
     setup_dependencies()
 
     assert sys.path == before
+
+
+def test_get_extensions_returns_section_from_aegra_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(
+        json.dumps(
+            {
+                "graphs": {"agent": "./graph.py:graph"},
+                "extensions": {"my_app": {"default_graph_id": "agent"}},
+            }
+        )
+    )
+
+    extensions = get_extensions()
+
+    assert extensions == {"my_app": {"default_graph_id": "agent"}}
+
+
+def test_get_extensions_reads_langgraph_json_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "langgraph.json").write_text(json.dumps({"extensions": {"my_app": {"flag": True}}}))
+
+    extensions = get_extensions()
+
+    assert extensions == {"my_app": {"flag": True}}
+
+
+def test_get_extensions_reads_file_resolved_by_aegra_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(json.dumps({"extensions": {"source": "aegra.json"}}))
+    custom = tmp_path / "production.json"
+    custom.write_text(json.dumps({"extensions": {"source": "production.json"}}))
+
+    with patch.object(settings.app, "AEGRA_CONFIG", str(custom)):
+        extensions = get_extensions()
+
+    assert extensions == {"source": "production.json"}
+
+
+def test_get_extensions_prefers_aegra_json_over_langgraph_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(json.dumps({"extensions": {"source": "aegra.json"}}))
+    (tmp_path / "langgraph.json").write_text(json.dumps({"extensions": {"source": "langgraph.json"}}))
+
+    extensions = get_extensions()
+
+    assert extensions == {"source": "aegra.json"}
+
+
+def test_get_extensions_returns_empty_dict_when_no_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert get_extensions() == {}
+
+
+def test_get_extensions_returns_empty_dict_when_section_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logged_warnings: list[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(json.dumps({"graphs": {"agent": "./graph.py:graph"}}))
+
+    extensions = get_extensions()
+
+    assert extensions == {}
+    assert logged_warnings == []
+
+
+@pytest.mark.parametrize("value", [None, ["a", "b"], "my_app", 42, True])
+def test_get_extensions_warns_and_returns_empty_dict_when_section_not_an_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logged_warnings: list[str], value: object
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text(json.dumps({"extensions": value}))
+
+    extensions = get_extensions()
+
+    assert extensions == {}
+    assert len(logged_warnings) == 1
+    assert "not a JSON object" in logged_warnings[0]
+
+
+def test_get_extensions_returns_empty_dict_when_config_invalid_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "aegra.json").write_text("{not json")
+
+    assert get_extensions() == {}
+
+
+def test_get_extensions_does_not_interpret_contents(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    contents = {"auth": {"unknown": 1}, "graphs": None, "nested": {"list": [1, {"x": None}]}}
+    (tmp_path / "aegra.json").write_text(json.dumps({"extensions": contents}))
+
+    assert get_extensions() == contents

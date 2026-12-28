@@ -195,6 +195,38 @@ async def filter_by_team(ctx, value):
     return {"metadata": {"team_id": ctx.user.team_id}}
 ```
 
+### Filter shapes
+
+On assistants, threads and crons, a filter dict narrows the queries the handler covers. It is combined with the request's own filters using AND, so a handler can only narrow what the caller sees.
+
+The store does not use these shapes. On `store.search` the returned keys are merged over the request's `filter`, so a handler key replaces the request's value for the same key.
+
+| Filter | Matches |
+|--------|---------|
+| `{"team_id": "t1"}` | Rows whose metadata has `team_id` equal to `t1` |
+| `{"team_id": {"$eq": "t1"}}` | The same, written with the operator |
+| `{"tags": {"$contains": "x"}}` | Rows whose metadata `tags` array contains `x`. Pass a list to require several values |
+| `{"metadata": {"team_id": "t1"}}` | The same as the flat form: every key inside `metadata` is a metadata key |
+| `{"$or": [f1, f2]}`, `{"$and": [f1, f2]}` | Any, or all, of two or more filters, nested at most two levels |
+| `{"graph_id": "support-agent"}` | Rows whose `graph_id` **column** has that value (see column keys below) |
+
+Several keys in one dict must all match, including a key inside `metadata` and the same key next to it.
+
+**Column keys.** Most keys are looked up in the resource's metadata. A few name a real column and filter that column instead:
+
+- assistants: `graph_id`, `name`
+- threads: `status`
+
+A column key takes a plain string or `{"$eq": "..."}`. To filter a metadata key that shares its name with a column, put it inside `metadata`, for example `{"metadata": {"name": "x"}}`; this also works inside `$or` and `$and` branches. On threads, `graph_id` and `assistant_id` are metadata keys that Aegra writes when a run starts, so they filter as metadata.
+
+```python
+@auth.on.assistants.search
+async def only_support_agent(ctx, value):
+    return {"graph_id": "support-agent"}
+```
+
+A filter that cannot be compiled (an unknown operator, `$contains` on a column key, an `$or` with a single branch, an empty `{"metadata": {}}` envelope) returns `500` instead of matching the wrong rows. It means the handler returned an invalid filter.
+
 ### Handler context
 
 The `ctx` parameter provides:
@@ -212,6 +244,9 @@ The `ctx` parameter provides:
 | `False` | Deny with 403 Forbidden |
 | `dict` | Allow with filters (e.g., `{"metadata": {"team_id": "123"}}`) |
 | Modified `value` | Allow with modified request data |
+
+The `crons.update` handler can allow or deny an update. Returned metadata filters
+are ignored. Return `False` to deny the update.
 
 ### Which routes a handler covers
 
@@ -241,9 +276,18 @@ checks `threads.read`, because a run returns and streams the thread's state. A
 thread the filter excludes is a `404` there, the same answer `GET /threads/{id}`
 gives.
 
-A dict returned from `threads.update` or `crons.update` is not a filter.
-`PATCH /threads/{id}` and `PATCH /runs/crons/{id}` merge its `metadata` into the
-request, and the other update routes ignore it. To block an update, return `False`.
+Routes with a thread ID in the URL apply the `threads.update` filter to stored
+thread metadata and return `404` when the thread does not match. To add metadata
+to `PATCH /threads/{id}`, modify `value["metadata"]` in the handler. Bulk run
+cancellation at `POST /runs/cancel` only uses the handler’s allow or deny decision.
+Return `False` to block an update.
+
+Thread responses from search, get and update (and a create with
+`if_exists="do_nothing"`) include the thread's latest state values and
+interrupts. If those values are sensitive, make your `threads.search` handler
+as strict as `threads.read`. On `POST /threads/search` the handler's `value`
+holds the filters (`ids`, `values`, `metadata`, `status`, paging) but not
+`select` or `extract`, which only shape the response.
 
 An `assistants.read` filter also applies when a run or a cron uses the
 assistant, and a `crons` handler's filter applies to cron search, count and

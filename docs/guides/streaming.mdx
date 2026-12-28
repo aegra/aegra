@@ -326,7 +326,7 @@ The same flow backs the Vue/React `useStream()` composables.
 The stream is scoped to the **thread**, not a run — you open it, then issue `run.start`, and the events of whatever run executes flow through. The client mints the thread id, and `run.start` creates the thread if it doesn't exist yet.
 
 <Note>
-  If an [authorization handler](/guides/authentication#which-routes-a-handler-covers) returns a filter for `threads.read`, the stream answers `404` for a thread id that has no thread yet. If you call these endpoints over HTTP, send `run.start` (or create the thread) first and open the stream after it. The Python SDK's `client.threads.stream()` already sends `run.start` first for a thread id it mints (`langgraph-sdk` 0.4.8 or later).
+  If an [authorization handler](/guides/authentication#which-routes-a-handler-covers) returns a filter for `threads.read`, the stream answers `404` until a thread with that id exists and matches the filter. Create the thread first with `POST /threads` (in the Python SDK, `client.threads.create()`, then pass its `thread_id` to `client.threads.stream()`) so it carries the metadata your `threads.create` handler adds, then open the stream and send `run.start`. A thread that `run.start` creates has only `owner`, `assistant_id`, `graph_id`, and `thread_name` in its metadata, so sending `run.start` first is enough only for a filter on those keys, such as `{"owner": ...}`.
 </Note>
 
 ### Starting a run

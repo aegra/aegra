@@ -1,5 +1,6 @@
 """Unit tests for resolving store.index embeddings from aegra.json"""
 
+import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
@@ -182,6 +183,35 @@ def test_failed_import_leaves_no_module_behind(tmp_path: Path) -> None:
         resolve_store_index(index, base_dir=tmp_path)
 
     assert not [name for name in sys.modules if "broken_embed" in name]
+
+
+def _no_spec(name: str, location: object) -> None:
+    return None
+
+
+def test_file_without_import_spec_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(tmp_path / "unloadable_embed.py", SYNC_EMBED_FILE)
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", _no_spec)
+    index: StoreIndexConfig = {"dims": 2, "embed": "./unloadable_embed.py:embed"}
+
+    with pytest.raises(ImportError, match="Cannot load store.index.embed module"):
+        resolve_store_index(index, base_dir=tmp_path)
+
+    assert "aegra_store_embed_unloadable_embed" not in sys.modules
+
+
+def test_embed_kwargs_without_langchain_raises_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "langchain.embeddings", None)
+    index: StoreIndexConfig = {
+        "dims": 256,
+        "embed": "openai:text-embedding-3-small",
+        "embed_kwargs": {"dimensions": 256},
+    }
+
+    with pytest.raises(ImportError, match="needs the langchain package") as raised:
+        resolve_store_index(index, base_dir=None)
+
+    assert isinstance(raised.value.__cause__, ImportError)
 
 
 def test_embed_kwargs_build_provider_embeddings(monkeypatch: pytest.MonkeyPatch) -> None:

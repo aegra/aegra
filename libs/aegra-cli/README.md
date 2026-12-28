@@ -31,7 +31,7 @@ aegra init
 
 # Follow the printed next steps
 cd <your-project>
-cp .env.example .env     # Add your OPENAI_API_KEY
+# Add your OPENAI_API_KEY to .env (init wrote it with random DB and Redis passwords)
 uv sync                  # Install dependencies
 uv run aegra dev         # Start PostgreSQL + dev server
 ```
@@ -100,6 +100,7 @@ aegra init --force
 - `aegra.json` - Graph configuration
 - `pyproject.toml` - Python project configuration
 - `.env.example` - Environment variable template
+- `.env` - Local settings with random `POSTGRES_PASSWORD` and `REDIS_PASSWORD` (never overwritten, even with `--force`)
 - `.gitignore` - Git ignore rules
 - `README.md` - Project readme
 - `src/<slug>/__init__.py` - Package init file
@@ -126,7 +127,7 @@ aegra dev [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host HOST` | `127.0.0.1` | Host to bind the server to |
+| `--host HOST` | `127.0.0.1` | Host to bind the server to (`HOST` in `.env` overrides the default) |
 | `--port PORT` | `2026` | Port to bind the server to |
 | `--app APP` | `aegra_api.main:app` | Application import path |
 | `-c, --config PATH` | | Path to aegra.json config file |
@@ -153,7 +154,7 @@ aegra dev --config ./aegra.json --env-file ./.env
 aegra dev --no-db-check
 ```
 
-The server automatically restarts when code changes are detected.
+The server automatically restarts when code changes are detected. It prints a warning when it binds to a non-loopback address and `aegra.json` has no `auth.path`.
 
 ---
 
@@ -169,7 +170,7 @@ aegra serve [OPTIONS]
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host HOST` | `0.0.0.0` | Host to bind the server to |
+| `--host HOST` | `0.0.0.0` | Host to bind the server to (`HOST` in `.env` overrides the default) |
 | `--port PORT` | `2026` | Port to bind the server to |
 | `--app APP` | `aegra_api.main:app` | Application import path |
 | `-c, --config PATH` | | Path to aegra.json config file |
@@ -262,15 +263,18 @@ The CLI respects the following environment variables (typically set via `.env` f
 ```bash
 # Database
 POSTGRES_USER=aegra
-POSTGRES_PASSWORD=aegra_secret
+POSTGRES_PASSWORD=change-me  # aegra init writes a random one
 POSTGRES_HOST=localhost
 POSTGRES_DB=aegra
+
+# Redis password for the generated docker-compose.yml (aegra init writes a random one)
+REDIS_PASSWORD=change-me
 
 # Authentication
 AUTH_TYPE=noop  # Options: noop, custom
 
-# Server (for aegra dev)
-HOST=0.0.0.0
+# Server
+# HOST=0.0.0.0  # Unset: aegra dev uses 127.0.0.1, aegra serve uses 0.0.0.0
 PORT=2026
 
 # Configuration

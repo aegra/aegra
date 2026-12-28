@@ -1,7 +1,8 @@
 {
   "dependencies": ["./examples"],
   "graphs": {
-    "agent": "./examples/react_agent/graph.py:graph"
+    "agent": "./examples/react_agent/graph.py:graph",
+    "stress_test": "./examples/stress_test/graph.py:graph"
   },
   "auth": {
     "path": "./examples/jwt_mock_auth_example.py:auth"

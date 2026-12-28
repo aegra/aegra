@@ -17,7 +17,7 @@ Then initialize a new project:
 aegra init
 ```
 
-The CLI prompts you for a location, a template (simple-chatbot or react-agent), and a project name. It generates the project structure, `aegra.json`, `Dockerfile`, `docker-compose.yml`, and `.env.example`.
+The CLI prompts you for a location, a template (simple-chatbot or react-agent), and a project name. It generates the project structure, `aegra.json`, `Dockerfile`, `docker-compose.yml`, `.env.example`, and a `.env` with random PostgreSQL and Redis passwords.
 
 <Warning>
   Install `aegra-cli` directly — not the `aegra` meta-package on PyPI. The `aegra` package is a convenience wrapper that does not support version pinning.
@@ -97,6 +97,7 @@ my-project/
 │       ├── context.py   # Runtime context
 │       ├── prompts.py   # System prompts
 │       └── utils.py     # Helper functions
+├── .env                 # Local settings and generated passwords (git-ignored)
 ├── .env.example         # Environment variable template
 ├── .gitignore
 ├── Dockerfile           # Container build config

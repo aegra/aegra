@@ -364,6 +364,76 @@ def test_cron_update_create_run_handler_sees_the_merged_run(monkeypatch: pytest.
     assert seen == [{**seen[0], "assistant_id": "agent", "input": {"q": 2}, "context": {"a": 1}, "thread_id": "t-1"}]
 
 
+def _recording_auth(seen: list[tuple[str, str]]) -> Auth:
+    auth = Auth()
+
+    @auth.on
+    async def record(ctx: Any, value: Any) -> bool:
+        seen.append((ctx.resource, ctx.action))
+        return True
+
+    return auth
+
+
+@pytest.mark.parametrize(("thread_id", "thread_event"), [("t-1", ("threads", "read")), (None, ("threads", "search"))])
+def test_cron_update_that_will_fire_walks_the_cron_create_chain(
+    monkeypatch: pytest.MonkeyPatch, thread_id: str | None, thread_event: tuple[str, str]
+) -> None:
+    seen: list[tuple[str, str]] = []
+    stored = SimpleNamespace(assistant_id="agent", thread_id=thread_id, payload={"input": {"q": 1}}, enabled=False)
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    monkeypatch.setattr(CronService, "update_cron", AsyncMock(side_effect=RuntimeError("stop after update")))
+    app = _build_app(_recording_auth(seen), monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.patch("/runs/crons/cron-1", json={"enabled": True})
+
+    assert seen == [("crons", "update"), ("assistants", "read"), thread_event, ("threads", "create_run")]
+
+
+def test_cron_update_that_only_disables_skips_the_assistant_and_thread_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[str, str]] = []
+    stored = SimpleNamespace(assistant_id="agent", thread_id="t-1", payload={"input": {"q": 1}}, enabled=True)
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    monkeypatch.setattr(CronService, "update_cron", AsyncMock(side_effect=RuntimeError("stop after update")))
+    app = _build_app(_recording_auth(seen), monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.patch("/runs/crons/cron-1", json={"enabled": False})
+
+    assert seen == [("crons", "update")]
+
+
+@pytest.mark.parametrize(
+    ("resource", "thread_id", "message"),
+    [("assistants", None, "Assistant 'agent' not found"), ("threads", "t-1", "Thread 't-1' not found")],
+)
+def test_cron_update_cannot_enable_a_cron_on_an_assistant_or_thread_the_filter_hides(
+    monkeypatch: pytest.MonkeyPatch, resource: str, thread_id: str | None, message: str
+) -> None:
+    from aegra_api.core import auth_scope
+
+    auth = Auth()
+
+    @auth.on
+    async def scope(ctx: Any, value: Any) -> dict[str, Any] | bool:
+        return {"team": "blue"} if (ctx.resource, ctx.action) == (resource, "read") else True
+
+    stored = SimpleNamespace(assistant_id="agent", thread_id=thread_id, payload={"input": {"q": 1}}, enabled=False)
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    update_cron = AsyncMock()
+    monkeypatch.setattr(CronService, "update_cron", update_cron)
+    app = _build_app(auth, monkeypatch)
+    _hidden_rows(app, monkeypatch, (auth_scope, "get_session_maker"))
+
+    with TestClient(app) as client:
+        response = client.patch("/runs/crons/cron-1", json={"enabled": True})
+
+    assert response.status_code == 404
+    assert message in response.text
+    update_cron.assert_not_awaited()
+
+
 def test_store_get_handler_receives_parsed_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
     """GET must dispatch the parsed namespace list, not the raw dot-string.
 
@@ -685,7 +755,7 @@ def test_v2_input_respond_authorizes_the_resumed_assistant(
     assert seen == [("threads", "create_run", "agent"), ("assistants", "read", "agent"), ("threads", "read", None)]
 
 
-# --- a returned filter must hide the thread on every by-id read, search and delete --------------
+# --- a returned filter must hide the thread on every by-id route --------------
 
 
 def _filter_auth() -> Auth:
@@ -728,6 +798,9 @@ def _hidden_rows(app: FastAPI, monkeypatch: pytest.MonkeyPatch, *targets: tuple[
 
 FILTERED_THREAD_ROUTES = [
     ("GET", "/threads/t-1/state", None),
+    ("POST", "/threads/t-1/state", {}),
+    ("POST", "/threads/t-1/state", {"subgraphs": True}),
+    ("POST", "/threads/t-1/state", {"values": {"count": 1}}),
     ("GET", "/threads/t-1/state/ckpt-1", None),
     ("POST", "/threads/t-1/state/checkpoint", {}),
     ("GET", "/threads/t-1/history", None),
@@ -737,6 +810,8 @@ FILTERED_THREAD_ROUTES = [
     ("GET", "/threads/t-1/runs/r-1/join", None),
     ("GET", "/threads/t-1/runs/r-1/stream", None),
     ("POST", "/threads/t-1/stream/events", {}),
+    ("PATCH", "/threads/t-1/runs/r-1", {}),
+    ("POST", "/threads/t-1/runs/r-1/cancel", None),
     ("DELETE", "/threads/t-1/runs/r-1", None),
 ]
 
@@ -756,29 +831,6 @@ def test_thread_the_filter_hides_is_a_404_on_every_by_id_route(
     assert response.status_code == 404, f"{method} {path} returned {response.status_code} for a filtered-out thread"
     assert "Thread 't-1' not found" in response.text
     assert len(seen) == 1
-
-
-@pytest.mark.parametrize(
-    ("method", "path", "body"),
-    [
-        ("POST", "/threads/t-1/state", {"values": {}}),
-        ("PATCH", "/threads/t-1/runs/r-1", {}),
-        ("POST", "/threads/t-1/runs/r-1/cancel", None),
-    ],
-)
-def test_update_routes_do_not_read_the_returned_dict_as_a_filter(
-    method: str, path: str, body: dict[str, Any] | None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """On threads.update a returned dict edits the request (PATCH /threads merges its metadata)."""
-    from aegra_api.core import auth_scope
-
-    app = _build_app(_filter_auth(), monkeypatch)
-    seen = _hidden_rows(app, monkeypatch, (auth_scope, "get_session_maker"))
-
-    with TestClient(app, raise_server_exceptions=False) as client:
-        client.request(method, path, json=body)
-
-    assert not any("thread.metadata" in str(stmt) for stmt in seen)
 
 
 def test_run_on_an_assistant_the_filter_hides_is_a_404(monkeypatch: pytest.MonkeyPatch) -> None:

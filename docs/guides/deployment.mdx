@@ -29,7 +29,7 @@ What it does:
 <Accordion title="aegra dev options">
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host` | `127.0.0.1` | Host to bind to |
+| `--host` | `127.0.0.1` | Host to bind to. `HOST` in the environment or `.env` overrides the default |
 | `--port` | `2026` | Port to bind to |
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 | `--env-file` / `-e` | `.env` | Path to `.env` file |
@@ -54,9 +54,9 @@ What it does:
 6. Workers start automatically and begin processing runs from the Redis job queue — see the [worker architecture guide](/guides/worker-architecture) for details on job dispatch, concurrency, and crash recovery
 
 The generated `docker-compose.yml` includes:
-- PostgreSQL with pgvector
-- Redis for job dispatch, SSE pub/sub, and crash recovery
-- Your app container built from `Dockerfile`
+- PostgreSQL with pgvector, published on `127.0.0.1` only. `POSTGRES_PASSWORD` must be set; `aegra init` writes a random one into `.env`
+- Redis for job dispatch, SSE pub/sub, and crash recovery, not published to the host and protected by `REDIS_PASSWORD` (also generated into `.env`)
+- Your app container built from `Dockerfile`, the only service published on all interfaces
 - Health checks on both PostgreSQL and the API
 - `restart: unless-stopped` on all services — containers automatically restart on crashes or failed health checks, but respect manual `docker compose stop`
 - Volume mounts for your source code and config
@@ -117,7 +117,7 @@ This runs uvicorn directly without starting PostgreSQL. You provide a running da
 <Accordion title="aegra serve options">
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--host` | `0.0.0.0` | Host to bind to |
+| `--host` | `0.0.0.0` | Host to bind to. `HOST` in the environment or `.env` overrides the default |
 | `--port` | `2026` | Port to bind to |
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 </Accordion>
@@ -157,6 +157,15 @@ containers:
 ```
 
 PostgreSQL should be a managed service (CloudSQL, RDS, etc.) or a StatefulSet with persistent volumes. Redis should be a managed service (ElastiCache, Memorystore, etc.) or a separate Deployment.
+
+If Redis is run by a Sentinel-based operator, point `REDIS_URL` at the sentinels rather than at a data node, so the client follows a failover instead of pinning to whichever node it dialled first:
+
+```yaml
+- name: REDIS_URL
+  value: redis+sentinel://redis-sentinel:26379/mymaster/0
+```
+
+Use `rediss+sentinel://` to wrap both the discovery and the master connection in TLS. See [Sentinel](/reference/environment-variables#sentinel) for the full URL format, including the certificate-hostname caveat that catches most first attempts.
 
 Set `terminationGracePeriodSeconds` a few seconds above the drains Aegra runs in turn on SIGTERM: `WORKER_DRAIN_TIMEOUT` (default 30) for in-flight runs, then up to 5 seconds for the `thread_deleted` hook when one is configured, then up to 5 seconds for [webhook delivery](/guides/webhooks), 40 seconds in all by default with a hook. For up to `WORKER_DRAIN_TIMEOUT` seconds the pod waits for in-flight runs to finish, then hands the rest back to the queue for other pods to resume from the last checkpoint. A pod killed mid-hand-off still recovers: before the database reset, the lease reaper reclaims the runs after lease expiry; after the reset but before the queue push, the stuck-pending scan re-enqueues them after `STUCK_PENDING_THRESHOLD_SECONDS`. See the [worker architecture guide](/guides/worker-architecture#graceful-shutdown).
 

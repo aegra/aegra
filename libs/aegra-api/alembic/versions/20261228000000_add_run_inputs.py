@@ -1,8 +1,8 @@
 """add_run_inputs
 
 Revision ID: 70b7216bfef2
-Revises: a3f7c1d9e2b4
-Create Date: 2026-11-05 00:00:00.000000
+Revises: c5e9a2f1d7b3
+Create Date: 2026-12-28 00:00:00.000000
 
 """
 
@@ -13,7 +13,7 @@ from alembic import op
 
 # revision identifiers, used by Alembic.
 revision = "70b7216bfef2"
-down_revision = "a3f7c1d9e2b4"
+down_revision = "c5e9a2f1d7b3"
 branch_labels = None
 depends_on = None
 

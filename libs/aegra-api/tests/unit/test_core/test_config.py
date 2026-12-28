@@ -181,7 +181,7 @@ def test_load_store_config_with_index(tmp_path, monkeypatch):
     assert config["index"]["embed"] == "openai:text-embedding-3-small"
 
 
-def test_load_store_config_with_ttl(tmp_path, monkeypatch):
+def test_load_store_config_with_ttl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """store.ttl is read from aegra.json alongside the other store keys"""
     monkeypatch.chdir(tmp_path)
     (tmp_path / "aegra.json").write_text(json.dumps({"store": {"ttl": {"default_ttl": 90, "refresh_on_read": False}}}))
@@ -192,16 +192,16 @@ def test_load_store_config_with_ttl(tmp_path, monkeypatch):
     assert config["ttl"] == {"default_ttl": 90, "refresh_on_read": False}
 
 
-def test_parse_store_ttl_config_absent_means_disabled():
+def test_parse_store_ttl_config_absent_means_disabled() -> None:
     assert parse_store_ttl_config(None) is None
 
 
-def test_parse_store_ttl_config_applies_defaults():
+def test_parse_store_ttl_config_applies_defaults() -> None:
     """An empty block enables per-item TTLs and the sweeper without a default expiry"""
     assert parse_store_ttl_config({}) == {"refresh_on_read": True}
 
 
-def test_parse_store_ttl_config_passes_values_through():
+def test_parse_store_ttl_config_passes_values_through() -> None:
     config = parse_store_ttl_config({"refresh_on_read": False, "default_ttl": 1440, "sweep_interval_minutes": 10})
 
     assert config == {"refresh_on_read": False, "default_ttl": 1440.0, "sweep_interval_minutes": 10.0}
@@ -223,7 +223,7 @@ def test_parse_store_ttl_config_passes_values_through():
         {"default_ttls": 60},
     ],
 )
-def test_parse_store_ttl_config_rejects_invalid_blocks(raw):
+def test_parse_store_ttl_config_rejects_invalid_blocks(raw: object) -> None:
     """A broken retention policy must fail loudly instead of being ignored"""
     with pytest.raises(ValueError, match="store.ttl"):
         parse_store_ttl_config(raw)

@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.store.base import NOT_PROVIDED
 
 from aegra_api.settings import settings
 from tests.fixtures.clients import create_test_app, make_client
@@ -1088,18 +1089,18 @@ class TestStoreTTL:
     """store.ttl: per-item TTL on PUT and refresh_ttl on reads"""
 
     @pytest.fixture
-    def ttl_store(self, mock_store):
+    def ttl_store(self, mock_store: AsyncMock) -> AsyncMock:
         """Store with an expiry policy configured"""
         mock_store.ttl_config = {"refresh_on_read": True}
         return mock_store
 
     @pytest.fixture
-    def no_ttl_store(self, mock_store):
+    def no_ttl_store(self, mock_store: AsyncMock) -> AsyncMock:
         """Store without store.ttl in aegra.json"""
         mock_store.ttl_config = None
         return mock_store
 
-    def test_put_forwards_ttl(self, client, ttl_store):
+    def test_put_forwards_ttl(self, client: TestClient, ttl_store: AsyncMock) -> None:
         resp = client.put(
             "/store/items",
             json={"namespace": ["ns"], "key": "k", "value": {"a": 1}, "ttl": 15},
@@ -1109,22 +1110,24 @@ class TestStoreTTL:
         assert ttl_store.aput.call_args.kwargs["ttl"] == 15
 
     @pytest.mark.parametrize("body", [{}, {"ttl": None}])
-    def test_put_without_ttl_defers_to_the_store_default(self, client, ttl_store, body):
+    def test_put_without_ttl_defers_to_the_store_default(
+        self, client: TestClient, ttl_store: AsyncMock, body: dict[str, object]
+    ) -> None:
         """Omitted/null must reach the store as NOT_PROVIDED so default_ttl applies"""
-        from langgraph.store.base import NOT_PROVIDED
-
         resp = client.put("/store/items", json={"namespace": ["ns"], "key": "k", "value": {"a": 1}, **body})
 
         assert resp.status_code == 204
         assert ttl_store.aput.call_args.kwargs["ttl"] is NOT_PROVIDED
 
-    def test_put_without_ttl_succeeds_when_store_ttl_unconfigured(self, client, no_ttl_store):
+    def test_put_without_ttl_succeeds_when_store_ttl_unconfigured(
+        self, client: TestClient, no_ttl_store: AsyncMock
+    ) -> None:
         resp = client.put("/store/items", json={"namespace": ["ns"], "key": "k", "value": {"a": 1}, "ttl": None})
 
         assert resp.status_code == 204
 
     @pytest.mark.parametrize("ttl", [0, -1, 10**12, 0.5])
-    def test_put_rejects_out_of_range_ttl(self, client, ttl_store, ttl):
+    def test_put_rejects_out_of_range_ttl(self, client: TestClient, ttl_store: AsyncMock, ttl: float) -> None:
         resp = client.put("/store/items", json={"namespace": ["ns"], "key": "k", "value": {"a": 1}, "ttl": ttl})
 
         assert resp.status_code == 422
@@ -1137,7 +1140,7 @@ class TestStoreTTL:
         ttl = schema["components"]["schemas"]["StorePutRequest"]["properties"]["ttl"]
         assert ttl["multipleOf"] == 1
 
-    def test_put_ttl_is_rejected_when_store_ttl_unconfigured(self, client, no_ttl_store):
+    def test_put_ttl_is_rejected_when_store_ttl_unconfigured(self, client: TestClient, no_ttl_store: AsyncMock) -> None:
         resp = client.put("/store/items", json={"namespace": ["ns"], "key": "k", "value": {"a": 1}, "ttl": 5})
 
         assert resp.status_code == 422
@@ -1147,7 +1150,9 @@ class TestStoreTTL:
     @pytest.mark.parametrize(
         ("query", "expected"), [("", None), ("&refresh_ttl=true", True), ("&refresh_ttl=false", False)]
     )
-    def test_get_forwards_refresh_ttl(self, client, ttl_store, query, expected):
+    def test_get_forwards_refresh_ttl(
+        self, client: TestClient, ttl_store: AsyncMock, query: str, expected: bool | None
+    ) -> None:
         ttl_store.aget.return_value = DummyStoreItem("k", {"a": 1}, ("ns",))
 
         resp = client.get(f"/store/items?key=k&namespace=ns{query}")
@@ -1155,13 +1160,17 @@ class TestStoreTTL:
         assert resp.status_code == 200
         assert ttl_store.aget.call_args.kwargs["refresh_ttl"] is expected
 
-    def test_get_refresh_ttl_is_rejected_when_store_ttl_unconfigured(self, client, no_ttl_store):
+    def test_get_refresh_ttl_is_rejected_when_store_ttl_unconfigured(
+        self, client: TestClient, no_ttl_store: AsyncMock
+    ) -> None:
         resp = client.get("/store/items?key=k&namespace=ns&refresh_ttl=true")
 
         assert resp.status_code == 422
         no_ttl_store.aget.assert_not_called()
 
-    def test_get_without_refresh_ttl_succeeds_when_store_ttl_unconfigured(self, client, no_ttl_store):
+    def test_get_without_refresh_ttl_succeeds_when_store_ttl_unconfigured(
+        self, client: TestClient, no_ttl_store: AsyncMock
+    ) -> None:
         no_ttl_store.aget.return_value = DummyStoreItem("k", {"a": 1}, ("ns",))
 
         resp = client.get("/store/items?key=k&namespace=ns")
@@ -1172,7 +1181,9 @@ class TestStoreTTL:
     @pytest.mark.parametrize(
         ("body", "expected"), [({}, None), ({"refresh_ttl": None}, None), ({"refresh_ttl": False}, False)]
     )
-    def test_search_forwards_refresh_ttl(self, client, ttl_store, body, expected):
+    def test_search_forwards_refresh_ttl(
+        self, client: TestClient, ttl_store: AsyncMock, body: dict[str, object], expected: bool | None
+    ) -> None:
         ttl_store.asearch.return_value = []
 
         resp = client.post("/store/items/search", json={"namespace_prefix": ["ns"], **body})
@@ -1180,7 +1191,9 @@ class TestStoreTTL:
         assert resp.status_code == 200
         assert ttl_store.asearch.call_args.kwargs["refresh_ttl"] is expected
 
-    def test_search_refresh_ttl_is_rejected_when_store_ttl_unconfigured(self, client, no_ttl_store):
+    def test_search_refresh_ttl_is_rejected_when_store_ttl_unconfigured(
+        self, client: TestClient, no_ttl_store: AsyncMock
+    ) -> None:
         resp = client.post("/store/items/search", json={"namespace_prefix": ["ns"], "refresh_ttl": True})
 
         assert resp.status_code == 422

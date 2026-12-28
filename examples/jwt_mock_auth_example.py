@@ -163,12 +163,8 @@ async def filter_assistants_for_scoped_role(ctx: AuthContext, value: AssistantsS
 
     `graph_id` filters the assistant's graph_id column; keys under `metadata` filter metadata.
     """
-    try:
-        role = ctx.user["role"] if "role" in ctx.user else getattr(ctx.user, "role", None)
-        team_id = ctx.user["team_id"] if "team_id" in ctx.user else getattr(ctx.user, "team_id", None)
-    except (KeyError, AttributeError):
-        return True
-    if role != "scoped" or not team_id:
+    team_id = getattr(ctx.user, "team_id", None)
+    if getattr(ctx.user, "role", None) != "scoped" or not team_id:
         return True
     return {"graph_id": "agent", "metadata": {"team_id": team_id}}
 

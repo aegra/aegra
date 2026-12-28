@@ -5,10 +5,12 @@ Built with [Aegra](https://github.com/aegra/aegra) -- a self-hosted LangSmith De
 ## Setup
 
 ```bash
-cp .env.example .env       # Configure your environment
 uv sync                    # Install dependencies
 uv run aegra dev           # Start developing!
 ```
+
+Put your API keys in `.env`. `aegra init` creates it with random PostgreSQL and Redis
+passwords; on a fresh clone, `aegra dev` creates it from `.env.example` the same way.
 
 ## Model Configuration
 
@@ -27,6 +29,7 @@ nonempty; values such as `openai/`, `/gpt-4o`, and `gpt-4o` are rejected.
 $slug/
 |-- aegra.json            # Graph configuration
 |-- pyproject.toml        # Project dependencies
+|-- .env                  # Local settings and generated passwords (git-ignored)
 |-- .env.example          # Environment variable template
 |-- src/$slug/
 |   |-- __init__.py

@@ -16,8 +16,9 @@ async def chatbot(state: State, runtime: Runtime[Context]) -> dict:
     """Process messages and generate a response."""
     model = load_chat_model(runtime.context.model)
     system_message = SystemMessage(
-        content=runtime.context.system_prompt.format(
-            system_time=datetime.now(tz=UTC).isoformat(),
+        # Callers can set the prompt per run, so it must never reach str.format
+        content=runtime.context.system_prompt.replace(
+            "{system_time}", datetime.now(tz=UTC).isoformat()
         )
     )
     response = await model.ainvoke([system_message, *state.messages])

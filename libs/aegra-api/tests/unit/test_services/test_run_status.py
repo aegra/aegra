@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis import RedisError
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
 
@@ -14,17 +15,37 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.models.auth import User
 from aegra_api.models.run_job import RunBehavior, RunIdentity, RunJob
 from aegra_api.services.run_status import (
+    INTERRUPT_REQUESTED_KEY,
+    RUNS_ON_PAUSE_KEY,
     _safe_serialize,
+    drop_queued_runs,
+    finalize_overdue_preemptions,
     finalize_run,
+    interrupt_requested,
+    interrupt_requested_expr,
     interrupt_run_before_delete,
     interrupt_unowned_run,
+    is_run_finished,
+    mark_interrupt_requested,
+    may_start_on_thread,
     set_thread_status,
     set_thread_status_if_no_active_runs,
     set_thread_values,
+    stamp_interrupt_requested,
     start_run,
     store_thread_values,
+    stranded_queues_stmt,
 )
 from aegra_api.services.thread_state_service import ThreadValues
+from aegra_api.settings import settings
+
+
+@pytest.fixture(autouse=True)
+def _no_queue_dispatch(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    """finalize_run dispatches the thread's queued runs afterwards; keep that off the database here."""
+    mock = AsyncMock()
+    monkeypatch.setattr("aegra_api.services.run_status.dispatch_next_queued_run", mock)
+    return mock
 
 
 def _make_mock_session() -> AsyncMock:
@@ -32,6 +53,9 @@ def _make_mock_session() -> AsyncMock:
     session = AsyncMock()
     session.execute = AsyncMock()
     session.commit = AsyncMock()
+    # interrupt_unowned_run wraps its lock+CAS in a SAVEPOINT; `await session.begin_nested()`
+    # must hand back something whose commit()/rollback() are awaitable.
+    session.begin_nested = AsyncMock(return_value=AsyncMock())
     return session
 
 
@@ -64,6 +88,36 @@ class TestStartRun:
         session.rollback.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_pre_empted_run_does_not_start(self) -> None:
+        # Pre-empted between its claim and its start: it must not execute, its executor ends it instead.
+        session = _make_mock_session()
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        session.execute = AsyncMock(return_value=result)
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            await start_run("run-1", user_id="user-1")
+
+        sql = str(session.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+        assert "(runs.execution_params ->> %(execution_params_1)s) IS NULL" in sql
+
+    @pytest.mark.asyncio
+    async def test_a_worker_starts_only_a_run_it_still_holds(self) -> None:
+        session = _make_mock_session()
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        session.execute = AsyncMock(return_value=result)
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            await start_run("run-1", user_id="user-1")
+            await start_run("run-1", user_id="user-1", owner="worker-a")
+
+        dev, worker = (call.args[0].compile(dialect=postgresql.dialect()) for call in session.execute.await_args_list)
+        assert "claimed_by" not in str(dev)
+        assert "runs.claimed_by = %(claimed_by_1)s" in str(worker)
+        assert worker.params["claimed_by_1"] == "worker-a"
+
+    @pytest.mark.asyncio
     async def test_does_not_revive_terminal_run(self) -> None:
         session = _make_mock_session()
         result = MagicMock()
@@ -76,6 +130,26 @@ class TestStartRun:
         assert started is False
         session.commit.assert_not_awaited()
         session.rollback.assert_awaited_once()
+
+
+class TestIsRunFinished:
+    @pytest.mark.parametrize(
+        ("status", "finished"),
+        [
+            ("success", True),
+            ("error", True),
+            ("interrupted", True),
+            ("timeout", True),
+            (None, True),  # the row is gone
+            ("pending", False),
+            ("running", False),
+            ("queued", False),  # parked: not started yet, not finished
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_open_states_are_not_finished(self, status: str | None, finished: bool) -> None:
+        with patch("aegra_api.services.run_status.get_run_status", new_callable=AsyncMock, return_value=status):
+            assert await is_run_finished("run-1") is finished
 
 
 class TestFinalizeRun:
@@ -109,6 +183,35 @@ class TestFinalizeRun:
         assert "user-1" in compiled.params.values()
         mock_set_thread.assert_awaited_once_with(session, ["thread-1"], "idle", user_id="user-1")
         session.commit.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_late_worker_cannot_end_a_run_another_worker_holds(self) -> None:
+        # Its lease lapsed and the reaper handed the run to another worker: the late write must not
+        # overwrite that worker's run nor free the thread under it. Unclaimed still counts as its own.
+        session = _make_mock_session()
+        result = MagicMock()
+        result.scalar_one_or_none.return_value = None
+        session.execute = AsyncMock(return_value=result)
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            for owner in (None, "worker-a"):
+                await finalize_run(
+                    "run-1",
+                    "thread-1",
+                    user_id="user-1",
+                    status="success",
+                    thread_status="idle",
+                    webhook_job=None,
+                    owner=owner,
+                )
+
+        # Each finalize locks the thread, then writes the run.
+        dev, worker = (
+            call.args[0].compile(dialect=postgresql.dialect()) for call in session.execute.await_args_list[1::2]
+        )
+        assert "claimed_by" not in str(dev)
+        assert "(runs.claimed_by IS NULL OR runs.claimed_by = %(claimed_by_1)s)" in str(worker)
+        assert worker.params["claimed_by_1"] == "worker-a"
 
     @pytest.mark.asyncio
     async def test_serializes_output_and_records_error_when_provided(self) -> None:
@@ -330,7 +433,8 @@ class TestFinalizeRunThreadValues:
         won = MagicMock()
         won.scalar_one_or_none.return_value = "run-1"
         cache_error = DBAPIError("UPDATE", {}, Exception("invalid json"))
-        session.execute = AsyncMock(side_effect=[won, cache_error if cache_write_fails else MagicMock()])
+        # finalize_run locks the thread row first, then CASes the run, then writes the cache.
+        session.execute = AsyncMock(side_effect=[MagicMock(), won, cache_error if cache_write_fails else MagicMock()])
         session.begin_nested = MagicMock(side_effect=lambda: _savepoint())
         return session
 
@@ -358,7 +462,7 @@ class TestFinalizeRunThreadValues:
 
         assert finalized is True
         session.begin_nested.assert_called_once()
-        cache_update = session.execute.await_args_list[1].args[0].compile().params
+        cache_update = session.execute.await_args_list[2].args[0].compile().params
         assert cache_update["values_checkpoint_id"] == "cp-1"
         session.commit.assert_awaited_once()
 
@@ -375,7 +479,7 @@ class TestFinalizeRunThreadValues:
             )
 
         session.begin_nested.assert_not_called()
-        assert session.execute.await_count == 1
+        assert session.execute.await_count == 2  # thread lock + run CAS
 
 
 class TestSetThreadStatus:
@@ -431,10 +535,23 @@ class TestSetThreadStatusIfNoActiveRuns:
 
         session.execute.assert_not_awaited()
 
+    @pytest.mark.asyncio
+    async def test_only_if_status_leaves_a_thread_that_moved_on(self) -> None:
+        # Recovery settles threads in a second transaction; a newer run may have paused the thread
+        # in between, and its ``interrupted`` must survive the old run's ``idle``.
+        session = _make_mock_session()
+
+        await set_thread_status_if_no_active_runs(
+            session, ["thread-1"], "idle", user_id="user-1", only_if_status="busy"
+        )
+
+        sql = str(session.execute.await_args.args[0].compile(compile_kwargs={"literal_binds": True}))
+        assert "thread.status = 'busy'" in sql
+
 
 class TestInterruptUnownedRun:
     @pytest.mark.asyncio
-    async def test_reconciles_run_and_thread_in_one_transaction(self) -> None:
+    async def test_reconciles_run_and_thread_in_one_transaction(self, _no_queue_dispatch: AsyncMock) -> None:
         session = _make_mock_session()
         result = MagicMock()
         result.scalar_one_or_none.return_value = "run-1"
@@ -456,6 +573,8 @@ class TestInterruptUnownedRun:
         assert "user-1" in compiled.params.values()
         mock_set_thread.assert_awaited_once_with(session, ["thread-1"], "idle", user_id="user-1")
         session.commit.assert_awaited_once()
+        # Whether the queue may move is the caller's call (a local task may still be running).
+        _no_queue_dispatch.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_does_not_commit_when_live_owner_wins_race(self) -> None:
@@ -473,6 +592,10 @@ class TestInterruptUnownedRun:
         assert interrupted is False
         mock_set_thread.assert_not_awaited()
         session.commit.assert_not_awaited()
+        # Thread row locked first (gate lock order) inside a savepoint; a live owner means nothing
+        # was written, so the savepoint rolls back to free the lock without expiring the session.
+        session.begin_nested.return_value.rollback.assert_awaited_once()
+        session.rollback.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_winning_interrupt_reports_the_run_right_after_its_commit(self) -> None:
@@ -523,6 +646,233 @@ class TestSafeSerialize:
 
         assert result["error"] == "Output serialization failed"
         assert "original_type" in result
+
+
+class TestStrandedQueuesStmt:
+    """The recovery sweeps' scan: queued runs on a thread nothing occupies, honouring the paused-thread policy."""
+
+    @staticmethod
+    def _sql() -> str:
+        return str(stranded_queues_stmt().compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+
+    def test_skips_occupied_threads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "admit")
+        sql = self._sql()
+        assert "runs.status = 'queued'" in sql
+        assert "NOT (EXISTS" in sql and "runs_1.status IN ('pending', 'running')" in sql
+
+    def test_reject_policy_skips_paused_threads_unless_the_run_may_start_on_a_pause(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The SQL twin of may_start_on_thread: the same flag the dispatch reads.
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "reject")
+        sql = self._sql()
+        assert "JOIN thread" in sql
+        assert "thread.status != 'interrupted'" in sql
+        assert f"CAST((runs.execution_params ->> '{RUNS_ON_PAUSE_KEY}') AS BOOLEAN) IS true" in sql
+
+    def test_admit_policy_does_not_join_threads(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", "admit")
+        assert "JOIN" not in self._sql()
+
+
+class TestMayStartOnThread:
+    """Whether dispatch may promote a parked run onto its thread (Python twin of the sweep's filter)."""
+
+    @pytest.mark.parametrize(
+        ("policy", "thread_status", "params", "expected"),
+        [
+            ("reject", "interrupted", {}, False),  # fresh input would consume the pending interrupt
+            ("reject", "interrupted", None, False),
+            ("reject", "interrupted", {RUNS_ON_PAUSE_KEY: True}, True),  # update/goto or a replacement
+            ("reject", "idle", {}, True),
+            ("admit", "interrupted", {}, True),
+        ],
+    )
+    def test_policy(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        policy: str,
+        thread_status: str,
+        params: dict[str, Any] | None,
+        expected: bool,
+    ) -> None:
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PAUSED_THREAD_POLICY", policy)
+        assert may_start_on_thread(thread_status, params) is expected
+
+
+class TestStampInterruptRequested:
+    @pytest.mark.asyncio
+    async def test_stamps_only_an_active_unstamped_run_and_commits(self) -> None:
+        session = _make_mock_session()
+
+        await stamp_interrupt_requested(session, "run-1", user_id="user-1")
+
+        sql = str(
+            session.execute.await_args.args[0].compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        )
+        assert "runs.status IN ('pending', 'running')" in sql
+        assert f"(runs.execution_params ->> '{INTERRUPT_REQUESTED_KEY}') IS NULL" in sql  # the first stamp stays
+        assert "||" in sql and "jsonb_build_object" in sql  # merged in the database, other keys kept
+        session.commit.assert_awaited_once()
+
+
+def _ended_row(run_id: str, thread_id: str = "thread-1", user_id: str = "user-1") -> tuple[Any, ...]:
+    """A RETURNING row of a bulk terminal UPDATE: run, thread, owner, execution_params, assistant, created."""
+    return (run_id, thread_id, user_id, None, "asst-1", None)
+
+
+class TestDropQueuedRuns:
+    @pytest.mark.asyncio
+    async def test_ends_parked_rows_reports_them_and_closes_their_streams(self) -> None:
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = [_ended_row("q1"), _ended_row("q2")]
+        session.execute = AsyncMock(return_value=result)
+        events: list[str] = []
+        session.commit = AsyncMock(side_effect=lambda: events.append("commit"))
+
+        with (
+            patch("aegra_api.services.run_status.job_for_webhook", return_value=MagicMock(name="job")),
+            patch(
+                "aegra_api.services.run_status.report_run",
+                side_effect=lambda job, outcome, *, run_id: events.append(f"{run_id}:{outcome.status}"),
+            ),
+            patch(
+                "aegra_api.services.run_status.streaming_service.signal_run_cancelled",
+                new_callable=AsyncMock,
+                side_effect=lambda run_id: events.append(f"{run_id}:stream closed"),
+            ),
+        ):
+            dropped = await drop_queued_runs(session, "thread-1", user_id="user-1")
+
+        assert dropped == ["q1", "q2"]
+        # Reported after the commit that ended them; the thread is not touched (a single execute).
+        assert events == ["commit", "q1:interrupted", "q2:interrupted", "q1:stream closed", "q2:stream closed"]
+        assert session.execute.await_count == 1
+        sql = str(
+            session.execute.await_args.args[0].compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        )
+        assert "runs.status = 'queued'" in sql and "'interrupted'" in sql and "runs.user_id = 'user-1'" in sql
+
+    @pytest.mark.asyncio
+    async def test_one_run_by_id(self) -> None:
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = []
+        session.execute = AsyncMock(return_value=result)
+
+        assert await drop_queued_runs(session, "thread-1", user_id="user-1", run_id="q1") == []
+        sql = str(
+            session.execute.await_args.args[0].compile(
+                dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+        )
+        assert "runs.run_id = 'q1'" in sql
+        session.commit.assert_not_awaited()  # promoted meanwhile: nothing ended, the caller cancels it as active
+
+    @pytest.mark.asyncio
+    async def test_a_stream_that_cannot_be_closed_does_not_fail_the_drop(self) -> None:
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = [_ended_row("q1")]
+        session.execute = AsyncMock(return_value=result)
+
+        with patch(
+            "aegra_api.services.run_status.streaming_service.signal_run_cancelled",
+            new_callable=AsyncMock,
+            side_effect=RedisError("down"),
+        ):
+            assert await drop_queued_runs(session, "thread-1", user_id="user-1") == ["q1"]
+
+
+class TestPreemptionStamp:
+    def test_mark_and_read(self) -> None:
+        run = MagicMock()
+        run.execution_params = {"behavior": {"multitask_strategy": "enqueue"}}
+        now = datetime(2026, 10, 19, tzinfo=UTC)
+
+        mark_interrupt_requested(run, now=now)
+
+        assert run.execution_params["behavior"] == {"multitask_strategy": "enqueue"}  # rest preserved
+        assert run.execution_params[INTERRUPT_REQUESTED_KEY] == now.isoformat()
+        assert interrupt_requested(run.execution_params) is True
+        assert interrupt_requested({}) is False and interrupt_requested(None) is False
+
+    def test_first_stamp_is_kept(self) -> None:
+        # A repeated interrupt double-text must not restart the pre-emption timeout clock.
+        run = MagicMock()
+        run.execution_params = {}
+        first = datetime(2026, 10, 19, tzinfo=UTC)
+
+        mark_interrupt_requested(run, now=first)
+        mark_interrupt_requested(run, now=datetime(2026, 10, 19, 0, 0, 30, tzinfo=UTC))
+
+        assert run.execution_params[INTERRUPT_REQUESTED_KEY] == first.isoformat()
+
+    def test_sql_expression_reads_the_key_as_text(self) -> None:
+        sql = str(
+            interrupt_requested_expr()
+            .is_(None)
+            .compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+        )
+        assert "runs.execution_params ->> '_interrupt_requested_at'" in sql
+
+    @pytest.mark.asyncio
+    async def test_overdue_preemptions_are_interrupted_and_threads_freed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.multitask, "MULTITASK_PREEMPT_TIMEOUT_SECONDS", 60)
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = [_ended_row("run-1"), _ended_row("run-2")]
+        session.execute = AsyncMock(return_value=result)
+
+        with (
+            patch(
+                "aegra_api.services.run_status.set_thread_status_if_no_active_runs", new_callable=AsyncMock
+            ) as mock_thread,
+            patch("aegra_api.services.run_status.job_for_webhook", return_value=MagicMock(name="job")),
+            patch("aegra_api.services.run_status.report_run") as mock_report,
+            patch("aegra_api.services.run_status.stop_waiting_for_executor") as mock_release,
+            patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)),
+        ):
+            done = await finalize_overdue_preemptions()
+
+        assert done == ["run-1", "run-2"]
+        # Their tasks may never exit, so the reports go out now instead of waiting for them.
+        assert [c.args[0] for c in mock_release.call_args_list] == ["run-1", "run-2"]
+        sql = str(
+            session.execute.await_args_list[0]
+            .args[0]
+            .compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+        )
+        assert "runs.status = 'running'" in sql
+        assert "CAST(" in sql and "TIMESTAMP WITH TIME ZONE" in sql and "<" in sql  # stamp older than the timeout
+        assert "'interrupted'" in sql
+        lock_sql = str(session.execute.await_args_list[1].args[0].compile(dialect=postgresql.dialect()))
+        assert "FOR UPDATE" in lock_sql and "ORDER BY thread.thread_id" in lock_sql  # thread rows locked first
+        mock_thread.assert_awaited_once_with(session, {"thread-1"}, "idle", user_id="user-1", only_if_status="busy")
+        assert session.commit.await_count == 2  # run rows first, thread rows in a second transaction
+        # The sweep's commit ended both runs, so it reports them (a run still executing here is
+        # handed to its executor by report_run itself).
+        assert [(c.kwargs["run_id"], c.args[1].status) for c in mock_report.call_args_list] == [
+            ("run-1", "interrupted"),
+            ("run-2", "interrupted"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_nothing_overdue_commits_nothing(self) -> None:
+        session = AsyncMock()
+        result = MagicMock()
+        result.all.return_value = []
+        session.execute = AsyncMock(return_value=result)
+
+        with patch("aegra_api.services.run_status._get_session_maker", return_value=_make_mock_session_maker(session)):
+            assert await finalize_overdue_preemptions() == []
+        session.commit.assert_not_awaited()
 
 
 class TestInterruptRunBeforeDelete:

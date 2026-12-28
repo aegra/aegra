@@ -14,11 +14,10 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.database import db_manager
-from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.services.executor import executor
-from aegra_api.services.run_status import interrupt_run_before_delete
+from aegra_api.services.run_status import active_runs_after_dropping_queue, interrupt_run_before_delete
 from aegra_api.services.streaming_service import streaming_service
 
 logger = structlog.getLogger(__name__)
@@ -39,12 +38,7 @@ async def delete_thread_by_id(thread_id: str, user_id: str) -> None:
     """
     maker = _get_session_maker()
     async with maker() as session:
-        active_runs_stmt = select(RunORM).where(
-            RunORM.thread_id == thread_id,
-            RunORM.user_id == user_id,
-            RunORM.status.in_(["pending", "running"]),
-        )
-        active_runs_list = (await session.scalars(active_runs_stmt)).all()
+        active_runs_list = await active_runs_after_dropping_queue(session, thread_id, user_id=user_id)
 
         for run in active_runs_list:
             run_id = run.run_id

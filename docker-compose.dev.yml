@@ -8,6 +8,7 @@ services:
   aegra:
     environment:
       - REDIS_BROKER_ENABLED=false
+      - RECOVER_ORPHANED_RUNS_ON_STARTUP=true
     depends_on:
       postgres:
         condition: service_healthy

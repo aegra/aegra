@@ -142,6 +142,24 @@ class TestRunStart:
         assert request.command == {"resume": {"answer": 42}}
         assert request.input is None
 
+    async def test_run_start_on_busy_thread_keeps_input_and_strategy(self, prepared_run: AsyncMock, user: User) -> None:
+        """A double-text stays a fresh turn for the admission gate, even if the active run pauses a moment later."""
+        session = AsyncMock()
+        session.scalar = AsyncMock(return_value="busy")
+        await _dispatch(
+            {
+                "id": 1,
+                "method": "run.start",
+                "params": {"assistant_id": "agent", "input": {"q": "hi"}, "multitaskStrategy": "reject"},
+            },
+            user,
+            session=session,
+        )
+        request = prepared_run.call_args.args[2]
+        assert request.command is None
+        assert request.input == {"q": "hi"}
+        assert request.multitask_strategy == "reject"
+
     async def test_run_start_forks_from_configurable_checkpoint_id_without_input(
         self, prepared_run: AsyncMock, user: User
     ) -> None:

@@ -2,12 +2,13 @@
 
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
 from redis import RedisError
+from sqlalchemy.exc import SQLAlchemyError
 
 from aegra_api.api.runs import create_and_stream_run, stream_run
 from aegra_api.core.orm import Assistant as AssistantORM
@@ -91,6 +92,10 @@ class TestRunsStreamingEndpoints:
 
             # DB setup: first scalar = thread ownership check (None = new thread), second = assistant
             mock_session.scalar.side_effect = [None, sample_assistant]
+            # No in-flight run on the thread → multitask gate lets this run start now.
+            no_active = MagicMock()
+            no_active.all.return_value = []
+            mock_session.scalars.return_value = no_active
 
             # Mock generator for streaming response
             async def mock_generator() -> AsyncGenerator:
@@ -136,8 +141,8 @@ class TestRunsStreamingEndpoints:
         """``client_close_handler_callable`` is wired only when on_disconnect cancels.
 
         Invokes the handler manually with a fake ``http.disconnect`` message
-        and verifies it routes to ``broker_manager.request_cancel``. Regression
-        for the transport-layer cancel wiring introduced alongside the
+        and verifies it routes to the cancel endpoint's path for the re-read run.
+        Regression for the transport-layer cancel wiring introduced alongside the
         EventSourceResponse migration.
         """
         thread_id = "t"
@@ -167,12 +172,14 @@ class TestRunsStreamingEndpoints:
             ),
             patch("aegra_api.api.runs.active_runs", {}),
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_fake_stream()),
-            patch("aegra_api.api.runs.broker_manager.request_cancel", new_callable=AsyncMock) as mock_cancel,
+            patch("aegra_api.api.runs._reread_run", new_callable=AsyncMock) as mock_reread,
+            patch("aegra_api.api.runs._request_run_interruption", new_callable=AsyncMock) as mock_cancel,
             patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
         ):
             mock_lg_service.return_value.list_graphs.return_value = ["test-graph"]
             # First scalar = thread ownership check (None = new thread); second = assistant
             mock_session.scalar.side_effect = [None, sample_assistant]
+            mock_session.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))  # no in-flight run
 
             response = await create_and_stream_run(thread_id, request, mock_user)
 
@@ -184,7 +191,9 @@ class TestRunsStreamingEndpoints:
             assert handler is not None
             await handler({"type": "http.disconnect"})
             if expect_request_cancel:
-                mock_cancel.assert_awaited_once_with(run_id, "cancel")
+                # Re-read at disconnect time: the run may have been promoted since it was created.
+                mock_reread.assert_awaited_once_with(ANY, run_id, thread_id, mock_user.identity)
+                mock_cancel.assert_awaited_once_with(ANY, mock_reread.return_value, "cancel")
             else:
                 mock_cancel.assert_not_awaited()
 
@@ -221,8 +230,9 @@ class TestRunsStreamingEndpoints:
             ),
             patch("aegra_api.api.runs.active_runs", {}),
             patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_fake_stream()),
+            patch("aegra_api.api.runs._reread_run", new_callable=AsyncMock),
             patch(
-                "aegra_api.api.runs.broker_manager.request_cancel",
+                "aegra_api.api.runs._request_run_interruption",
                 new_callable=AsyncMock,
                 side_effect=RedisError("broker down"),
             ),
@@ -231,12 +241,70 @@ class TestRunsStreamingEndpoints:
             mock_lg_service.return_value.list_graphs.return_value = ["test-graph"]
             # First scalar = thread ownership check (None = new thread); second = assistant
             mock_session.scalar.side_effect = [None, sample_assistant]
+            mock_session.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))  # no in-flight run
 
             response = await create_and_stream_run(thread_id, request, mock_user)
             handler = response.client_close_handler_callable
             assert handler is not None
             # Must not raise even though the broker side-effect blows up
             await handler({"type": "http.disconnect"})
+
+    @pytest.mark.asyncio
+    async def test_disconnect_skips_a_run_deleted_meanwhile(
+        self,
+        mock_user: User,
+        mock_session: AsyncMock,
+    ) -> None:
+        """A run whose row is already gone has nothing left to stop."""
+        thread_id = "t"
+        run_id = str(uuid4())
+        request = RunCreate(assistant_id="test-assistant", input={})
+
+        with (
+            patch("aegra_api.api.runs.handle_event", new_callable=AsyncMock, return_value=None),
+            patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
+            patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
+            patch("aegra_api.api.runs._reread_run", new_callable=AsyncMock, return_value=None),
+            patch("aegra_api.api.runs._request_run_interruption", new_callable=AsyncMock) as mock_cancel,
+            patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
+        ):
+            mock_session.scalar.return_value = None
+            mock_prepare.return_value = (run_id, MagicMock(), MagicMock())
+
+            response = await create_and_stream_run(thread_id, request, mock_user)
+            handler = response.client_close_handler_callable
+            assert handler is not None
+
+            await handler({"type": "http.disconnect"})
+
+        mock_cancel.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_disconnect_database_failure_does_not_escape(
+        self,
+        mock_user: User,
+        mock_session: AsyncMock,
+    ) -> None:
+        """A database outage at disconnect is logged; the recovery sweeps pick the run up."""
+        thread_id = "t"
+        run_id = str(uuid4())
+        request = RunCreate(assistant_id="test-assistant", input={})
+
+        with (
+            patch("aegra_api.api.runs.handle_event", new_callable=AsyncMock, return_value=None),
+            patch("aegra_api.api.runs._prepare_run", new_callable=AsyncMock) as mock_prepare,
+            patch("aegra_api.api.runs.streaming_service.stream_run_execution", return_value=_single_event_stream()),
+            patch("aegra_api.api.runs._reread_run", new_callable=AsyncMock, side_effect=SQLAlchemyError("db down")),
+            patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
+        ):
+            mock_session.scalar.return_value = None
+            mock_prepare.return_value = (run_id, MagicMock(), MagicMock())
+
+            response = await create_and_stream_run(thread_id, request, mock_user)
+            handler = response.client_close_handler_callable
+            assert handler is not None
+
+            await handler({"type": "http.disconnect"})  # must not raise
 
     @pytest.mark.asyncio
     async def test_create_and_stream_run_invokes_create_run_auth_handler(

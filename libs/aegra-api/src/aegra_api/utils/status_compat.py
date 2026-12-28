@@ -6,6 +6,15 @@ This module validates that statuses conform to the API specification.
 
 from aegra_api.models.enums import RunStatus, ThreadStatus
 
+# Internal double-texting park state: the run waits behind an active run and has no task or worker.
+QUEUED_RUN_STATE = "queued"
+
+
+def public_run_status(status: str) -> str:
+    """A run status as the API reports it: the internal ``queued`` park state is ``pending``, the closest
+    value in the LangGraph SDK's closed RunStatus vocabulary."""
+    return "pending" if status == QUEUED_RUN_STATE else status
+
 
 def validate_run_status(status: str) -> RunStatus:
     """Validate that run status conforms to API specification.

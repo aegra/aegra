@@ -687,6 +687,28 @@ class TestFireCronTrigger:
             cron_id="cron-7", scheduled_time=due, cron_metadata={"team": "ops"}
         )
 
+    @pytest.mark.asyncio
+    async def test_falls_back_to_the_firing_time_when_the_cron_has_no_next_run_date(self) -> None:
+        cron = _make_cron_orm(cron_id="cron-8", thread_id="t-bound")
+        cron.next_run_date = None
+        cron.created_at = datetime(2025, 1, 1, tzinfo=UTC)
+        cron.end_time = None
+
+        before = datetime.now(UTC)
+        with patch(
+            "aegra_api.services.cron_scheduler._prepare_run",
+            new_callable=AsyncMock,
+            return_value=("run-1", Mock(), None),
+        ) as mock_prepare:
+            await CronScheduler._fire_cron(AsyncMock(), cron)
+        after = datetime.now(UTC)
+
+        prepare_call = mock_prepare.await_args
+        assert prepare_call is not None
+        trigger = prepare_call.kwargs["trigger"]
+        assert trigger.cron_id == "cron-8"
+        assert before <= trigger.scheduled_time <= after
+
 
 class TestFiredRunProvenance:
     """A fired run carries the cron that fired it and the occurrence it serves."""

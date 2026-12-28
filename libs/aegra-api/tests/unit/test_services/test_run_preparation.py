@@ -258,6 +258,22 @@ class TestResolveRunMetadata:
 
         assert _resolve_run_metadata(RunCreate(assistant_id="a", input={}), trigger)["cron_id"] == "cron-1"
 
+    def test_request_metadata_overrides_cron_metadata_of_the_same_key(self) -> None:
+        request = RunCreate(assistant_id="a", input={}, metadata={"team": "research"})
+
+        assert _resolve_run_metadata(request, self._TRIGGER)["team"] == "research"
+
+    def test_trigger_keys_win_over_request_metadata_of_the_same_name(self) -> None:
+        request = RunCreate(
+            assistant_id="a", input={}, metadata={"cron_id": "x", "cron_scheduled_time": "2000-01-01T00:00:00+00:00"}
+        )
+
+        assert _resolve_run_metadata(request, self._TRIGGER) == {
+            "team": "ops",
+            "cron_id": "cron-1",
+            "cron_scheduled_time": "2026-01-01T09:00:00+00:00",
+        }
+
 
 @pytest.mark.usefixtures("_fresh_default_durability")
 class TestGetDefaultDurability:

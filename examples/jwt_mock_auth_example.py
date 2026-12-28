@@ -34,6 +34,7 @@ from langgraph_sdk.auth.types import (
     HandlerResult,
     ThreadsCreate,
     ThreadsSearch,
+    ThreadsUpdate,
 )
 
 auth = Auth()
@@ -148,6 +149,16 @@ async def filter_threads_by_team(ctx: AuthContext, value: ThreadsSearch) -> Hand
     except (KeyError, AttributeError):
         pass
     return {"user_id": ctx.user.identity}
+
+
+@auth.on.threads.update
+async def filter_thread_updates_by_team(ctx: AuthContext, value: ThreadsUpdate) -> HandlerResult:
+    """Scope updates to the user's team and stamp the updater in metadata."""
+    team_id = getattr(ctx.user, "team_id", None)
+    if not team_id:
+        return True
+    value["metadata"] = {**(value.get("metadata") or {}), "updated_by": ctx.user.identity}
+    return {"metadata": {"team_id": team_id}}
 
 
 @auth.on.assistants.delete

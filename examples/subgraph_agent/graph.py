@@ -29,8 +29,8 @@ async def no_stream(state: State, runtime: Runtime[Context]) -> dict[str, list[A
     # Initialize the model with the langsmith:nostream tag
     model = load_chat_model(runtime.context.model).with_config(config={"tags": ["langsmith:nostream"]})
 
-    # Format the system prompt
-    system_message = runtime.context.system_prompt.format(system_time=datetime.now(tz=UTC).isoformat())
+    # Callers can set the prompt per run, so it must never reach str.format
+    system_message = runtime.context.system_prompt.replace("{system_time}", datetime.now(tz=UTC).isoformat())
 
     # Get the model's response
     response = cast(

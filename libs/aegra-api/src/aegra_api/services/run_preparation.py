@@ -27,9 +27,11 @@ from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker
 from aegra_api.models import Run, RunCreate, User
+from aegra_api.models.errors import DetailedHTTPException
 from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, RunJob
 from aegra_api.models.runs import Durability
 from aegra_api.services.executor import executor
+from aegra_api.services.graph_factory import ContextValidationError, restrict_to_declared_context, validate_context
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_status import set_thread_status
 from aegra_api.services.webhook_policy import ensure_webhook_allowed
@@ -103,7 +105,7 @@ def _resolve_content_text(content: Any) -> str:
     return ""
 
 
-def _extract_thread_name(input_data: dict[str, Any]) -> str:
+def _extract_thread_name(input_data: Any) -> str:
     """Derive a thread name from the first human message in the run input.
 
     Supports the common ``{"messages": [{"role": "human", "content": "..."}]}``
@@ -111,6 +113,8 @@ def _extract_thread_name(input_data: dict[str, Any]) -> str:
     Also handles list-of-blocks content from OpenAI-compatible APIs.
     Returns an empty string when no suitable message is found.
     """
+    if not isinstance(input_data, dict):
+        return ""
     messages = input_data.get("messages")
     if not isinstance(messages, list) or not messages:
         return ""
@@ -147,7 +151,7 @@ async def update_thread_metadata(
     graph_id: str,
     *,
     user_id: str,
-    input_data: dict[str, Any] | None = None,
+    input_data: Any = None,
 ) -> None:
     """Update thread metadata with assistant and graph information.
 
@@ -164,7 +168,7 @@ async def update_thread_metadata(
     if thread is not None and thread.user_id != user_id:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
 
-    thread_name = _extract_thread_name(input_data or {})
+    thread_name = _extract_thread_name(input_data)
 
     if not thread:
         metadata = {
@@ -214,6 +218,27 @@ async def update_thread_metadata(
     # The thread was deleted (and maybe recreated by another user) since the read above.
     if result.rowcount == 0:
         raise HTTPException(404, f"Thread '{thread_id}' not found")
+
+
+def _format_context_errors(graph_id: str, errors: list[dict[str, Any]]) -> str:
+    """One-line 422 message naming each field that failed validation."""
+    parts = [f"{'.'.join(str(p) for p in entry['loc'])}: {entry['msg']}" for entry in errors]
+    return f"Invalid context for graph '{graph_id}': " + "; ".join(parts)
+
+
+def _validate_context_against_graph(context: dict[str, Any], graph_id: str) -> None:
+    """Reject a context that is not the graph's declared ``ServerRuntime[T]`` type.
+
+    Runs before anything is persisted or enqueued, so it fails as a 422 rather than as a failed run.
+    """
+    try:
+        validate_context(context, graph_id)
+    except ContextValidationError as exc:
+        raise DetailedHTTPException(
+            422,
+            detail=_format_context_errors(graph_id, exc.errors),
+            details={"errors": exc.errors},
+        ) from exc
 
 
 def _resolve_checkpoint(request: RunCreate) -> dict[str, Any] | None:
@@ -353,7 +378,8 @@ async def _prepare_run(
     if not isinstance(configurable, dict):
         raise HTTPException(status_code=422, detail="`config.configurable` must be a mapping")
 
-    if not context:
+    context_from_configurable = not context
+    if context_from_configurable:
         context = configurable.copy()
 
     assistant_stmt = select(AssistantORM).where(
@@ -365,12 +391,16 @@ async def _prepare_run(
         raise HTTPException(404, f"Assistant '{request.assistant_id}' not found")
 
     config = _merge_jsonb(assistant.config, config)
+    if context_from_configurable:
+        context = restrict_to_declared_context(context, assistant.graph_id)
     context = _merge_jsonb(assistant.context, context)
 
     # Validate the assistant's graph exists
     available_graphs = langgraph_service.list_graphs()
     if assistant.graph_id not in available_graphs:
         raise HTTPException(404, f"Graph '{assistant.graph_id}' not found for assistant")
+
+    _validate_context_against_graph(context, assistant.graph_id)
 
     # Mark thread as busy and update metadata
     await update_thread_metadata(

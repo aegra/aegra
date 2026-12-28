@@ -29,14 +29,13 @@ pip install aegra-cli
 aegra init
 ```
 
-When prompted, choose the **react-agent** template. Then configure your environment:
+When prompted, choose the **react-agent** template. Then open the project:
 
 ```bash
 cd <your-project>
-cp .env.example .env
 ```
 
-Open `.env` and set your `OPENAI_API_KEY`.
+Open `.env` and set your `OPENAI_API_KEY`. `aegra init` created `.env` with random PostgreSQL and Redis passwords, so don't copy `.env.example` over it.
 
 ## Step 2: Understand the project structure
 
@@ -53,6 +52,7 @@ my-agent/
 │       ├── tools.py        # Tools the agent can use
 │       ├── prompts.py      # System prompt template
 │       └── utils.py        # Model loading helper
+├── .env                    # Local settings and generated passwords (git-ignored)
 ├── .env.example
 ├── pyproject.toml
 ├── Dockerfile

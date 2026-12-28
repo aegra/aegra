@@ -26,10 +26,9 @@ description: "Get a running Aegra server in under 5 minutes."
   <Step title="Configure your environment">
     ```bash
     cd <your-project>
-    cp .env.example .env
     ```
 
-    Open `.env` and add your `OPENAI_API_KEY`.
+    Open `.env` and add your `OPENAI_API_KEY`. `aegra init` already wrote it with random PostgreSQL and Redis passwords.
   </Step>
   <Step title="Install dependencies and start the server">
     The generated project uses [uv](https://docs.astral.sh/uv/) for dependency management. The `pyproject.toml` created by `aegra init` defines your project's dependencies, and `uv` handles the rest.

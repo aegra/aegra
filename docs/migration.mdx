@@ -79,10 +79,13 @@ Your existing investment carries over:
     # LLM provider
     OPENAI_API_KEY=sk-...
 
-    # Database (aegra dev manages this automatically)
+    # Database (aegra dev starts it with these values)
     POSTGRES_USER=aegra
-    POSTGRES_PASSWORD=aegra
+    POSTGRES_PASSWORD=change-me
     POSTGRES_DB=aegra
+
+    # Required by the generated docker-compose.yml, even when only PostgreSQL runs
+    REDIS_PASSWORD=change-me-too
     ```
 
     If you already have a PostgreSQL instance, set `DATABASE_URL` directly:

@@ -3,7 +3,7 @@
   "info": {
     "title": "Aegra",
     "description": "Production-ready Agent Protocol server",
-    "version": "0.14.0"
+    "version": "0.14.1"
   },
   "paths": {
     "/info": {
@@ -4683,18 +4683,21 @@
               {
                 "items": {
                   "items": {
-                    "type": "string"
+                    "type": "string",
+                    "maxLength": 512
                   },
-                  "type": "array"
+                  "type": "array",
+                  "maxItems": 32
                 },
-                "type": "array"
+                "type": "array",
+                "maxItems": 1000
               },
               {
                 "type": "null"
               }
             ],
             "title": "Namespaces",
-            "description": "Subgraph namespace prefixes to include."
+            "description": "Subgraph namespace prefixes to include: at most 1000 prefixes of at most 32 segments, each segment at most 512 characters."
           },
           "depth": {
             "anyOf": [
@@ -6314,7 +6317,7 @@
               }
             ],
             "title": "Extract",
-            "description": "Up to 10 paths to read from each thread, keyed by alias, e.g. `{\"last_message\": \"values.messages[-1]\"}`. Paths start at `values`, `metadata`, `interrupts` and use `.key` and `[index]` steps; negative indexes count from the end. Results go under `extracted`; a path that is missing reads null."
+            "description": "Up to 10 paths to read from each thread, keyed by alias (at most 64 characters), e.g. `{\"last_message\": \"values.messages[-1]\"}`. Paths start at `values`, `metadata`, `interrupts` and use `.key` and `[index]` steps; negative indexes count from the end. A path is at most 256 characters and 32 steps. Results go under `extracted`; a path that is missing reads null."
           },
           "limit": {
             "anyOf": [

@@ -22,6 +22,7 @@ from typing import Any
 
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.channels import is_supported_channel
+from aegra_api.services.event_streaming.namespaces import NamespacePrefixes
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
     normalize_input_requested,
@@ -66,7 +67,7 @@ class ThreadEventSession:
         self._channels = channels
         self._list_run_ids = list_run_ids
         self._since = since
-        self._namespaces = [tuple(prefix) for prefix in namespaces] if namespaces else None
+        self._namespaces = NamespacePrefixes(namespaces) if namespaces else None
         self._depth = depth
         self._idle_grace = idle_grace_seconds
         self._seq = 0
@@ -371,7 +372,7 @@ class ThreadEventSession:
             return False
         if self._namespaces is None:
             return True
-        return any(_prefix_matches(namespace, prefix) for prefix in self._namespaces)
+        return self._namespaces.matches(namespace)
 
 
 def _namespace_depth(namespace: list[str]) -> int:
@@ -388,26 +389,6 @@ def _custom_events(method: str, data: Any, namespace: list[str]) -> list[_Channe
     if method.startswith("custom:"):
         wrapped = {"name": method[len("custom:") :], "payload": data}
     return [("custom", wrapped, namespace)]
-
-
-def _prefix_matches(namespace: list[str], prefix: tuple[str, ...]) -> bool:
-    """True if *namespace* starts with *prefix*, ignoring dynamic ``:task_id`` suffixes.
-
-    Subgraph namespace segments carry a runtime task id (``node:<uuid>``); a
-    client's include-list uses the clean node name (``node``). Compare literally
-    first, then against the suffix-stripped segment when the prefix has no ``:``.
-    """
-    if len(prefix) > len(namespace):
-        return False
-    for i, segment in enumerate(prefix):
-        candidate = namespace[i]
-        if candidate == segment:
-            continue
-        if ":" in segment:
-            return False
-        if candidate.split(":", 1)[0] != segment:
-            return False
-    return True
 
 
 def _is_terminal(raw_event: Any) -> bool:

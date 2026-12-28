@@ -274,9 +274,20 @@ class TestHeartbeatLoop:
             ("running", "lease_lost"),
             ("pending", "lease_lost"),
             ("interrupted", "cancel"),
+            ("success", "cancel"),
+            ("error", "cancel"),
+            ("timeout", "cancel"),
             (None, "cancel"),
         ],
-        ids=["claimed-by-another-worker", "requeued-by-the-reaper", "interrupted-by-the-api", "deleted"],
+        ids=[
+            "claimed-by-another-worker",
+            "requeued-by-the-reaper",
+            "interrupted-by-the-api",
+            "succeeded",
+            "failed",
+            "timed-out",
+            "deleted",
+        ],
     )
     async def test_lost_lease_names_lease_lost_only_while_the_run_stays_active(
         self, row_status: str | None, expected_reason: str

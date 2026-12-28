@@ -2,6 +2,7 @@
 
 import json
 import re
+import secrets
 from importlib import resources
 from string import Template
 
@@ -133,6 +134,19 @@ def render_env_example(variables: dict[str, str]) -> str:
     return Template(raw).safe_substitute(variables)
 
 
+_BLANK_SECRET_LINE = re.compile(r"^(POSTGRES_PASSWORD|REDIS_PASSWORD)=[ \t]*$", re.MULTILINE)
+
+
+def generate_secret() -> str:
+    # Hex stays valid unquoted in .env, compose interpolation, URLs and redis-server argv.
+    return secrets.token_hex(24)
+
+
+def fill_env_secrets(env_text: str) -> str:
+    """Give each blank POSTGRES_PASSWORD / REDIS_PASSWORD line its own random value."""
+    return _BLANK_SECRET_LINE.sub(lambda m: f"{m.group(1)}={generate_secret()}", env_text)
+
+
 # ---------------------------------------------------------------------------
 # Slugify
 # ---------------------------------------------------------------------------
@@ -180,10 +194,11 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${{POSTGRES_USER:-{slug}}}
-      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:-{slug}_secret}}
+      POSTGRES_PASSWORD: ${{POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}}
       POSTGRES_DB: ${{POSTGRES_DB:-{slug}}}
     ports:
-      - "${{POSTGRES_PORT:-5432}}:5432"
+      # Loopback only: aegra dev connects from the host, the API container via the compose network.
+      - "127.0.0.1:${{POSTGRES_PORT:-5432}}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql
     healthcheck:
@@ -196,12 +211,13 @@ services:
     image: redis:7-alpine
     container_name: {slug}-redis
     restart: unless-stopped
-    ports:
-      - "${{REDIS_PORT:-6379}}:6379"
+    command: ["redis-server", "--requirepass", "${{REDIS_PASSWORD:?set REDIS_PASSWORD in .env}}"]
+    environment:
+      REDISCLI_AUTH: ${{REDIS_PASSWORD:?set REDIS_PASSWORD in .env}}
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -216,7 +232,7 @@ services:
       - .env
     environment:
       - POSTGRES_USER=${{POSTGRES_USER:-{slug}}}
-      - POSTGRES_PASSWORD=${{POSTGRES_PASSWORD:-{slug}_secret}}
+      - POSTGRES_PASSWORD=${{POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}}
       - POSTGRES_HOST=postgres
       - POSTGRES_PORT=5432
       - POSTGRES_DB=${{POSTGRES_DB:-{slug}}}
@@ -224,7 +240,7 @@ services:
       - AUTH_TYPE=${{AUTH_TYPE:-noop}}
       - PORT=${{PORT:-2026}}
       - REDIS_BROKER_ENABLED=true
-      - REDIS_URL=redis://redis:6379/0
+      - REDIS_URL=redis://:${{REDIS_PASSWORD:?set REDIS_PASSWORD in .env}}@redis:6379/0
     depends_on:
       postgres:
         condition: service_healthy

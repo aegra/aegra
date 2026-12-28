@@ -1,5 +1,6 @@
 """Thread state conversion service"""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -9,6 +10,15 @@ from aegra_api.core.serializers import LangGraphSerializer
 from aegra_api.models.threads import ThreadCheckpoint, ThreadState
 
 logger = structlog.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ThreadValues:
+    """The latest checkpoint's values and task-keyed interrupts, as cached on the thread row."""
+
+    values: dict[str, Any]
+    interrupts: dict[str, list[dict[str, Any]]]
+    checkpoint_id: str | None
 
 
 class ThreadStateService:
@@ -74,6 +84,22 @@ class ThreadStateService:
                 f"(thread_id={thread_id}, snapshot_type={type(snapshot).__name__})"
             )
             raise
+
+    def extract_thread_values(self, snapshot: Any, thread_id: str) -> ThreadValues:
+        """Project a snapshot to the values and interrupts GET /threads/{id}/state returns for it."""
+        state = self.convert_snapshot_to_thread_state(snapshot, thread_id).model_dump(mode="json")
+        interrupts = {str(task["id"]): task["interrupts"] for task in state["tasks"] if task.get("interrupts")}
+        return ThreadValues(values=state["values"], interrupts=interrupts, checkpoint_id=state["checkpoint_id"])
+
+    async def read_thread_values(self, graph: Any, config: dict[str, Any], thread_id: str) -> ThreadValues | None:
+        """Read the latest checkpoint for the thread cache; None when it cannot be read."""
+        # Runs in the executor's finally: checkpointers are pluggable, so any failure here must not replace the run's outcome.
+        try:
+            snapshot = await graph.aget_state(config)
+            return self.extract_thread_values(snapshot, thread_id) if snapshot is not None else None
+        except Exception as exc:
+            logger.warning("Could not read thread state for the cache", thread_id=thread_id, error=type(exc).__name__)
+            return None
 
     def convert_snapshots_to_thread_states(self, snapshots: list[Any], thread_id: str) -> list[ThreadState]:
         """Convert multiple snapshots to ThreadState objects"""

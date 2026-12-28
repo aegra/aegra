@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from aegra_api.core import orm as orm_module
 from aegra_api.core.orm import _MAX_STRIP_DEPTH, JsonbSafe, _strip_null_bytes
 
 
@@ -130,3 +131,65 @@ class TestKeyCollisionWarning:
         monkeypatch.setattr(orm._logger, "warning", lambda event, **kw: calls.append(event))
         orm._strip_null_bytes({"a\x00": "v1", "b": "v2"})
         assert "jsonb_strip_key_collision" not in calls
+
+
+def _record_warnings(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _record(event: str, **kw: Any) -> None:
+        calls.append((event, kw))
+
+    monkeypatch.setattr(orm_module._logger, "warning", _record)
+    return calls
+
+
+class TestWarningsAreSummarisedPerBind:
+    """One bind logs at most one line per warning kind, however many values trip it."""
+
+    def test_wide_list_at_depth_cap_logs_one_summary(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        width = 100_000
+        value: Any = [0] * width
+        for _ in range(_MAX_STRIP_DEPTH - 2):
+            value = [value]
+        calls = _record_warnings(monkeypatch)
+
+        _strip_null_bytes({"a": value})
+
+        depth_events = [kw for event, kw in calls if event == "jsonb_strip_depth_exceeded"]
+        assert len(calls) == 1
+        assert depth_events == [{"max_depth": _MAX_STRIP_DEPTH, "values": width}]
+
+    def test_many_key_collisions_log_one_summary(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        count = 10_000
+        value: dict[str, str] = {}
+        for i in range(count):
+            value[f"k{i}\x00"] = "first"
+            value[f"k{i}"] = "second"
+        calls = _record_warnings(monkeypatch)
+
+        result = _strip_null_bytes(value)
+
+        assert len(result) == count
+        assert calls == [("jsonb_strip_key_collision", {"collisions": count, "first_key": "k0"})]
+
+    def test_each_bind_reports_its_own_counts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        deep: Any = "leaf"
+        for _ in range(_MAX_STRIP_DEPTH):
+            deep = [deep]
+        calls = _record_warnings(monkeypatch)
+
+        _strip_null_bytes(deep)
+        _strip_null_bytes(deep)
+        _strip_null_bytes({"clean": "value"})
+
+        assert calls == [
+            ("jsonb_strip_depth_exceeded", {"max_depth": _MAX_STRIP_DEPTH, "values": 1}),
+            ("jsonb_strip_depth_exceeded", {"max_depth": _MAX_STRIP_DEPTH, "values": 1}),
+        ]
+
+    def test_clean_value_logs_nothing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = _record_warnings(monkeypatch)
+
+        _strip_null_bytes({"a": ["b\x00", {"c": 1}]})
+
+        assert calls == []

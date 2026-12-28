@@ -9,8 +9,11 @@ from fastapi.testclient import TestClient
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
+from aegra_api.core.orm import ThreadTTL as ThreadTTLORM
 from aegra_api.models import runs as runs_models
 from aegra_api.models.runs import RunSelectField
+from aegra_api.services import thread_ttl as thread_ttl_module
+from aegra_api.services.thread_ttl import ThreadTTLConfig
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import DummyScalarResult, DummySessionBase
 from tests.fixtures.session_fixtures import BasicSession, override_session_dependency
@@ -1180,6 +1183,9 @@ class TestRunFieldContract:
             def add(self, obj: Any) -> None:
                 added.append(obj)
 
+            async def flush(self) -> None:
+                pass
+
             async def execute(self, _stmt: Any) -> Any:
                 return MagicMock(rowcount=1)
 
@@ -1218,6 +1224,23 @@ class TestRunFieldContract:
         assert resp.status_code == 200
         assert [obj.thread_id for obj in added if isinstance(obj, ThreadORM)] == ["test-thread-123"]
         mock_executor.submit.assert_awaited_once()
+
+    def test_a_thread_the_run_creates_gets_the_server_default_ttl(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(thread_ttl_module, "get_thread_ttl_config", lambda: ThreadTTLConfig(default_ttl=60))
+        resp, _mock_executor, added = self._post({}, thread_exists=False)
+
+        assert resp.status_code == 200
+        ttl_rows = [obj for obj in added if isinstance(obj, ThreadTTLORM)]
+        assert [(row.thread_id, row.ttl_minutes, row.strategy) for row in ttl_rows] == [
+            ("test-thread-123", 60, "delete")
+        ]
+
+    def test_reject_on_a_missing_thread_adds_no_ttl_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(thread_ttl_module, "get_thread_ttl_config", lambda: ThreadTTLConfig(default_ttl=60))
+        resp, _mock_executor, added = self._post({"if_not_exists": "reject"}, thread_exists=False, run_may_start=False)
+
+        assert resp.status_code == 404
+        assert added == []
 
     def test_reject_on_an_existing_thread_starts_the_run(self) -> None:
         resp, mock_executor, _added = self._post({"if_not_exists": "reject"})

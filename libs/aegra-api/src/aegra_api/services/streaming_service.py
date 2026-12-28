@@ -6,7 +6,7 @@ from typing import Any
 
 import structlog
 
-from aegra_api.core.sse import create_error_event
+from aegra_api.core.sse import create_end_event, create_error_event
 from aegra_api.models import Run
 from aegra_api.models.enums import TERMINAL_RUN_STATUSES
 from aegra_api.services.broker import broker_manager
@@ -168,6 +168,7 @@ class StreamingService:
                 if not terminal:
                     raise
                 logger.debug("No more events for finished run", run_id=run_id)
+                yield create_end_event(status=run.status)
                 return
 
             # Skip duplicates that were already replayed

@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from aegra_api.core.sse import create_end_event
 from aegra_api.models import Run
 from aegra_api.services.streaming_service import StreamingService
 
@@ -282,7 +283,7 @@ class TestStreamingService:
             async with asyncio.timeout(2):
                 events = [event async for event in service.stream_run_execution(run, last_event_id="run-123_event_4")]
 
-        assert events == ["sse5"]
+        assert events == ["sse5", create_end_event(status=status)]
 
     async def test_reconnect_right_after_a_failure_still_gets_the_final_events(self) -> None:
         """The error status is committed before its error and end events are published; a reconnect in between gets them."""

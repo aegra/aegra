@@ -26,6 +26,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aegra_api.constants import SYSTEM_USER_ID
 from aegra_api.core.auth_deps import get_current_user
 from aegra_api.core.auth_filters import build_metadata_filter
 from aegra_api.core.orm import Assistant as AssistantORM
@@ -282,7 +283,7 @@ class AssistantService(Authenticated):
         filters = await self._dispatch("search", value)
 
         stmt = select(AssistantORM).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system")
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
@@ -302,7 +303,7 @@ class AssistantService(Authenticated):
         filters = await self._dispatch("search", value)
 
         stmt = select(AssistantORM).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system")
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
         )
 
         if request.name:
@@ -341,7 +342,7 @@ class AssistantService(Authenticated):
 
         # Include both user's assistants and system assistants (like search_assistants does)
         stmt = select(func.count()).where(
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system")
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID)
         )
 
         if request.name:
@@ -374,7 +375,7 @@ class AssistantService(Authenticated):
 
         stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system"),
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
@@ -410,10 +411,11 @@ class AssistantService(Authenticated):
         filters = await self._dispatch("update", value)
         request.metadata = _injected_metadata(request.metadata, value)
 
-        stmt = select(AssistantORM).where(
+        owned_stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
             AssistantORM.user_id == self.user.identity,
         )
+        stmt = owned_stmt
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
             stmt = stmt.where(auth_filter)
@@ -496,7 +498,9 @@ class AssistantService(Authenticated):
         )
         await self.session.execute(assistant_update)
         await self.session.commit()
-        updated_assistant = await self.session.scalar(stmt)
+        # The handler filter authorized the stored row above. The saved row may no
+        # longer match it (a rename away from a filtered name), so read it by owner.
+        updated_assistant = await self.session.scalar(owned_stmt)
         return to_pydantic(updated_assistant)
 
     async def delete_assistant(self, assistant_id: str) -> dict:
@@ -524,10 +528,11 @@ class AssistantService(Authenticated):
         """Set the given version as the latest version of an assistant"""
         filters = await self._dispatch("update", {"assistant_id": assistant_id, "version": version})
 
-        stmt = select(AssistantORM).where(
+        owned_stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
             AssistantORM.user_id == self.user.identity,
         )
+        stmt = owned_stmt
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:
             stmt = stmt.where(auth_filter)
@@ -562,7 +567,9 @@ class AssistantService(Authenticated):
         )
         await self.session.execute(assistant_update)
         await self.session.commit()
-        updated_assistant = await self.session.scalar(stmt)
+        # The handler filter authorized the stored row above. The saved row may no
+        # longer match it (a rename away from a filtered name), so read it by owner.
+        updated_assistant = await self.session.scalar(owned_stmt)
         return to_pydantic(updated_assistant)
 
     async def list_assistant_versions(self, assistant_id: str) -> list[Assistant]:
@@ -573,7 +580,7 @@ class AssistantService(Authenticated):
 
         stmt = select(AssistantORM).where(
             AssistantORM.assistant_id == assistant_id,
-            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == "system"),
+            or_(AssistantORM.user_id == self.user.identity, AssistantORM.user_id == SYSTEM_USER_ID),
         )
         auth_filter = build_metadata_filter(AssistantORM.metadata_dict, filters)
         if auth_filter is not None:

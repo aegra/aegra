@@ -60,7 +60,7 @@ The `@auth.authenticate` decorator registers your authentication function. It re
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `identity` | `string` | Unique user identifier |
+| `identity` | `string` | Unique user identifier. `system` is reserved for the assistants Aegra creates from `aegra.json`, and a request authenticated as `system` is rejected |
 
 ### Optional fields
 
@@ -195,6 +195,38 @@ async def filter_by_team(ctx, value):
     return {"metadata": {"team_id": ctx.user.team_id}}
 ```
 
+### Filter shapes
+
+On assistants, threads and crons, a filter dict narrows the queries the handler covers. It is combined with the request's own filters using AND, so a handler can only narrow what the caller sees.
+
+The store does not use these shapes. On `store.search` the returned keys are merged over the request's `filter`, so a handler key replaces the request's value for the same key.
+
+| Filter | Matches |
+|--------|---------|
+| `{"team_id": "t1"}` | Rows whose metadata has `team_id` equal to `t1` |
+| `{"team_id": {"$eq": "t1"}}` | The same, written with the operator |
+| `{"tags": {"$contains": "x"}}` | Rows whose metadata `tags` array contains `x`. Pass a list to require several values |
+| `{"metadata": {"team_id": "t1"}}` | The same as the flat form: every key inside `metadata` is a metadata key |
+| `{"$or": [f1, f2]}`, `{"$and": [f1, f2]}` | Any, or all, of two or more filters, nested at most two levels |
+| `{"graph_id": "support-agent"}` | Rows whose `graph_id` **column** has that value (see column keys below) |
+
+Several keys in one dict must all match, including a key inside `metadata` and the same key next to it.
+
+**Column keys.** Most keys are looked up in the resource's metadata. A few name a real column and filter that column instead:
+
+- assistants: `graph_id`, `name`
+- threads: `status`
+
+A column key takes a plain string or `{"$eq": "..."}`. To filter a metadata key that shares its name with a column, put it inside `metadata`, for example `{"metadata": {"name": "x"}}`; this also works inside `$or` and `$and` branches. On threads, `graph_id` and `assistant_id` are metadata keys that Aegra writes when a run starts, so they filter as metadata.
+
+```python
+@auth.on.assistants.search
+async def only_support_agent(ctx, value):
+    return {"graph_id": "support-agent"}
+```
+
+A filter that cannot be compiled (an unknown operator, `$contains` on a column key, an `$or` with a single branch, an empty `{"metadata": {}}` envelope) returns `500` instead of matching the wrong rows. It means the handler returned an invalid filter.
+
 ### Handler context
 
 The `ctx` parameter provides:
@@ -213,6 +245,9 @@ The `ctx` parameter provides:
 | `dict` | Allow with filters (e.g., `{"metadata": {"team_id": "123"}}`) |
 | Modified `value` | Allow with modified request data |
 
+The `crons.update` handler can allow or deny an update. Returned metadata filters
+are ignored. Return `False` to deny the update.
+
 ### Which routes a handler covers
 
 Every Agent Protocol route dispatches to your handlers. Sub-resources authorize
@@ -220,7 +255,7 @@ as their parent, so one rule covers a whole family of endpoints:
 
 | Handler | Also covers |
 |---------|-------------|
-| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, `GET` a run, its `/join` and `/stream` |
+| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, a `POST /threads/{id}/state` that only reads the state, `GET` a run, its `/join` and `/stream`, and a run started on an existing thread |
 | `@auth.on.threads.update` | `PATCH /threads/{id}`, `POST /threads/{id}/state`, `PATCH` a run, `POST .../runs/{id}/cancel`, `POST /runs/cancel` |
 | `@auth.on.threads.delete` | `DELETE /threads/{id}`, `DELETE` a run |
 | `@auth.on.threads.create_run` | `POST /threads/{id}/runs`, `/runs/stream`, `/runs/wait`, `/threads/{id}/commands`, and the stateless `POST /runs`, `/runs/stream`, `/runs/wait` |
@@ -233,12 +268,41 @@ Stateless runs create an ephemeral thread, so they authorize as
 `threads.create_run`. Omitting the `thread_id` does not bypass your thread rules.
 
 A filter dict returned from a `threads` handler is applied to thread queries,
-including by-id reads and deletes, not only to search.
+including by-id reads and deletes, not only to search. On `threads.read`,
+`threads.search` and `threads.delete` it also applies to every route under a
+thread: state, history, the run list, a run, its `/join` and `/stream`, run
+deletes and the v2 event stream. Starting a run on an existing thread also
+checks `threads.read`, because a run returns and streams the thread's state. A
+thread the filter excludes is a `404` there, the same answer `GET /threads/{id}`
+gives.
+
+Routes with a thread ID in the URL apply the `threads.update` filter to stored
+thread metadata and return `404` when the thread does not match. To add metadata
+to `PATCH /threads/{id}`, modify `value["metadata"]` in the handler. Bulk run
+cancellation at `POST /runs/cancel` only uses the handler’s allow or deny decision.
+Return `False` to block an update.
+
+Thread responses from search, get and update (and a create with
+`if_exists="do_nothing"`) include the thread's latest state values and
+interrupts. If those values are sensitive, make your `threads.search` handler
+as strict as `threads.read`. On `POST /threads/search` the handler's `value`
+holds the filters (`ids`, `values`, `metadata`, `status`, paging) but not
+`select` or `extract`, which only shape the response.
+
+An `assistants.read` filter also applies when a run or a cron uses the
+assistant, and a `crons` handler's filter applies to cron search, count and
+delete.
 
 Your handler runs **once per event**. A request that legitimately touches
 several resources still checks each one: creating a cron authorizes
-`crons.create`, then `assistants.read`, then the thread, so you can deny at any
-layer. Creating a run likewise authorizes `threads.create_run`, then
+`crons.create`, then `assistants.read`, then the thread, then `threads.create_run`
+with the run the cron fires, so you can deny at any layer. A cron update authorizes
+`crons.update`, then `assistants.read`, the thread and `threads.create_run` with the
+updated run when the cron is enabled after the update or the update changes the run
+(`input`, `config`, `context` and the like). An update that only disables a cron checks
+`crons.update` alone.
+A `config` or `context` the `create_run` handler returns is stored on the cron and
+applies to every firing. Creating a run likewise authorizes `threads.create_run`, then
 `assistants.read` for the assistant it uses.
 
 The v2 `run.start` and `input.respond` commands authorize the same way: the
@@ -250,6 +314,12 @@ returns a `permission_denied` error envelope.
 Handlers may also inject data by mutating `value` in place. Setting
 `value["metadata"]["team_id"]` in an `@auth.on.threads.create` handler stores
 that metadata on the new thread.
+
+To pin a run value from a `create_run` handler, set it in `config["configurable"]`.
+Before the run starts, Aegra moves root-level keys of `config` into `configurable`,
+but a key already in `configurable` wins. A run's `checkpoint` can only set
+`checkpoint_id`, `checkpoint_ns` and `checkpoint_map`. So neither a root key nor a
+checkpoint can replace a value your handler pinned.
 
 <Note>
 Route-to-handler mapping lives in `core/auth_registry.py`. A route that is not
@@ -402,10 +472,18 @@ auth_user["role"]            # any custom field you returned
 auth_user["team_id"]         # any custom field you returned
 ```
 
-Convenience shortcuts are also available directly on `config["configurable"]`:
+Aegra also sets these keys directly on `config["configurable"]`. It drops any
+value a request, an assistant config or a checkpoint sends for them (from `config`,
+`configurable` and `config.metadata`) and logs a warning, so graph code can trust them:
 
-- `config["configurable"]["user_id"]` -- the user's identity
-- `config["configurable"]["user_display_name"]` -- the user's display name
+- `langgraph_auth_user_id`: the user's identity
+- `langgraph_auth_permissions`: the user's permission strings
+- `thread_id`, `run_id`, `assistant_id` and `graph_id`: the run being executed
+
+`user_id` and `user_display_name` are shorthand for the user's identity and display
+name. With an auth module configured, Aegra sets them the same way. Without one,
+every caller is `anonymous`, so a client may set them to name its own user, as
+LangGraph templates do; read `langgraph_auth_user_id` when the value must come from auth.
 
 ## Provider examples
 
@@ -531,7 +609,12 @@ If no auth is configured, Aegra runs in no-auth mode:
 
 This is the default for local development and testing. Every caller shares the `anonymous` user and its data, so don't expose a server without auth to the internet.
 
-No-auth mode applies only when `auth.path` is not set. If `auth.path` is set and the module cannot be loaded (the file is missing, the import raises, or the variable is not an `Auth` instance), the server stops at startup with the error instead of serving requests as `anonymous`.
+No-auth mode applies only when `auth.path` is not set and `AUTH_TYPE` is `noop`. The server stops at startup with the error instead of serving requests as `anonymous` when:
+
+- `auth.path` is set and the module cannot be loaded (the file is missing, the import raises, or the variable is not an `Auth` instance)
+- `auth` is not an object, has a key other than `path` and `disable_studio_auth`, or `auth.path` is not a string. LangGraph's `openapi` and `cache` keys are accepted and have no effect
+- `AUTH_TYPE` is `custom` and `auth.path` is not set, or `AUTH_TYPE` is not `noop` or `custom`
+- `AEGRA_CONFIG` names a file that does not exist. Only the default `aegra.json` falls back to `langgraph.json`
 
 ## Configuration options
 

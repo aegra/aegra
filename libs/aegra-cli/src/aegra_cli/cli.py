@@ -4,7 +4,6 @@ import importlib.util
 import ipaddress
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -20,6 +19,7 @@ from aegra_cli.commands import init
 from aegra_cli.commands.db import db
 from aegra_cli.env import load_env_file
 from aegra_cli.templates import (
+    fill_env_secrets,
     get_docker_compose,
     get_dockerfile,
     slugify,
@@ -159,6 +159,24 @@ def find_config_file() -> Path | None:
     return None
 
 
+def find_serve_config_file() -> Path | None:
+    """Like find_config_file, but AEGRA_CONFIG is used wherever it points and must exist.
+
+    Raises:
+        click.ClickException: AEGRA_CONFIG names a file that is missing.
+    """
+    env_config = os.environ.get("AEGRA_CONFIG", "").strip()
+    if env_config:
+        resolved = Path(env_config).expanduser().resolve()
+        if resolved.is_file():
+            return resolved
+        # Serving a different config than the one named could drop its auth. The default
+        # name stays optional so a langgraph.json project still starts.
+        if env_config != "aegra.json":
+            raise click.ClickException(f"AEGRA_CONFIG={env_config!r} not found")
+    return find_config_file()
+
+
 def get_project_slug(config_path: Path | None) -> str:
     """Get project slug from config file or directory name.
 
@@ -179,6 +197,24 @@ def get_project_slug(config_path: Path | None) -> str:
 
     # Fallback to directory name
     return slugify(Path.cwd().name)
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host.lower() == "localhost"
+
+
+def _has_auth_path(config_path: Path) -> bool:
+    """True when the config names an auth module. The server loads it even with AUTH_TYPE=noop."""
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError):
+        # The server reports a broken config itself.
+        return False
+    auth = config.get("auth") if isinstance(config, dict) else None
+    return isinstance(auth, dict) and bool(auth.get("path"))
 
 
 def ensure_docker_files(project_path: Path, slug: str) -> Path:
@@ -358,7 +394,8 @@ def dev(
         dot_env = resolved_config.parent / ".env"
         dot_env_example = resolved_config.parent / ".env.example"
         if not dot_env.exists() and dot_env_example.exists():
-            shutil.copy2(dot_env_example, dot_env)
+            example_text = dot_env_example.read_text(encoding="utf-8")
+            dot_env.write_text(fill_env_secrets(example_text), encoding="utf-8")
             console.print(f"[cyan]Created[/cyan] {dot_env} [dim](copied from .env.example)[/dim]")
 
     loaded_env = load_env_file(env_file)
@@ -421,6 +458,14 @@ def dev(
             border_style="green",
         )
     )
+
+    # .env files copied from older examples still carry HOST=0.0.0.0.
+    if not _is_loopback(host) and not _has_auth_path(resolved_config):
+        console.print(
+            f"[yellow]Warning:[/yellow] No auth configured and the server listens on {host}, "
+            "so any machine that can reach it can call the API.\n"
+            "[dim]For local use, remove HOST from .env or pass --host 127.0.0.1.[/dim]"
+        )
 
     # Build command. If debug_port is provided, wrap uvicorn with debugpy.
     cmd_uvicorn = ["-m", "uvicorn", app, "--host", host, "--port", str(port)]
@@ -576,7 +621,7 @@ def serve(ctx: click.Context, host: str, port: int, app: str, config_file: Path 
     if config_file is not None:
         resolved_config = config_file.resolve()
     else:
-        resolved_config = find_config_file()
+        resolved_config = find_serve_config_file()
 
     if resolved_config is None:
         console.print(

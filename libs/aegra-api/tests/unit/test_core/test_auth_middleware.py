@@ -417,6 +417,23 @@ class TestAuthPathForms:
         assert isinstance(backend.auth_instance, Auth)
         assert backend.auth_instance is sys.modules["path_form_auth"].auth
 
+    def test_an_absolute_path_through_a_symlink_loads_the_file_it_points_to(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        link = tmp_path / "links" / "linked_auth.py"
+        self._configure(tmp_path, f"{link}:auth", monkeypatch)
+        link.parent.mkdir()
+        try:
+            link.symlink_to(tmp_path / "path_form_auth.py")
+        except OSError as e:
+            pytest.skip(f"this platform refused to create a symlink: {e}")
+
+        backend = LangGraphAuthBackend()
+
+        module = sys.modules["auth_module_path_form_auth"]
+        assert backend.auth_instance is module.auth
+        assert module.__file__ == str((tmp_path / "path_form_auth.py").resolve())
+
 
 class TestGetAuthBackend:
     @pytest.mark.parametrize("auth_type", ["noop", ""])

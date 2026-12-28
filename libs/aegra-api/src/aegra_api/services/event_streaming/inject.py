@@ -4,7 +4,8 @@ The message is stored for the thread and reaches the graph through its injected-
 reader (``aegra_api.services.injected_input``); no run is started. The command
 authorizes ``threads.create_run`` with the command body as ``value``, and the result
 is honored as on run creation: a returned dict wins, else the value the handler may
-have mutated, and its ``params.message`` fields merge over the client's message.
+have mutated, and its ``params.message`` fields merge over the client's message. On an
+existing thread it also checks ``threads.read``, as starting a run there does.
 """
 
 from __future__ import annotations
@@ -13,9 +14,12 @@ from copy import deepcopy
 from typing import Any
 from uuid import uuid4
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aegra_api.core.auth_handlers import build_auth_context, handle_event
+from aegra_api.core.auth_scope import ensure_thread_visible
+from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import User
 from aegra_api.services.event_streaming.protocol import ErrorCode, build_error, build_success
 from aegra_api.services.injected_input import store_message, thread_admission
@@ -24,16 +28,23 @@ _ROLES = frozenset({"user", "system"})
 _MESSAGE_FIELDS = frozenset({"role", "content", "name", "id"})
 
 
-async def authorize_inject(user: User, thread_id: str, command: dict[str, Any]) -> dict[str, Any]:
+async def authorize_inject(
+    user: User, thread_id: str, command: dict[str, Any], *, session: AsyncSession
+) -> dict[str, Any]:
     """Dispatch ``threads.create_run`` for an inject; returns what the handler allowed.
 
     The URL's ``thread_id`` overrides one in the body, so a crafted body cannot swap
     the thread a handler authorizes. The handler edits its own copy of the command,
     so an edit reaches the message only when no dict is returned. A denying handler
-    raises 403.
+    raises 403. On an existing thread a ``threads.read`` filter that hides it raises
+    404, the answer ``GET /threads/{id}`` gives, so the message cannot reach a run the
+    caller cannot see.
     """
     value = {**deepcopy(command), "thread_id": thread_id}
     filters = await handle_event(build_auth_context(user, "threads", "create_run"), value)
+    if await session.scalar(select(ThreadORM.thread_id).where(ThreadORM.thread_id == thread_id)) is not None:
+        read_filters = await handle_event(build_auth_context(user, "threads", "read"), {"thread_id": thread_id})
+        await ensure_thread_visible(thread_id, user, read_filters, session=session)
     return filters if filters is not None else value
 
 

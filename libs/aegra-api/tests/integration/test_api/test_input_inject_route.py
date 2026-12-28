@@ -28,7 +28,7 @@ _BODY: dict[str, Any] = {
 
 
 class _Session:
-    """The route only checks the thread owner before dispatching; storage is stubbed."""
+    """The caller's thread exists and is visible; storage is stubbed."""
 
     async def __aenter__(self) -> _Session:
         return self
@@ -36,8 +36,15 @@ class _Session:
     async def __aexit__(self, *_exc: object) -> None:
         return None
 
-    async def scalar(self, _stmt: object) -> str:
+    async def scalar(self, _stmt: object) -> str | None:
         return _USER
+
+
+class _HiddenThreadSession(_Session):
+    """The caller's thread exists, but no thread matches a metadata filter."""
+
+    async def scalar(self, stmt: object) -> str | None:
+        return None if "thread.metadata" in str(stmt) else _USER
 
 
 @pytest.fixture(autouse=True)
@@ -56,9 +63,9 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     return mock
 
 
-def _client(monkeypatch: pytest.MonkeyPatch, auth: Auth | None) -> TestClient:
+def _client(monkeypatch: pytest.MonkeyPatch, auth: Auth | None, *, session: type[_Session] = _Session) -> TestClient:
     monkeypatch.setattr(auth_handlers, "get_auth_instance", lambda: auth)
-    monkeypatch.setattr(es_module, "_get_session_maker", lambda: _Session)
+    monkeypatch.setattr(es_module, "_get_session_maker", lambda: session)
     app = create_test_app(include_runs=False, include_threads=False)
     user = User(identity=_USER)
     app.dependency_overrides[require_auth] = lambda: user
@@ -140,7 +147,23 @@ def test_handler_sees_the_inject_with_the_url_thread(monkeypatch: pytest.MonkeyP
 
     _client(monkeypatch, auth).post("/threads/t1/commands", json={**_BODY, "thread_id": "elsewhere"})
 
-    assert seen == [("threads", "create_run", "input.inject", "t1")]
+    assert seen == [("threads", "create_run", "input.inject", "t1"), ("threads", "read", None, "t1")]
+
+
+def test_threads_read_filter_hiding_the_thread_refuses_the_inject(
+    monkeypatch: pytest.MonkeyPatch, stored: AsyncMock
+) -> None:
+    auth = Auth()
+
+    @auth.on.threads.read
+    async def only_blue(ctx: Any, value: Any) -> dict[str, Any]:
+        return {"team": "blue"}
+
+    resp = _client(monkeypatch, auth, session=_HiddenThreadSession).post("/threads/t1/commands", json=_BODY)
+
+    assert resp.status_code == 200
+    assert resp.json()["error"] == "no_such_run"
+    stored.assert_not_awaited()
 
 
 def test_denying_handler_refuses_the_inject(monkeypatch: pytest.MonkeyPatch, stored: AsyncMock) -> None:

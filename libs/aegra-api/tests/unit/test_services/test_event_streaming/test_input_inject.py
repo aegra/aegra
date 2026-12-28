@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
+from langgraph_sdk.auth.types import AuthContext
 
 from aegra_api.models import User
 from aegra_api.services.event_streaming import commands as cmd
@@ -37,10 +38,14 @@ def _inject(params: dict[str, Any]) -> dict[str, Any]:
 async def _dispatch(
     payload: dict[str, Any], user: User, *, authorized: dict[str, Any] | None = None
 ) -> tuple[dict[str, Any], str | None]:
-    """Dispatch with ``threads.create_run`` answering ``authorized`` (``None``: no handler result)."""
+    """Dispatch with ``threads.create_run`` answering ``authorized`` (``None``: no handler result) and no read filter."""
+
+    async def answer(ctx: AuthContext, _value: dict[str, Any]) -> dict[str, Any] | None:
+        return authorized if ctx.action == "create_run" else None
+
     session = AsyncMock()
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(inject, "handle_event", AsyncMock(return_value=authorized))
+        mp.setattr(inject, "handle_event", AsyncMock(side_effect=answer))
         return await cmd.handle_command(payload, session=session, thread_id="t1", user=user)
 
 
@@ -306,7 +311,7 @@ class TestInjectAuthorization:
 
         await cmd.handle_command(payload, session=AsyncMock(), thread_id="t1", user=user)
 
-        ctx, value = handle_event.await_args.args
+        ctx, value = handle_event.await_args_list[0].args
         assert (ctx.resource, ctx.action) == ("threads", "create_run")
         assert value["method"] == "input.inject"
         assert value["params"]["message"]["content"] == "hi"
@@ -329,3 +334,47 @@ class TestInjectAuthorization:
         assert run_id is None
         stored.assert_not_awaited()
         admission.assert_not_awaited()
+
+    @pytest.mark.parametrize(("row", "hidden"), [(None, True), ("t1", False)])
+    async def test_inject_on_an_existing_thread_applies_the_threads_read_filter(
+        self, *, admission: AsyncMock, stored: AsyncMock, user: User, row: str | None, hidden: bool
+    ) -> None:
+        async def answer(ctx: AuthContext, _value: dict[str, Any]) -> dict[str, Any] | None:
+            return {"team": "blue"} if (ctx.resource, ctx.action) == ("threads", "read") else None
+
+        # The thread exists; the second query is the read filter's visibility check.
+        session = AsyncMock(scalar=AsyncMock(side_effect=["t1", row]))
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(inject, "handle_event", AsyncMock(side_effect=answer))
+            resp, _ = await cmd.handle_command(
+                _inject({"namespace": [], "message": {"role": "user", "content": "hi"}}),
+                session=session,
+                thread_id="t1",
+                user=user,
+            )
+
+        if hidden:
+            assert resp["error"] == "no_such_run"
+            stored.assert_not_awaited()
+        else:
+            assert resp["type"] == "success"
+            stored.assert_awaited_once()
+        assert session.scalar.await_count == 2
+
+    async def test_inject_on_a_missing_thread_does_not_dispatch_threads_read(
+        self, admission: AsyncMock, stored: AsyncMock, user: User, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        handle_event = AsyncMock(return_value=None)
+        monkeypatch.setattr(inject, "handle_event", handle_event)
+        admission.return_value = "no_active_run"
+
+        resp, _ = await cmd.handle_command(
+            _inject({"namespace": [], "message": {"role": "user", "content": "hi"}}),
+            session=AsyncMock(scalar=AsyncMock(return_value=None)),
+            thread_id="t1",
+            user=user,
+        )
+
+        actions = [(c.args[0].resource, c.args[0].action) for c in handle_event.await_args_list]
+        assert actions == [("threads", "create_run")]
+        assert resp["error"] == "no_such_run"

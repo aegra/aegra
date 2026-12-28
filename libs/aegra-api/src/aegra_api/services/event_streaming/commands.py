@@ -77,7 +77,7 @@ async def handle_command(
             return await _input_respond(command_id, params, session=session, thread_id=thread_id, user=user)
         if method == "input.inject":
             _warn_unknown_keys("input.inject", params, INPUT_INJECT_KEYS)
-            authorized = await authorize_inject(user, thread_id, payload)
+            authorized = await authorize_inject(user, thread_id, payload, session=session)
             response = await input_inject(
                 command_id, params, session=session, thread_id=thread_id, user=user, authorized=authorized
             )

@@ -197,7 +197,9 @@ async def filter_by_team(ctx, value):
 
 ### Filter shapes
 
-A filter dict narrows the queries the handler covers. It is combined with the request's own filters using AND, so a handler can only narrow what the caller sees.
+On assistants, threads and crons, a filter dict narrows the queries the handler covers. It is combined with the request's own filters using AND, so a handler can only narrow what the caller sees.
+
+The store does not use these shapes. On `store.search` the returned keys are merged over the request's `filter`, so a handler key replaces the request's value for the same key.
 
 | Filter | Matches |
 |--------|---------|

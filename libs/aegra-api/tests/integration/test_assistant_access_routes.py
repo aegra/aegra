@@ -7,10 +7,11 @@ update in both modes. A filter keeps applying; what changes is whether the owner
 import json
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -18,11 +19,15 @@ from langgraph_sdk import Auth
 from sqlalchemy.dialects import postgresql
 
 from aegra_api import config as config_module
-from aegra_api.api import assistants, crons, stateless_runs
+from aegra_api.adapters import mcp_adapter
+from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
+from aegra_api.api import assistants, crons, runs, stateless_runs
 from aegra_api.core import auth_handlers, auth_scope
 from aegra_api.core.auth_enforcement import apply_auth_enforcement, reset_dispatch_state
 from aegra_api.core.auth_scope import get_assistant_access
+from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import get_session
+from aegra_api.models.auth import User
 from aegra_api.services.cron_service import CronService
 from tests.fixtures.clients import create_test_app, make_client
 
@@ -244,3 +249,95 @@ def test_an_update_handler_can_refuse_set_latest_and_still_pass_an_update(
 
     assert promoted.status_code == 403
     assert patched.status_code == 404
+
+
+def _teammates_assistant() -> AssistantORM:
+    now = datetime.now(UTC)
+    return AssistantORM(
+        assistant_id="a-1",
+        name="Team Bot",
+        description=None,
+        graph_id="agent",
+        user_id="teammate",
+        config={},
+        context={},
+        metadata_dict={},
+        version=1,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def _mcp_session_maker(seen: list[Any]) -> MagicMock:
+    """Search finds the teammate's assistant; every lookup by id finds nothing, as a hidden row would."""
+    session = MagicMock()
+
+    async def scalars(stmt: Any) -> MagicMock:
+        seen.append(stmt)
+        return MagicMock(all=MagicMock(return_value=[_teammates_assistant()]))
+
+    async def scalar(stmt: Any) -> None:
+        seen.append(stmt)
+        return None
+
+    session.scalars.side_effect = scalars
+    session.scalar.side_effect = scalar
+    session_cm = MagicMock()
+    session_cm.__aenter__ = AsyncMock(return_value=session)
+    session_cm.__aexit__ = AsyncMock(return_value=False)
+    return MagicMock(return_value=session_cm)
+
+
+@asynccontextmanager
+async def _mcp_app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async with mcp_lifespan():
+        yield
+
+
+def _mcp_call(client: Any, *, method: str, params: dict[str, Any], req_id: int) -> dict[str, Any]:
+    response = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _where(stmt: Any) -> tuple[str, list[Any]]:
+    compiled = stmt.whereclause.compile(dialect=postgresql.dialect())
+    return str(compiled), list(compiled.params.values())
+
+
+def test_mcp_tools_list_and_call_drop_the_owner_only_in_handler_mode(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Any] = []
+    maker = _mcp_session_maker(seen)
+    monkeypatch.setattr(auth_handlers, "get_auth_instance", lambda: _admit_everyone())
+    monkeypatch.setattr(mcp_adapter, "_authenticate_scope", AsyncMock(return_value=User(identity="alice")))
+    monkeypatch.setattr(mcp_adapter, "_get_session_maker", lambda: maker)
+    monkeypatch.setattr(runs, "_get_session_maker", lambda: maker)
+    monkeypatch.setattr(mcp_adapter, "delete_thread_by_id", AsyncMock())
+    monkeypatch.setattr(mcp_adapter, "_extract_graph_schemas", lambda graph: {"input_schema": {"type": "object"}})
+    langgraph_service = MagicMock(get_graph_for_validation=AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr(mcp_adapter, "get_langgraph_service", lambda: langgraph_service)
+    app = create_test_app(include_runs=False, include_threads=False)
+    app.router.lifespan_context = _mcp_app_lifespan
+    mount_mcp(app, cors_config={"allow_origins": ["*"]})
+
+    with make_client(app) as client:
+        listed = _mcp_call(client, method="tools/list", params={}, req_id=1)
+        search_where = _where(seen[-1])
+        called = _mcp_call(client, method="tools/call", params={"name": "Team_Bot", "arguments": {}}, req_id=2)
+        lookup_where = _where(seen[-1])
+
+    assert [tool["name"] for tool in listed["result"]["tools"]] == ["Team_Bot"]
+    assert called["error"]["code"] == -32602
+    assert "Assistant 'a-1' not found" in called["error"]["message"]
+    for where, params in (search_where, lookup_where):
+        if mode == "owner":
+            assert "assistant.user_id" in where and "alice" in params
+        else:
+            assert "user_id" not in where
+    assert "a-1" in lookup_where[1]

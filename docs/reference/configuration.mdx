@@ -443,6 +443,7 @@ Aegra calls it once for every thread it deletes, after the delete commits, on ev
 - `POST /threads/prune`, with or without `thread_ids`, for each thread it deletes
 - the [thread TTL](/guides/threads-and-state#thread-ttl) sweep with the `delete` strategy
 - the cleanup of a stateless run's thread, a stateless cron firing included
+- the cleanup of the thread an [MCP](/guides/mcp) `tools/call` runs on
 
 Nothing is called for a delete that did not happen: a missing thread (`404`), a failed delete, a skipped thread, or a `keep_latest` prune, which keeps the thread.
 

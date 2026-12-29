@@ -4,13 +4,106 @@ Speaks just enough RESP2 for redis-py's cluster client, so failover tests need n
 """
 
 import asyncio
+import json
+import math
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from redis.crc import key_slot
 
+from aegra_api.services.redis_broker import _CLUSTER_MERGE_SCRIPT, _is_end_message
+from aegra_api.utils import extract_event_sequence
+
 HOST = "127.0.0.1"
 _KEYED_COMMANDS = ("INCR", "INCRBY", "EXPIRE", "RPUSH", "LTRIM", "LRANGE", "GET", "BLPOP")
+
+
+def replay_message(number: int, name: str = "values") -> str:
+    """A buffered event, spelled the way the broker writes it."""
+    return json.dumps({"event_id": f"run-1_event_{number}", "payload": [name, number]})
+
+
+# What the merge must do: buffer before, missed events, buffer after. Checked against merge_replay() in the
+# unit tests and against the script on a real Redis in the e2e tests, so the two cannot drift apart.
+MERGE_CASES: dict[str, tuple[list[str], list[str], list[str]]] = {
+    "into an empty buffer": (
+        [],
+        [replay_message(1), replay_message(2)],
+        [replay_message(1), replay_message(2)],
+    ),
+    "after older events": (
+        [replay_message(1)],
+        [replay_message(2), replay_message(3)],
+        [replay_message(1), replay_message(2), replay_message(3)],
+    ),
+    "between events of another worker": (
+        [replay_message(number) for number in (1, 3, 5, 10)],
+        [replay_message(2), replay_message(4), replay_message(9)],
+        [replay_message(number) for number in (1, 2, 3, 4, 5, 9, 10)],
+    ),
+    "before an end event with a higher sequence": (
+        [replay_message(1), replay_message(9, "end")],
+        [replay_message(2)],
+        [replay_message(1), replay_message(2), replay_message(9, "end")],
+    ),
+    "before an end event with a lower sequence": (
+        [replay_message(1, "end")],
+        [replay_message(2)],
+        [replay_message(2), replay_message(1, "end")],
+    ),
+    "with an end event of its own": (
+        [replay_message(1), replay_message(4)],
+        [replay_message(2), replay_message(3, "end")],
+        [replay_message(1), replay_message(2), replay_message(4), replay_message(3, "end")],
+    ),
+    "again after a lost reply": (
+        [replay_message(number) for number in (1, 2, 3, 4)],
+        [replay_message(1), replay_message(3), replay_message(5)],
+        [replay_message(number) for number in (1, 2, 3, 4, 5)],
+    ),
+    "around a time-based fallback id": (
+        [replay_message(1), replay_message(1_798_538_400_001)],
+        [replay_message(2), replay_message(1_798_538_400_000)],
+        [replay_message(number) for number in (1, 2, 1_798_538_400_000, 1_798_538_400_001)],
+    ),
+    "into a buffer that is out of order, whose own order stays": (
+        [replay_message(1), replay_message(1_798_538_400_000), replay_message(3)],
+        [replay_message(2), replay_message(1_798_538_400_001)],
+        [replay_message(number) for number in (1, 2, 1_798_538_400_000, 3, 1_798_538_400_001)],
+    ),
+    "with a second end event": (
+        [replay_message(1), replay_message(4, "end")],
+        [replay_message(2), replay_message(3, "end")],
+        [replay_message(1), replay_message(2), replay_message(4, "end"), replay_message(3, "end")],
+    ),
+    "next to a payload that only mentions an end event": (
+        [replay_message(1, '", "payload": ["end"'), replay_message(3)],
+        [replay_message(2)],
+        [replay_message(1, '", "payload": ["end"'), replay_message(2), replay_message(3)],
+    ),
+}
+
+
+def merge_replay(stored: Sequence[str], missed: Sequence[str]) -> list[str]:
+    """Python stand-in for the broker's merge script, which only a real Redis can run. It takes the same
+    steps: sorting the whole buffer would hide what the script does to one that is out of order.
+    """
+
+    def _place(message: str) -> float:
+        return math.inf if _is_end_message(message) else extract_event_sequence(json.loads(message)["event_id"])
+
+    buffer, later, seen = list(stored), [], set()
+    for message in missed:
+        place = _place(message)
+        while buffer and _place(buffer[-1]) >= place:
+            later.append(buffer.pop())
+            seen.add(later[-1])
+        if message not in seen:
+            while later and _place(later[-1]) <= place:
+                buffer.append(later.pop())
+            buffer.append(message)
+    return [*buffer, *reversed(later)]
 
 
 def _bulk(value: str) -> bytes:
@@ -113,7 +206,7 @@ class FakeNode:
         if command == "PUBLISH":
             return self.cluster.publish(args[0], args[1])
         if command == "EVAL":
-            return self._redirect(args[2], asking=asking) or self.cluster.append_to_replay(args[2:])
+            return self._redirect(args[2], asking=asking) or self.cluster.write_replay(args[0], args[2:])
         if command in _KEYED_COMMANDS:
             return self._redirect(args[0], asking=asking) or self.cluster.execute(command, args)
         return b"+OK\r\n"
@@ -195,10 +288,11 @@ class FakeRedisCluster:
             writer.write(_array([_bulk("message"), _bulk(channel), _bulk(message)]))
         return b":%d\r\n" % len(writers)
 
-    def append_to_replay(self, args: list[str]) -> bytes:
-        """Stands in for the broker's only script, applied as one step like on a real server."""
+    def write_replay(self, script: str, args: list[str]) -> bytes:
+        """Stands in for the broker's two scripts, each applied as one step like on a real server."""
         key, _start, _ttl, *messages = args
-        self.lists[key].extend(messages)
+        stored = self.lists[key]
+        self.lists[key] = merge_replay(stored, messages) if script == _CLUSTER_MERGE_SCRIPT else [*stored, *messages]
         self.expiring.add(key)
         return b"$-1\r\n"
 

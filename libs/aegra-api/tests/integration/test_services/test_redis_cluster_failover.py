@@ -14,7 +14,7 @@ from aegra_api.core.redis_manager import REDIS_ERRORS, RedisManager
 from aegra_api.services import redis_broker
 from aegra_api.services.event_streaming import session as session_module
 from aegra_api.services.event_streaming.session import ThreadEventSession
-from aegra_api.services.redis_broker import RedisBrokerManager
+from aegra_api.services.redis_broker import RedisBrokerManager, RedisRunBroker
 from aegra_api.utils import extract_event_sequence
 from tests.fixtures.fake_redis_cluster import HOST, FakeNode, FakeRedisCluster
 
@@ -371,6 +371,39 @@ async def test_events_missed_by_the_replay_shard_are_stored_in_order_once_it_is_
     ]
 
 
+async def test_replay_keeps_its_order_when_another_worker_takes_over_before_the_save(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await connect(cluster.layout)
+    first_worker, second_worker = RedisBrokerManager(), RedisBrokerManager()
+    run_finished = asyncio.Event()
+    save = RedisRunBroker._save_batch
+
+    async def _save_once_the_run_finished(broker: RedisRunBroker, batch: list[str]) -> None:
+        await run_finished.wait()
+        await save(broker, batch)
+
+    monkeypatch.setattr(RedisRunBroker, "_save_batch", _save_once_the_run_finished)
+    run_id, node = _run_id_on_shards(cluster, down=[first_worker._cache_prefix], up=first_worker._counter_prefix)
+    await _emit(first_worker, run_id, ("values", 0))
+    await node.stop()
+    await _emit(first_worker, run_id, ("values", 1))
+    await node.start()
+
+    await _emit(second_worker, run_id, ("values", 2))
+    await _emit(second_worker, run_id, ("end", {"status": "success"}))
+    run_finished.set()
+    await _wait_until(lambda: not first_worker.get_or_create_broker(run_id)._unsaved)
+
+    replayed = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
+    assert [payload for _, payload in replayed] == [
+        ("values", 0),
+        ("values", 1),
+        ("values", 2),
+        ("end", {"status": "success"}),
+    ]
+
+
 async def test_v2_cursor_issued_during_an_outage_does_not_hide_a_later_run(
     cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -415,14 +448,13 @@ async def test_v2_cursor_issued_during_an_outage_does_not_hide_a_later_run(
     assert [envelope["params"]["data"] for envelope in resumed] == [{"payload": "new"}]
 
 
-async def test_replay_write_that_loses_its_reply_keeps_its_expiry_and_is_read_once(
+async def test_replay_write_that_loses_its_reply_keeps_its_expiry_and_is_stored_once(
     cluster: FakeRedisCluster, connect: ConnectManager
 ) -> None:
     await connect(cluster.layout)
     manager = RedisBrokerManager()
     run_id, node = _run_id_on_shards(cluster, down=[manager._cache_prefix], up=manager._counter_prefix)
     cache_key = f"{manager._cache_prefix}{run_id}"
-    # Two applied writes whose replies are lost make the retries repeat events that are not adjacent.
     for value in (0, 1):
         node.dies_after_replay_write = True
         await _emit(manager, run_id, ("values", value))
@@ -434,7 +466,7 @@ async def test_replay_write_that_loses_its_reply_keeps_its_expiry_and_is_read_on
 
     replayed = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
 
-    assert len(cluster.lists[cache_key]) > 3, "no write was repeated, so nothing was de-duplicated"
+    assert len(cluster.lists[cache_key]) == 3
     assert [payload for _, payload in replayed] == [("values", 0), ("values", 1), ("values", 2)]
 
 

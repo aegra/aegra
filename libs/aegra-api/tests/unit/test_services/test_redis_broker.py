@@ -2,9 +2,10 @@
 
 import asyncio
 import contextlib
+import itertools
 import json
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,7 @@ from redis.exceptions import RedisClusterException
 
 from aegra_api.services import redis_broker as redis_broker_module
 from aegra_api.services.redis_broker import (
+    _CLUSTER_MERGE_SCRIPT,
     _PUT_MAX_ATTEMPTS,
     _REPLAY_MAX_EVENTS,
     _REPLAY_TTL_SECONDS,
@@ -30,6 +32,7 @@ from aegra_api.services.redis_broker import (
 )
 from aegra_api.settings import settings
 from aegra_api.utils import extract_event_sequence
+from tests.fixtures.fake_redis_cluster import MERGE_CASES, merge_replay, replay_message
 
 
 class TestSerializationHelpers:
@@ -861,28 +864,53 @@ class TestCancelBroadcastOrigin:
 
 
 class _ReplayShard:
-    """Records the event ids of each replay write, and fails the writes while it is down."""
+    """Holds one replay list, records the event ids of each write, and fails while it is down."""
 
     def __init__(self) -> None:
         self.down = True
-        self.newest: list[str] = []
+        self.messages: list[str] = []
         self.writes: list[list[str]] = []
         self.published = 0
-        self.client = MagicMock(spec=RedisCluster, execute_command=self._execute, lrange=self._lrange)
+        self.client = MagicMock(
+            spec=RedisCluster,
+            execute_command=self._execute,
+            lrange=self._lrange,
+        )
 
-    async def _lrange(self, *_args: Any) -> list[str]:
+    @property
+    def event_ids(self) -> list[str]:
+        return self._ids(self.messages)
+
+    @staticmethod
+    def _ids(messages: Sequence[str]) -> list[str]:
+        return [json.loads(message)["event_id"] for message in messages]
+
+    async def _lrange(self, _key: str, start: int, _end: int) -> list[str]:
         if self.down:
             raise RedisConnectionError("replay shard down")
-        return self.newest
+        return self.messages[start:]
 
-    async def _execute(self, command: str, *args: Any) -> None:
+    async def _execute(self, command: str, *args: Any) -> int:
         if command != "EVAL":
             self.published += 1
-            return
+            return 1
         await asyncio.sleep(0)
         if self.down:
             raise RedisConnectionError("replay shard down")
-        self.writes.append([json.loads(message)["event_id"] for message in args[5:]])
+        script, _key_count, _key, _start, _ttl, *messages = args
+        if script == _CLUSTER_MERGE_SCRIPT:
+            self.messages = merge_replay(self.messages, messages)
+        else:
+            self.messages.extend(messages)
+        self.writes.append(self._ids(messages))
+        return 1
+
+
+@pytest.mark.parametrize(("stored", "missed", "expected"), MERGE_CASES.values(), ids=MERGE_CASES)
+def test_merge_stand_in_follows_the_cases_the_script_is_checked_against(
+    stored: list[str], missed: list[str], expected: list[str]
+) -> None:
+    assert merge_replay(stored, missed) == expected
 
 
 class TestSavingMissedEvents:
@@ -899,7 +927,7 @@ class TestSavingMissedEvents:
 
     async def _put(self, broker: RedisRunBroker, *numbers: int) -> None:
         for number in numbers:
-            await broker.put(f"evt-{number}", ("values", number))
+            await broker.put(f"run-1_event_{number}", ("values", number))
 
     async def _finish_saving(self, broker: RedisRunBroker) -> None:
         async with asyncio.timeout(5):
@@ -934,7 +962,7 @@ class TestSavingMissedEvents:
         await self._finish_saving(broker)
         await self._put(broker, 4)
 
-        assert shard.writes == [["evt-1", "evt-2"], ["evt-3"], ["evt-4"]]
+        assert shard.writes == [["run-1_event_1", "run-1_event_2"], ["run-1_event_3"], ["run-1_event_4"]]
 
     @pytest.mark.asyncio
     async def test_queue_overflowing_during_a_save_loses_only_the_oldest(
@@ -946,25 +974,111 @@ class TestSavingMissedEvents:
         await self._put(broker, 1, 2)
         append = shard.client.execute_command
 
-        async def _append_while_the_run_goes_on(command: str, *args: Any) -> None:
-            await append(command, *args)
+        async def _append_while_the_run_goes_on(command: str, *args: Any) -> int:
+            reply = await append(command, *args)
             if command == "EVAL" and len(shard.writes) == 1:
                 await self._put(broker, 3)
+            return reply
 
         shard.client.execute_command = _append_while_the_run_goes_on
         shard.down = False
         await self._finish_saving(broker)
 
-        assert shard.writes == [["evt-1"], ["evt-2"], ["evt-3"]]
+        assert shard.writes == [["run-1_event_1"], ["run-1_event_2"], ["run-1_event_3"]]
 
     @pytest.mark.asyncio
-    async def test_nothing_is_added_after_an_end_event_from_another_worker(
+    async def test_events_are_written_the_way_the_merge_script_reads_them(
         self, shard: _ReplayShard, broker: RedisRunBroker
     ) -> None:
-        """Subscribers detect a finished run by its last buffered event."""
-        await self._put(broker, 1)
-        shard.newest = [json.dumps({"event_id": "evt-9", "payload": ["end", {"status": "success"}]})]
+        """The script matches on the raw text, so another key order or spacing would break the sorting."""
+        shard.down = False
 
+        await self._put(broker, 7)
+
+        assert shard.messages == [replay_message(7)]
+
+    @pytest.mark.asyncio
+    async def test_missed_event_goes_before_later_ones_from_another_worker(
+        self, shard: _ReplayShard, broker: RedisRunBroker
+    ) -> None:
+        shard.messages = [replay_message(1)]
+        await self._put(broker, 2, 4)
+        shard.messages += [replay_message(3), replay_message(5)]
+
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.event_ids == [f"run-1_event_{number}" for number in range(1, 6)]
+
+    @pytest.mark.parametrize("end_number", [1, 9])
+    @pytest.mark.asyncio
+    async def test_end_event_from_another_worker_stays_last(
+        self, shard: _ReplayShard, broker: RedisRunBroker, end_number: int
+    ) -> None:
+        """Subscribers detect a finished run by its last buffered event, whatever its sequence is."""
+        await self._put(broker, 2)
+        shard.messages = [replay_message(end_number, "end")]
+
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.event_ids == ["run-1_event_2", f"run-1_event_{end_number}"]
+
+    @pytest.mark.asyncio
+    async def test_events_are_saved_while_another_worker_never_stops_writing(
+        self, shard: _ReplayShard, broker: RedisRunBroker
+    ) -> None:
+        """The other worker writes between any two commands, so a save must not depend on what it read before."""
+        shard.messages = [replay_message(1), replay_message(4)]
+        await self._put(broker, 2, 3)
+        read, execute = shard.client.lrange, shard.client.execute_command
+        later = itertools.count(5)
+
+        async def _read_then_write_elsewhere(*args: Any) -> list[str]:
+            messages = await read(*args)
+            shard.messages.append(replay_message(next(later)))
+            return messages
+
+        async def _execute_then_write_elsewhere(*args: Any) -> int:
+            reply = await execute(*args)
+            shard.messages.append(replay_message(next(later)))
+            return reply
+
+        shard.client.lrange = _read_then_write_elsewhere
+        shard.client.execute_command = _execute_then_write_elsewhere
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.event_ids == [f"run-1_event_{number}" for number in range(1, next(later))]
+
+    @pytest.mark.asyncio
+    async def test_save_that_lost_its_reply_does_not_repeat_the_events(
+        self, shard: _ReplayShard, broker: RedisRunBroker
+    ) -> None:
+        await self._put(broker, 1, 2)
+        execute = shard.client.execute_command
+
+        async def _apply_without_a_reply(command: str, *args: Any) -> int:
+            await execute(command, *args)
+            shard.client.execute_command = execute
+            raise RedisConnectionError("connection lost before the reply")
+
+        shard.client.execute_command = _apply_without_a_reply
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.event_ids == ["run-1_event_1", "run-1_event_2"]
+
+    @pytest.mark.asyncio
+    async def test_expired_events_are_not_saved_when_the_shard_comes_back(
+        self, shard: _ReplayShard, broker: RedisRunBroker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Storing them would also give the whole buffer a new expiry."""
+        monkeypatch.setattr(redis_broker_module, "_SAVE_RETRY_SECONDS", 0.05)
+        await self._put(broker, 1)
+        await asyncio.sleep(0.01)
+
+        broker._save_deadline = asyncio.get_running_loop().time()
         shard.down = False
         await self._finish_saving(broker)
 
@@ -981,7 +1095,7 @@ class TestSavingMissedEvents:
         shard.down = False
         await self._put(broker, 2)
 
-        assert shard.writes == [["evt-2"]]
+        assert shard.writes == [["run-1_event_2"]]
 
     @pytest.mark.asyncio
     async def test_stopping_the_manager_ends_the_saving(self, shard: _ReplayShard, broker: RedisRunBroker) -> None:

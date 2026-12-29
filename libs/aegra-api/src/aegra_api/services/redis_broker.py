@@ -14,7 +14,7 @@ import json
 import random
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable
 from itertools import islice
 from typing import Any
 from uuid import uuid4
@@ -46,7 +46,36 @@ _REPLAY_MAX_EVENTS = 10_000
 # Append, trim and expire in one step, so a node lost midway cannot leave a buffer that never expires.
 # Not MULTI: redis-py does not refresh the topology when a cluster transaction times out.
 _CLUSTER_APPEND_SCRIPT = """
-for i = 3, #ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end
+redis.call('RPUSH', KEYS[1], ARGV[3])
+redis.call('LTRIM', KEYS[1], ARGV[1], -1)
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+"""
+# Put missed events at their place in the sequence, before the later ones another worker may have stored.
+# One step on the server: a separate read would go stale each time that worker writes again.
+_CLUSTER_MERGE_SCRIPT = """
+-- Subscribers look for the end event in last place, whatever its sequence is.
+local function order(raw)
+  if string.find(raw, '^{"event_id": "[^"]*", "payload": %["end"') then return math.huge end
+  return tonumber(string.match(raw, '^{"event_id": "[^"]*_event_(%d+)"')) or 0
+end
+local later, seen = {}, {}
+for i = 3, #ARGV do
+  local place = order(ARGV[i])
+  local last = redis.call('LINDEX', KEYS[1], -1)
+  while last and order(last) >= place do
+    later[#later + 1] = redis.call('RPOP', KEYS[1])
+    seen[last] = true
+    last = redis.call('LINDEX', KEYS[1], -1)
+  end
+  -- Already there when an earlier attempt was applied but lost its reply.
+  if not seen[ARGV[i]] then
+    while #later > 0 and order(later[#later]) <= place do
+      redis.call('RPUSH', KEYS[1], table.remove(later))
+    end
+    redis.call('RPUSH', KEYS[1], ARGV[i])
+  end
+end
+while #later > 0 do redis.call('RPUSH', KEYS[1], table.remove(later)) end
 redis.call('LTRIM', KEYS[1], ARGV[1], -1)
 redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
@@ -287,7 +316,7 @@ class RedisRunBroker(BaseRunBroker):
         if isinstance(client, RedisCluster):
             # The counter may sit on another shard, whose outage must not fail this write.
             # allocate_event_id() already advances it for every event.
-            await self._append_on_cluster(client, [message])
+            await self._write_on_cluster(client, _CLUSTER_APPEND_SCRIPT, message)
             return
         pipe = client.pipeline()
         pipe.rpush(self._cache_key, message)
@@ -296,17 +325,6 @@ class RedisRunBroker(BaseRunBroker):
         pipe.incr(self._counter_key)
         pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
         await pipe.execute()
-
-    async def _append_on_cluster(self, client: aioredis.Redis | RedisCluster, messages: Sequence[str]) -> None:
-        await client.execute_command(
-            "EVAL",
-            _CLUSTER_APPEND_SCRIPT,
-            1,
-            self._cache_key,
-            -_REPLAY_MAX_EVENTS,
-            _REPLAY_TTL_SECONDS,
-            *messages,
-        )
 
     def _save_later(self, message: str) -> None:
         """Queue an event the replay buffer missed. A gap would shift the positions that v2 clients
@@ -323,14 +341,15 @@ class RedisRunBroker(BaseRunBroker):
         """Retry the queued events, oldest first, until they are stored or would have expired anyway."""
         logger.warning(f"Replay shard unavailable, saving events of run {self.run_id} in the background")
         while self._unsaved:
+            if asyncio.get_running_loop().time() >= self._save_deadline:
+                logger.error(f"Gave up saving {len(self._unsaved)} events of run {self.run_id}")
+                self._unsaved.clear()
+                return
             batch = list(islice(self._unsaved, _CLUSTER_APPEND_BATCH))
             try:
                 await self._save_batch(batch)
             except _BROKER_ERRORS as e:
-                if asyncio.get_running_loop().time() > self._save_deadline:
-                    logger.error(f"Gave up saving {len(self._unsaved)} events of run {self.run_id}: {e}")
-                    self._unsaved.clear()
-                    return
+                logger.debug(f"Replay shard still unavailable for run {self.run_id}: {e}")
                 await asyncio.sleep(_SAVE_RETRY_SECONDS)
                 continue
             # Not a plain count: a full queue may have dropped some of these while they were being saved.
@@ -339,13 +358,14 @@ class RedisRunBroker(BaseRunBroker):
                 self._unsaved.popleft()
         logger.info(f"Saved the missed events of run {self.run_id}")
 
-    async def _save_batch(self, batch: Sequence[str]) -> None:
+    async def _save_batch(self, batch: list[str]) -> None:
         client = redis_manager.get_client()
-        newest = await client.lrange(self._cache_key, -1, -1)  # type: ignore[invalid-await]
-        # Another worker may have taken the run over and finished it. Subscribers look for the end
-        # event in last place, so nothing may follow it.
-        if not newest or not _is_end_message(newest[0]):
-            await self._append_on_cluster(client, batch)
+        await self._write_on_cluster(client, _CLUSTER_MERGE_SCRIPT, *batch)
+
+    async def _write_on_cluster(self, client: aioredis.Redis | RedisCluster, script: str, *messages: str) -> None:
+        await client.execute_command(
+            "EVAL", script, 1, self._cache_key, -_REPLAY_MAX_EVENTS, _REPLAY_TTL_SECONDS, *messages
+        )
 
     async def _publish_event(self, message: str) -> None:
         """Broadcast the event to live subscribers."""
@@ -469,8 +489,8 @@ class RedisRunBroker(BaseRunBroker):
             data = json.loads(raw)
             event_id: str = data["event_id"]
 
-            # Retries are at-least-once: a write that timed out after Redis applied it is sent again,
-            # on a cluster as a whole batch. event_ids are unique per event, so a repeat is a duplicate.
+            # Retries are at-least-once: a write that timed out after Redis applied it is sent again.
+            # event_ids are unique per event, so a repeat is a duplicate.
             if event_id in seen:
                 continue
             seen.add(event_id)

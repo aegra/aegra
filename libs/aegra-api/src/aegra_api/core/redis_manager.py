@@ -41,6 +41,16 @@ class AskSafeRedisCluster(RedisCluster):
     CLUSTER SLOTS omits such a node, so redis-py finds no entry for it and raises AttributeError.
     """
 
+    async def initialize(self) -> RedisCluster:
+        try:
+            return await super().initialize()
+        except (RedisConnectionError, RedisTimeoutError):
+            # Older clients retry COMMAND on the same dead default primary after refreshing slots.
+            primaries = self.get_primaries()
+            if primaries:
+                self.nodes_manager.move_node_to_end_of_cached_nodes(primaries[0].name)
+            raise
+
     def get_node(
         self,
         host: str | None = None,

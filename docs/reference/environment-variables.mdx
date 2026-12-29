@@ -214,7 +214,7 @@ Cluster mode needs redis-py 7.2 or newer, and the server refuses to start with a
 
 `REDIS_CLUSTER_SOCKET_TIMEOUT` (default `5` seconds) bounds the connect and the read of each command on a cluster node. When a node stops answering, the command fails after that long and its retry refreshes the topology and reaches the promoted replica. The worker's blocking `BLPOP` keeps its own `BLOCKING_SOCKET_TIMEOUT_SECONDS`. The timeout applies per attempt, and `REDIS_RETRY_ATTEMPTS` applies on top.
 
-The seed endpoints in `REDIS_URL` are kept for the life of the process and asked again on every topology refresh. Use a stable DNS name, such as a Kubernetes Service, and Aegra finds the cluster again even after every pod has come back with a new IP.
+The seed endpoints in `REDIS_URL` are kept for the life of the process and asked again on every topology refresh. Use a stable DNS name, such as a Kubernetes Service, and Aegra finds the cluster again even after every pod has come back with a new IP. If discovery picks an unresponsive default primary, the next attempt tries other primaries first.
 
 SSE subscribers and the cancel listener leave a node that has gone away or stopped answering, and connect to another one. A node that hangs without closing the connection is noticed by the health-check `PING`: after `REDIS_HEALTH_CHECK_INTERVAL` seconds without traffic plus `REDIS_CLUSTER_SOCKET_TIMEOUT`, or about 35 seconds with the defaults. Setting `REDIS_HEALTH_CHECK_INTERVAL=0` turns this check off.
 

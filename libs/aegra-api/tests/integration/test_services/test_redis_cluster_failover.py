@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from redis.asyncio.cluster import RedisCluster
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from aegra_api.core import redis_manager as redis_manager_module
@@ -150,6 +151,37 @@ async def test_clients_recover_through_the_seed_after_every_node_is_replaced(
             pytest.fail("the client never found the new nodes")
 
     assert cluster.lists["queue"].count("after") == 2
+
+
+async def test_healthy_shard_stays_reachable_when_two_other_primaries_fail(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    cluster.layout.append(await cluster.add_node())
+    client = (await connect(cluster.layout)).get_client()
+    assert isinstance(client, RedisCluster)
+    default, other, healthy = cluster.layout
+    assert client.get_default_node().port == default.port
+    keys = {
+        node.port: next(key for index in range(1000) if cluster.owner_of_key(key := f"key-{index}") is node)
+        for node in (other, healthy)
+    }
+    await client.incr(keys[healthy.port])
+
+    await default.stop()
+    await other.stop()
+    with pytest.raises(REDIS_ERRORS):
+        await client.get(keys[other.port])
+
+    async with asyncio.timeout(_DEADLINE):
+        for attempt in range(len(cluster.layout)):
+            try:
+                value = await client.get(keys[healthy.port])
+            except REDIS_ERRORS:
+                if attempt == len(cluster.layout) - 1:
+                    raise
+            else:
+                assert value == "1"
+                break
 
 
 async def test_timed_out_blpop_is_sent_once(cluster: FakeRedisCluster, connect: ConnectManager) -> None:

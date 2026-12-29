@@ -1035,7 +1035,7 @@ class _ReplayShard:
             return self.counter
         if self.down:
             raise RedisConnectionError("replay shard down")
-        _start, _ttl, *messages = arguments
+        messages = arguments[2:]
         if script == _CLUSTER_MERGE_SCRIPT:
             self.messages = merge_replay(self.messages, messages)
         else:

@@ -531,7 +531,8 @@ async def test_reconnect_replays_available_history_after_an_earlier_run_expires(
         try:
             await manager.initialize()
             cache_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}cache:{completed[0]}"
-            assert await manager.get_client().delete(cache_key) == 1
+            deleted = await manager.get_client().delete(cache_key)
+            assert deleted == 1
         finally:
             await manager.close()
         resumed = await _read_completions(http, 1, initial[-1]["seq"])

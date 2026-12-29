@@ -8,8 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi import FastAPI, HTTPException
-from mcp.shared.exceptions import McpError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS
 from starlette.responses import StreamingResponse
 
 from aegra_api.adapters import mcp_adapter
@@ -28,6 +27,11 @@ from aegra_api.adapters.mcp_adapter import (
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
 from aegra_api.services.run_waiters import ERROR_KEY
+
+
+def _wire(result: Any) -> dict[str, Any]:
+    """The result as clients receive it: SDK 1.x and 2.x name the Python attributes differently."""
+    return result.model_dump(by_alias=True, exclude_none=True)
 
 
 def _assistant(*, assistant_id: str = "a1", name: str = "Support Bot", graph_id: str = "agent") -> Assistant:
@@ -58,6 +62,33 @@ def test_clean_tool_name_falls_back_when_empty() -> None:
     assert clean_tool_name("!!!") == "assistant"
 
 
+def test_inline_json_schema_drops_header_annotations_only_from_schemas() -> None:
+    literals = {"enum": [{"x-mcp-header": "a"}], "default": {"x-mcp-header": "a"}}
+    schema = {
+        "type": "object",
+        "properties": {
+            "region": {"$ref": "#/$defs/Region"},
+            "flag": {"type": "string", "x-mcp-header": True},
+            "either": {"anyOf": [{"type": "string", "x-mcp-header": "E"}, {"type": "null"}]},
+            "x-mcp-header": {"type": "string"},
+            "literal": literals,
+        },
+        "required": ["region", "x-mcp-header"],
+        "$defs": {"Region": {"type": "string", "x-mcp-header": "Region"}},
+    }
+    assert mcp_adapter.inline_json_schema(schema) == {
+        "type": "object",
+        "properties": {
+            "region": {"type": "string"},
+            "flag": {"type": "string"},
+            "either": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "x-mcp-header": {"type": "string"},
+            "literal": literals,
+        },
+        "required": ["region", "x-mcp-header"],
+    }
+
+
 def test_parse_tools_cursor_defaults_and_parses() -> None:
     assert parse_tools_cursor(None) == 0
     assert parse_tools_cursor("") == 0
@@ -65,13 +96,13 @@ def test_parse_tools_cursor_defaults_and_parses() -> None:
 
 
 def test_parse_tools_cursor_rejects_non_integer() -> None:
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(mcp_adapter.MCPError) as exc:
         parse_tools_cursor("abc")
     assert exc.value.error.code == INVALID_PARAMS
 
 
 def test_parse_tools_cursor_rejects_unicode_digit() -> None:
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(mcp_adapter.MCPError) as exc:
         parse_tools_cursor("²")
     assert exc.value.error.code == INVALID_PARAMS
 
@@ -225,42 +256,42 @@ def test_origin_allowed_for_missing_cors_star_and_loopback() -> None:
 
 def test_map_wait_body_success_error_timeout_and_interrupted() -> None:
     ok = _map_wait_body({"messages": []})
-    assert ok.isError is False
+    assert _wire(ok)["isError"] is False
     assert json.loads(ok.content[0].text) == {"messages": []}
 
     failed = _map_wait_body({ERROR_KEY: {"error": "Error", "message": "boom"}})
-    assert failed.isError is True
+    assert _wire(failed)["isError"] is True
     payload = json.loads(failed.content[0].text)
     assert payload == {"error": "Error", "message": "boom"}
 
     timed_out = _map_wait_body({ERROR_KEY: {"error": "TimeoutError", "message": "timed out"}})
-    assert timed_out.isError is True
+    assert _wire(timed_out)["isError"] is True
     assert json.loads(timed_out.content[0].text)["error"] == "TimeoutError"
 
     interrupted = _map_wait_body({"__interrupt__": [{"id": "1"}]})
-    assert interrupted.isError is True
+    assert _wire(interrupted)["isError"] is True
     interrupt_payload = json.loads(interrupted.content[0].text)
     assert interrupt_payload["message"] == "Tool paused for human input"
     assert interrupt_payload["interrupts"] == [{"id": "1"}]
 
     # A plain ``interrupts`` key is graph output, not a pause signal.
     plain = _map_wait_body({"interrupts": [{"id": "1"}]})
-    assert plain.isError is False
+    assert _wire(plain)["isError"] is False
 
 
 @pytest.mark.asyncio
 async def test_guarded_maps_http_4xx_keeps_mcp_and_hides_internals() -> None:
-    with pytest.raises(McpError) as invalid:
+    with pytest.raises(mcp_adapter.MCPError) as invalid:
         await _guarded("op", _raise_http(400, "bad field"))
     assert invalid.value.error.code == INVALID_PARAMS
     assert invalid.value.error.message == "bad field"
 
-    with pytest.raises(McpError) as mcp_err:
+    with pytest.raises(mcp_adapter.MCPError) as mcp_err:
         await _guarded("op", _raise_mcp())
     assert mcp_err.value.error.code == INVALID_PARAMS
     assert mcp_err.value.error.message == "already mcp"
 
-    with pytest.raises(McpError) as internal:
+    with pytest.raises(mcp_adapter.MCPError) as internal:
         await _guarded("op", _raise_runtime("SELECT * FROM secrets"))
     assert internal.value.error.code == INTERNAL_ERROR
     assert "SELECT" not in internal.value.error.message
@@ -272,7 +303,7 @@ async def _raise_http(status: int, detail: str) -> None:
 
 
 async def _raise_mcp() -> None:
-    raise McpError(ErrorData(code=INVALID_PARAMS, message="already mcp"))
+    raise mcp_adapter._mcp_error(INVALID_PARAMS, "already mcp")
 
 
 async def _raise_runtime(message: str) -> None:
@@ -343,7 +374,7 @@ async def test_list_tools_with_cursor_past_10000_same_named_assistants_is_fast()
         elapsed = time.perf_counter() - start
 
     assert result.tools == []
-    assert result.nextCursor is None
+    assert "nextCursor" not in _wire(result)
     assert elapsed < 1.0
 
 
@@ -354,7 +385,7 @@ async def test_resolve_tool_over_10000_same_named_assistants_is_fast() -> None:
 
     start = time.perf_counter()
     last = await mcp_adapter._resolve_assistant_for_tool(service, "x_aaaaaaaa_9999")
-    with pytest.raises(McpError) as exc:
+    with pytest.raises(mcp_adapter.MCPError) as exc:
         await mcp_adapter._resolve_assistant_for_tool(service, "missing")
     elapsed = time.perf_counter() - start
 
@@ -400,7 +431,7 @@ async def test_call_tool_for_user_closes_session_before_wait() -> None:
     ):
         result = await mcp_adapter._call_tool_for_user(user, "agent", {"messages": []})
 
-    assert result.isError is False
+    assert _wire(result)["isError"] is False
     assert json.loads(result.content[0].text) == {"ok": True}
     assert order == ["session_exit", "wait_for_run"]
 
@@ -425,7 +456,7 @@ async def test_call_tool_for_user_maps_http_4xx_via_guarded_path() -> None:
             side_effect=HTTPException(status_code=403, detail="denied"),
         ),
         patch("aegra_api.adapters.mcp_adapter.delete_thread_by_id", new_callable=AsyncMock),
-        pytest.raises(McpError) as exc,
+        pytest.raises(mcp_adapter.MCPError) as exc,
     ):
         await _guarded("tools/call", mcp_adapter._call_tool_for_user(user, "agent", {}))
     assert exc.value.error.code == INVALID_PARAMS

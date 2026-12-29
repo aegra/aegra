@@ -84,6 +84,16 @@ jobs:
           POSTGRES_DB: "aegra"
         run: uv run --package aegra-api pytest libs/aegra-api/tests/unit libs/aegra-api/tests/integration --cov=libs/aegra-api/src --cov-report=xml --cov-report=term
 
+      # The lock holds MCP SDK 1.x because langchain-mcp-adapters requires it.
+      - name: Run the MCP tests on MCP SDK 2.x
+        run: |
+          for sdk in "mcp==2.3.0" "mcp>=2.3,<3"; do
+            uv run --package aegra-api --with "$sdk" python -m pytest \
+              libs/aegra-api/tests/unit/test_adapters \
+              libs/aegra-api/tests/unit/test_main.py \
+              libs/aegra-api/tests/integration/test_mcp_endpoint.py
+          done
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:

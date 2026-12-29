@@ -21,8 +21,7 @@ import structlog
 from fastapi import FastAPI, HTTPException
 from mcp.server.lowlevel.server import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.shared.exceptions import McpError
-from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ErrorData
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.types import Receive, Scope, Send
@@ -41,6 +40,18 @@ from aegra_api.services.assistant_service import AssistantService, _extract_grap
 from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_cleanup import _CLEANUP_ERRORS, delete_thread_by_id
 from aegra_api.services.run_waiters import ERROR_KEY
+
+# SDK 2.x renamed the exception and takes lowlevel handlers in the ``Server`` constructor.
+# The lock holds 1.x, so the type checker cannot see the 2.x names.
+# Result types need no branch: both majors accept and emit the camelCase wire names.
+try:
+    from mcp.shared.exceptions import MCPError  # ty: ignore[unresolved-import]
+except ImportError:
+    from mcp.shared.exceptions import McpError as MCPError
+
+    _SDK_V2 = False
+else:
+    _SDK_V2 = True
 
 logger = structlog.get_logger(__name__)
 
@@ -119,10 +130,32 @@ def parse_tools_cursor(cursor: str | None) -> int:
     try:
         offset = int(cursor)
     except ValueError as exc:
-        raise McpError(ErrorData(code=INVALID_PARAMS, message="cursor must be a non-negative integer string")) from exc
+        raise _invalid_params("cursor must be a non-negative integer string") from exc
     if offset < 0:
-        raise McpError(ErrorData(code=INVALID_PARAMS, message="cursor must be a non-negative integer string"))
+        raise _invalid_params("cursor must be a non-negative integer string")
     return offset
+
+
+def _drop_header_annotations(schema: Any) -> Any:
+    """Remove ``x-mcp-header`` from a schema; it asks clients to send a header ``/mcp`` does not check.
+
+    A property with that name, and literal data that contains it, stay as they are.
+    """
+    if isinstance(schema, list):
+        return [_drop_header_annotations(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    cleaned: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "x-mcp-header":
+            continue
+        if key in ("const", "enum", "default", "examples"):
+            cleaned[key] = value
+        elif key in ("properties", "patternProperties", "dependentSchemas") and isinstance(value, dict):
+            cleaned[key] = {name: _drop_header_annotations(child) for name, child in value.items()}
+        else:
+            cleaned[key] = _drop_header_annotations(value)
+    return cleaned
 
 
 def inline_json_schema(schema: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -153,7 +186,7 @@ def inline_json_schema(schema: Mapping[str, Any] | None) -> dict[str, Any]:
             return [_resolve(item, stack) for item in node]
         return node
 
-    resolved = _resolve(root, frozenset())
+    resolved = _drop_header_annotations(_resolve(root, frozenset()))
     if not isinstance(resolved, dict):
         return dict(_GENERIC_INPUT_SCHEMA)
     if resolved.get("type") != "object":
@@ -172,19 +205,25 @@ def _http_detail_message(detail: object) -> str:
     return "Request not allowed"
 
 
-def _invalid_params(message: str) -> McpError:
-    return McpError(ErrorData(code=INVALID_PARAMS, message=message))
+def _mcp_error(code: int, message: str) -> MCPError:
+    if _SDK_V2:
+        return MCPError(code, message)  # ty: ignore[invalid-argument-type, too-many-positional-arguments]
+    return MCPError(mcp_types.ErrorData(code=code, message=message))
 
 
-def _internal_error() -> McpError:
-    return McpError(ErrorData(code=INTERNAL_ERROR, message="Internal error"))
+def _invalid_params(message: str) -> MCPError:
+    return _mcp_error(INVALID_PARAMS, message)
+
+
+def _internal_error() -> MCPError:
+    return _mcp_error(INTERNAL_ERROR, "Internal error")
 
 
 async def _guarded[T](operation: str, awaitable: Awaitable[T]) -> T:
-    """Map HTTP 4xx → INVALID_PARAMS; keep McpError; log everything else as INTERNAL_ERROR."""
+    """Map HTTP 4xx → INVALID_PARAMS; keep MCPError; log everything else as INTERNAL_ERROR."""
     try:
         return await awaitable
-    except McpError:
+    except MCPError:
         raise
     except HTTPException as exc:
         if 400 <= exc.status_code < 500:
@@ -404,26 +443,50 @@ async def _call_tool_for_user(user: User, tool_name: str, arguments: dict[str, A
             logger.exception("mcp_thread_cleanup_failed", thread_id=thread_id)
 
 
+def _require_user() -> User:
+    user = _current_user.get()
+    if user is None:
+        raise _invalid_params("Authentication required")
+    return user
+
+
+async def _handle_list_tools(params: mcp_types.PaginatedRequestParams | None) -> mcp_types.ListToolsResult:
+    cursor = params.cursor if params is not None else None
+    return await _guarded("tools/list", _list_tools_for_user(_require_user(), cursor=cursor))
+
+
+async def _handle_call_tool(params: mcp_types.CallToolRequestParams) -> mcp_types.CallToolResult:
+    return await _guarded("tools/call", _call_tool_for_user(_require_user(), params.name, params.arguments))
+
+
 def _build_mcp_server() -> Server:
+    if _SDK_V2:
+
+        async def _on_list_tools(
+            _ctx: Any, params: mcp_types.PaginatedRequestParams | None
+        ) -> mcp_types.ListToolsResult:
+            return await _handle_list_tools(params)
+
+        async def _on_call_tool(_ctx: Any, params: mcp_types.CallToolRequestParams) -> mcp_types.CallToolResult:
+            return await _handle_call_tool(params)
+
+        # Without get_tool_input_schema the SDK pages through tools/list before every tools/call
+        # to check mirrored headers. inline_json_schema advertises none, so there is nothing to check.
+        return Server(
+            "aegra",
+            on_list_tools=_on_list_tools,  # ty: ignore[unknown-argument]
+            on_call_tool=_on_call_tool,  # ty: ignore[unknown-argument]
+            get_tool_input_schema=lambda _name: None,  # ty: ignore[unknown-argument]
+        )
+
     server: Server = Server("aegra")
 
     @server.list_tools()
     async def _list_tools(req: mcp_types.ListToolsRequest) -> mcp_types.ListToolsResult:
-        user = _current_user.get()
-        if user is None:
-            raise _invalid_params("Authentication required")
-        cursor = req.params.cursor if req.params is not None else None
-        return await _guarded("tools/list", _list_tools_for_user(user, cursor=cursor))
+        return await _handle_list_tools(req.params)
 
     async def _call_tool_handler(req: mcp_types.CallToolRequest) -> mcp_types.ServerResult:
-        user = _current_user.get()
-        if user is None:
-            raise _invalid_params("Authentication required")
-        result = await _guarded(
-            "tools/call",
-            _call_tool_for_user(user, req.params.name, req.params.arguments),
-        )
-        return mcp_types.ServerResult(result)
+        return mcp_types.ServerResult(await _handle_call_tool(req.params))
 
     server.request_handlers[mcp_types.CallToolRequest] = _call_tool_handler
     return server

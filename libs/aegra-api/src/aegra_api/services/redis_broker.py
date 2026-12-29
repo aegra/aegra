@@ -28,7 +28,7 @@ from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS, BaseBrokerManager, BaseRunBroker
 from aegra_api.settings import settings
-from aegra_api.utils import generate_event_id
+from aegra_api.utils import extract_event_sequence, generate_event_id
 
 logger = structlog.getLogger(__name__)
 
@@ -546,11 +546,25 @@ class RedisBrokerManager(BaseBrokerManager):
         """
         client = redis_manager.get_client()
         seq = int(await client.incr(counter_key))
-        last = self._last_sequences.get(run_id, 0)
+        last = self._last_sequences.get(run_id)
+        if last is None:
+            last = await self._last_replayed_sequence(run_id)
         if seq <= last:
             seq = int(await client.incrby(counter_key, last + 1 - seq))
         await client.expire(counter_key, _REPLAY_TTL_SECONDS)
         return seq
+
+    async def _last_replayed_sequence(self, run_id: str) -> int:
+        """Sequence of the newest buffered event. A run taken over from another worker may end on a
+        fallback id, which the shared counter never saw.
+        """
+        try:
+            client = redis_manager.get_client()
+            newest = await client.lrange(f"{self._cache_prefix}{run_id}", -1, -1)  # type: ignore[invalid-await]
+        except _BROKER_ERRORS as e:
+            logger.warning(f"Failed to read the last event of run {run_id}: {e}")
+            return 0
+        return extract_event_sequence(json.loads(newest[0])["event_id"]) if newest else 0
 
     async def _listen_for_cancel_commands(self) -> None:
         """Background task: subscribe to cancel channel with reconnect backoff."""

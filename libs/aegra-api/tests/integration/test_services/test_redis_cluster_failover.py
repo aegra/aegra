@@ -286,3 +286,24 @@ async def test_idle_subscriber_keeps_its_connection_while_the_node_answers(
         await asyncio.sleep(_SOCKET_TIMEOUT * 4)
 
         assert cluster.subscribers[channel] == before
+
+
+async def test_sequence_keeps_increasing_when_another_worker_takes_over_after_an_outage(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    first_worker, second_worker = RedisBrokerManager(), RedisBrokerManager()
+    run_id, counter_node = _run_id_on_shards(
+        cluster, down=[first_worker._counter_prefix], up=first_worker._cache_prefix
+    )
+    await _emit(first_worker, run_id, ("values", {"step": "before"}))
+    await counter_node.stop()
+    await _emit(first_worker, run_id, ("values", {"step": "outage"}))
+    await counter_node.start()
+
+    await _emit(second_worker, run_id, ("values", {"step": "taken over"}))
+
+    events = await second_worker.get_or_create_broker(run_id).replay(None)
+    sequences = [extract_event_sequence(event_id) for event_id, _ in events]
+    assert len(sequences) == 3
+    assert sequences == sorted(set(sequences)), "a consumer drops events whose sequence goes backwards"

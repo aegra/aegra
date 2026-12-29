@@ -752,7 +752,9 @@ class TestRedisBrokerManager:
             counter["value"] += amount
             return counter["value"]
 
-        client = MagicMock(expire=AsyncMock(), incr=AsyncMock(side_effect=_incrby), incrby=_incrby)
+        client = MagicMock(
+            expire=AsyncMock(), incr=AsyncMock(side_effect=_incrby), incrby=_incrby, lrange=AsyncMock(return_value=[])
+        )
 
         with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
             mock_rm.get_client.return_value = client
@@ -961,6 +963,21 @@ class TestRedisClusterBroker:
 
         assert len(pending) == 2
         assert sum(isinstance(result, RedisConnectionError) for result in results) == 3
+
+    @pytest.mark.asyncio
+    async def test_takeover_continues_when_the_replay_buffer_is_unreachable(self) -> None:
+        manager = RedisBrokerManager()
+        client = MagicMock(
+            expire=AsyncMock(),
+            incr=AsyncMock(return_value=6),
+            lrange=AsyncMock(side_effect=RedisConnectionError("replay shard down")),
+        )
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            event_id = await manager.allocate_event_id("run-123")
+
+        assert extract_event_sequence(event_id) == 6
 
     @pytest.mark.asyncio
     async def test_subscribed_on_cluster_closes_owned_pool(self) -> None:

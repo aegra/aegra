@@ -190,7 +190,7 @@ They are only accepted on `rediss+sentinel://`; passing them to the plaintext sc
 
 ### Cluster
 
-For a Redis Cluster or Valkey Cluster (`cluster-enabled yes`), such as Kubernetes `valkey-io/valkey-operator` (`ValkeyCluster`) or managed cloud Cluster Mode deployments, use the `redis+cluster://` scheme:
+For a Redis Cluster (`cluster-enabled yes`), whether self-managed or a managed service with cluster mode enabled, use the `redis+cluster://` scheme. A Valkey Cluster works with the same scheme and settings.
 
 ```bash
 REDIS_URL=redis+cluster://node-a:6379,node-b:6379,node-c:6379/0

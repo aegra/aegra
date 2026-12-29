@@ -167,11 +167,11 @@ If Redis is run by a Sentinel-based operator, point `REDIS_URL` at the sentinels
 
 Use `rediss+sentinel://` to wrap both the discovery and the master connection in TLS. See [Sentinel](/reference/environment-variables#sentinel) for the full URL format, including the certificate-hostname caveat that catches most first attempts.
 
-For Redis Cluster or Valkey Cluster deployments (for example, `valkey-io/valkey-operator` or ElastiCache Cluster Mode Enabled), use `redis+cluster://` (or `rediss+cluster://` for TLS):
+If Redis runs as a cluster, whether self-managed or a managed service such as ElastiCache with cluster mode enabled, use `redis+cluster://` (or `rediss+cluster://` for TLS):
 
 ```yaml
 - name: REDIS_URL
-  value: redis+cluster://valkey-agent:6379/0
+  value: redis+cluster://redis-cluster:6379/0
 ```
 
 Point it at a stable name such as the Service, not at pod IPs: the seeds are how Aegra finds the cluster again after its pods are replaced. See [Cluster](/reference/environment-variables#cluster) for seed host, failover, and TLS options.

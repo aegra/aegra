@@ -5,15 +5,22 @@ from urllib.parse import urlparse
 
 import redis.asyncio as aioredis
 import structlog
+from redis import RedisError
+from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import Sentinel
-from redis.backoff import ExponentialBackoff
+from redis.backoff import ExponentialBackoff, NoBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisClusterException
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from aegra_api.settings import SentinelConfig, settings
+from aegra_api.settings import ClusterConfig, SentinelConfig, settings
 
 logger = structlog.get_logger(__name__)
+
+# RedisClusterException inherits from Exception rather than RedisError in redis-py,
+# so transport/cluster error handlers across the codebase catch both.
+REDIS_ERRORS: tuple[type[Exception], ...] = (RedisError, RedisClusterException)
 
 
 class RedisManager:
@@ -25,9 +32,9 @@ class RedisManager:
 
     def __init__(self) -> None:
         self._pool: aioredis.ConnectionPool | None = None
-        self._client: aioredis.Redis | None = None
+        self._client: aioredis.Redis | RedisCluster | None = None
         self._blocking_pool: aioredis.ConnectionPool | None = None
-        self._blocking_client: aioredis.Redis | None = None
+        self._blocking_client: aioredis.Redis | RedisCluster | None = None
         self._sentinel: Sentinel | None = None
 
     @staticmethod
@@ -124,14 +131,52 @@ class RedisManager:
         )
         self._blocking_pool = self._blocking_client.connection_pool
 
+    def _connect_cluster(self, config: ClusterConfig) -> None:
+        """Build RedisCluster clients for shared and blocking paths from seed endpoints."""
+        auth_tls: dict[str, Any] = {}
+        if config.username is not None:
+            auth_tls["username"] = config.username
+        if config.password is not None:
+            auth_tls["password"] = config.password
+        if config.ssl:
+            auth_tls["ssl"] = True
+            auth_tls.update(config.ssl_options)
+
+        shared_kwargs = self._connection_kwargs()
+        shared_kwargs["max_connections"] = settings.redis.REDIS_MAX_CONNECTIONS
+        shared_kwargs.update(auth_tls)
+        self._client = RedisCluster(
+            startup_nodes=[ClusterNode(host, port) for host, port in config.hosts],
+            **shared_kwargs,
+        )
+
+        # RedisCluster falls back to 3 retries when retry=None; pass Retry(NoBackoff(), 0)
+        # so a timed-out BLPOP is never reissued and _dequeue falls back to Postgres.
+        blocking_kwargs: dict[str, Any] = {
+            "decode_responses": True,
+            "health_check_interval": settings.redis.REDIS_HEALTH_CHECK_INTERVAL,
+            "max_connections": settings.worker.WORKER_COUNT + 2,
+            "socket_timeout": settings.worker.BLOCKING_SOCKET_TIMEOUT_SECONDS,
+            "retry": Retry(NoBackoff(), 0),
+            "retry_on_error": [],
+        }
+        blocking_kwargs.update(auth_tls)
+        self._blocking_client = RedisCluster(
+            startup_nodes=[ClusterNode(host, port) for host, port in config.hosts],
+            **blocking_kwargs,
+        )
+
     async def initialize(self) -> None:
         """Create the connection pool and verify connectivity."""
         if self._client is not None:
             return
 
         sentinel_config = settings.redis.sentinel
+        cluster_config = settings.redis.cluster
         if sentinel_config is not None:
             self._connect_sentinel(sentinel_config)
+        elif cluster_config is not None:
+            self._connect_cluster(cluster_config)
         else:
             self._connect_direct()
 
@@ -144,6 +189,12 @@ class RedisManager:
                 sentinels=[f"{host}:{port}" for host, port in sentinel_config.hosts],
                 master_name=sentinel_config.master_name,
                 tls=sentinel_config.ssl,
+            )
+        elif cluster_config is not None:
+            logger.info(
+                "Redis broker initialized via Cluster",
+                nodes=[f"{host}:{port}" for host, port in cluster_config.hosts],
+                tls=cluster_config.ssl,
             )
         else:
             parsed = urlparse(settings.redis.REDIS_URL)
@@ -170,13 +221,13 @@ class RedisManager:
             self._sentinel = None
         logger.info("Redis broker connections closed")
 
-    def get_client(self) -> aioredis.Redis:
+    def get_client(self) -> aioredis.Redis | RedisCluster:
         """Return the shared async Redis client."""
         if self._client is None:
             raise RuntimeError("Redis not initialized. Set REDIS_BROKER_ENABLED=true and ensure Redis is running.")
         return self._client
 
-    def get_blocking_client(self) -> aioredis.Redis:
+    def get_blocking_client(self) -> aioredis.Redis | RedisCluster:
         """Return the client for blocking commands, whose read timeout outlasts the block."""
         if self._blocking_client is None:
             raise RuntimeError("Redis not initialized. Set REDIS_BROKER_ENABLED=true and ensure Redis is running.")

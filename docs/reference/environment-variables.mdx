@@ -126,7 +126,7 @@ Aegra uses two connection pools: one for SQLAlchemy (metadata) and one for LangG
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis for multi-instance SSE streaming and worker job dispatch |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. `redis+sentinel://` connects through Sentinel -- see below |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. Supports `redis+sentinel://` and `redis+cluster://` -- see below |
 | `REDIS_PASSWORD` | — | Read only by the `docker-compose.yml` that `aegra init` generates: it starts Redis with this password and builds the API container's `REDIS_URL` from it. `aegra init` writes a random one into `.env` |
 | `REDIS_CHANNEL_PREFIX` | `aegra:run:` | Prefix for Redis pub/sub channels |
 | `REDIS_MAX_CONNECTIONS` | `250` | Maximum Redis connection pool size |
@@ -187,6 +187,40 @@ They are only accepted on `rediss+sentinel://`; passing them to the plaintext sc
 
   Aegra will not weaken verification for you. `ssl_check_hostname` is pinned to `true` unless you set it, because redis-py's *async* client defaulted it to `false` before 6.0 and Aegra supports redis-py from 5.0 -- inheriting that default would have turned hostname verification off silently on older installs.
 </Warning>
+
+### Cluster
+
+For a Redis Cluster or Valkey Cluster (`cluster-enabled yes`), such as Kubernetes `valkey-io/valkey-operator` (`ValkeyCluster`) or managed cloud Cluster Mode deployments, use the `redis+cluster://` scheme:
+
+```bash
+REDIS_URL=redis+cluster://node-a:6379,node-b:6379,node-c:6379/0
+```
+
+```text
+redis+cluster://[username:password@]host[:port][,host[:port]...][/0]
+```
+
+| Part | Meaning |
+|------|---------|
+| host list | Comma-separated cluster seed endpoints. Port defaults to `6379`. IPv6 literals take brackets: `[::1]:6379` |
+| `db` | Optional; must be `0` if specified (Cluster mode only supports database `0`) |
+| userinfo | Credentials for the cluster nodes, percent-encoded as in a plain `redis://` URL |
+
+Cluster mode is opt-in and leaves `redis://`, `rediss://`, and `redis+sentinel://` unchanged. Malformed cluster URLs (including non-zero database indexes) are rejected at startup.
+
+#### Cluster TLS
+
+Use the `rediss+cluster://` scheme with the `ssl_*` options supported by `redis.asyncio.cluster.RedisCluster`:
+
+```bash
+REDIS_URL=rediss+cluster://node-a:6379,node-b:6379?ssl_ca_certs=/certs/ca.pem
+```
+
+Supported TLS query parameters: `ssl_cert_reqs`, `ssl_ca_certs`, `ssl_certfile`, `ssl_keyfile`, and `ssl_check_hostname` (defaults to `true`). Passing TLS options on plaintext `redis+cluster://` is rejected at startup.
+
+<Note>
+  As with Sentinel, if your cluster announces pod IPs in `CLUSTER SLOTS` rather than hostnames covered by the server certificate, configure hostname announcement (e.g. `cluster-preferred-endpoint-type hostname`), include IP SANs, or explicitly pass `ssl_check_hostname=false`.
+</Note>
 
 ## Workers
 

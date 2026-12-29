@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import redis.asyncio as aioredis
+from redis.asyncio.cluster import RedisCluster
 from redis.asyncio.connection import SSLConnection
 from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import (
@@ -622,3 +623,125 @@ class TestRedisManagerSentinelTLS:
         manager._client = None
         manager._pool = None
         manager._sentinel = None
+
+
+class TestRedisClusterManager:
+    """Test RedisManager with redis+cluster:// and rediss+cluster:// URLs."""
+
+    @staticmethod
+    def _use_cluster_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_URL", url)
+
+    def test_real_cluster_object_accepts_our_kwargs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Build genuine RedisCluster instances to catch any invalid redis-py kwargs."""
+        self._use_cluster_url(monkeypatch, "redis+cluster://u:pw@a.example:6379,b.example:6380/0")
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_HEALTH_CHECK_INTERVAL", 45)
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_RETRY_ATTEMPTS", 5)
+        manager = RedisManager()
+        config = redis_manager_module.settings.redis.cluster
+        assert config is not None
+
+        manager._connect_cluster(config)
+
+        client = manager.get_client()
+        blocking = manager.get_blocking_client()
+        assert isinstance(client, RedisCluster)
+        assert isinstance(blocking, RedisCluster)
+        assert client is not blocking
+
+        assert [(n.host, n.port) for n in client.nodes_manager.startup_nodes.values()] == [
+            ("a.example", 6379),
+            ("b.example", 6380),
+        ]
+        shared_kw = client.nodes_manager.connection_kwargs
+        assert shared_kw["username"] == "u"
+        assert shared_kw["password"] == "pw"
+        assert shared_kw["decode_responses"] is True
+        assert shared_kw["health_check_interval"] == 45
+        assert isinstance(client.retry, Retry)
+        assert client.retry.get_retries() == 5
+
+        blocking_kw = blocking.nodes_manager.connection_kwargs
+        assert blocking_kw["socket_timeout"] == settings.worker.BLOCKING_SOCKET_TIMEOUT_SECONDS
+        assert isinstance(blocking.retry, Retry)
+        assert blocking.retry.get_retries() == 0
+
+        manager._client = None
+        manager._blocking_client = None
+
+    def test_real_cluster_tls_options_reach_nodes_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """rediss+cluster:// configures SSLConnection and forwards ssl_* kwargs."""
+        self._use_cluster_url(
+            monkeypatch,
+            "rediss+cluster://a.example:6379?ssl_ca_certs=/certs/ca.pem&ssl_check_hostname=false",
+        )
+        manager = RedisManager()
+        config = redis_manager_module.settings.redis.cluster
+        assert config is not None
+
+        manager._connect_cluster(config)
+
+        client = manager.get_client()
+        assert isinstance(client, RedisCluster)
+        kw = client.nodes_manager.connection_kwargs
+        assert kw["connection_class"] is SSLConnection
+        assert kw["ssl_ca_certs"] == "/certs/ca.pem"
+        assert kw["ssl_check_hostname"] is False
+
+        manager._client = None
+        manager._blocking_client = None
+
+    def test_real_cluster_tls_hostname_verification_on_by_default(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without ssl_check_hostname in rediss+cluster://, a real node SSLConnection verifies hostnames."""
+        self._use_cluster_url(monkeypatch, "rediss+cluster://a.example:6379?ssl_ca_certs=/certs/ca.pem")
+        manager = RedisManager()
+        config = redis_manager_module.settings.redis.cluster
+        assert config is not None
+
+        manager._connect_cluster(config)
+
+        client = manager.get_client()
+        assert isinstance(client, RedisCluster)
+        node = next(iter(client.nodes_manager.startup_nodes.values()))
+        assert node.connection_class is SSLConnection
+        connection = node.connection_class(**node.connection_kwargs)
+        assert isinstance(connection, SSLConnection)
+        assert connection.ca_certs == "/certs/ca.pem"
+        assert connection.check_hostname is True
+
+        manager._client = None
+        manager._blocking_client = None
+
+    @pytest.mark.asyncio
+    async def test_initialize_pings_cluster_and_close_disposes_both_clients(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """initialize() pings the cluster client and close() calls aclose() on both clients."""
+        self._use_cluster_url(monkeypatch, "redis+cluster://user:secret@a.example:6379,b.example:6380")
+        manager = RedisManager()
+        shared_mock = MagicMock(spec=RedisCluster)
+        shared_mock.ping = AsyncMock()
+        shared_mock.aclose = AsyncMock()
+        blocking_mock = MagicMock(spec=RedisCluster)
+        blocking_mock.aclose = AsyncMock()
+        mock_logger = MagicMock()
+        monkeypatch.setattr(redis_manager_module, "logger", mock_logger)
+
+        with patch(
+            "aegra_api.core.redis_manager.RedisCluster",
+            side_effect=[shared_mock, blocking_mock],
+        ) as mock_cluster_cls:
+            await manager.initialize()
+
+            assert mock_cluster_cls.call_count == 2
+            shared_mock.ping.assert_awaited_once()
+            mock_logger.info.assert_called_once()
+            assert "secret" not in str(mock_logger.info.call_args)
+            assert mock_logger.info.call_args.kwargs["nodes"] == ["a.example:6379", "b.example:6380"]
+
+            await manager.close()
+
+            shared_mock.aclose.assert_awaited_once()
+            blocking_mock.aclose.assert_awaited_once()
+            assert manager._client is None
+            assert manager._blocking_client is None

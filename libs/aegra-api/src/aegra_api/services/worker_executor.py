@@ -18,13 +18,12 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from asgi_correlation_id import correlation_id
-from redis import RedisError
 from sqlalchemy import select, update
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
-from aegra_api.core.redis_manager import redis_manager
+from aegra_api.core.redis_manager import REDIS_ERRORS, redis_manager
 from aegra_api.models.enums import TERMINAL_RUN_STATUSES
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.span_enrichment import merge_run_metadata, prepare_run_otel_trace, set_trace_context
@@ -129,7 +128,7 @@ class WorkerExecutor(BaseExecutor):
             try:
                 if await client.exists(done_key):
                     return
-            except RedisError:
+            except REDIS_ERRORS:
                 pass
 
             poll_count += 1
@@ -334,7 +333,7 @@ class WorkerExecutor(BaseExecutor):
             if result is None:
                 return None
             return result[1]
-        except RedisError as exc:
+        except REDIS_ERRORS as exc:
             logger.warning("Redis BLPOP failed, falling back to Postgres poll", error=str(exc))
             await asyncio.sleep(settings.worker.POSTGRES_POLL_INTERVAL_SECONDS)
             return await self._poll_postgres()
@@ -499,7 +498,7 @@ async def _push_back(run_id: str) -> None:
     try:
         client = redis_manager.get_client()
         await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
-    except RedisError:
+    except REDIS_ERRORS:
         # Row is still pending/unclaimed; the stuck-pending reaper recovers it.
         logger.warning("Could not push back dequeued run at shutdown", run_id=run_id)
 
@@ -531,7 +530,7 @@ async def _requeue_drained_runs(run_ids: list[str]) -> None:
         for run_id in reset_ids:
             await client.rpush(settings.worker.WORKER_QUEUE_KEY, run_id)  # type: ignore[arg-type]
             pushed += 1
-    except RedisError:
+    except REDIS_ERRORS:
         # Rows are already pending + unclaimed: the stuck-pending reaper or the
         # Postgres poll fallback on a surviving instance picks them up.
         logger.warning(

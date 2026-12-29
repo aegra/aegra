@@ -9,7 +9,6 @@ import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
-from redis import RedisError
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
@@ -22,6 +21,7 @@ from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.core.orm import _get_session_maker, get_session
+from aegra_api.core.redis_manager import REDIS_ERRORS
 from aegra_api.core.sse import create_end_event, get_sse_headers, make_sse_response, sse_to_bytes
 from aegra_api.models import Run, RunCreate, RunsCancel, RunStatus, User
 from aegra_api.models.enums import TERMINAL_RUN_STATUSES, RunCancellationAction
@@ -73,7 +73,7 @@ async def _request_run_interruption(
             await streaming_service.cancel_run(run_orm.run_id, emit_end_event=False)
         try:
             await streaming_service.signal_run_cancelled(run_orm.run_id)
-        except (RedisError, OSError):
+        except (*REDIS_ERRORS, OSError):
             # Database reconciliation has already committed. A broker outage
             # must not turn the successful interruption into an API error.
             logger.exception("Failed to signal reconciled run interruption", run_id=run_orm.run_id)
@@ -163,7 +163,7 @@ async def create_and_stream_run(
     async def _cancel_on_client_close(_msg: MutableMapping[str, Any]) -> None:
         try:
             await broker_manager.request_cancel(run_id, "cancel")
-        except (RedisError, OSError):
+        except (*REDIS_ERRORS, OSError):
             # Swallow infra/transport failures so sse-starlette's task group
             # tears down cleanly. Programmer errors (TypeError, AttributeError,
             # ...) propagate. The lease reaper picks up unreachable runs.

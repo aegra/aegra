@@ -5,7 +5,9 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import RedisClusterException
 
 from aegra_api.services.redis_broker import (
     _PUT_MAX_ATTEMPTS,
@@ -772,3 +774,109 @@ class TestRedisBrokerManager:
 
             await manager.stop()
             assert manager._running is False
+
+
+class TestRedisClusterBroker:
+    """Test RedisRunBroker and RedisBrokerManager compatibility with RedisCluster."""
+
+    @pytest.mark.asyncio
+    async def test_cache_event_uses_non_transactional_pipeline_on_cluster(self) -> None:
+        """Cluster mode avoids CROSSSLOT by running _cache_event with transaction=False."""
+        broker = RedisRunBroker(
+            "run-cluster", "aegra:run:run-cluster", "aegra:run:cache:run-cluster", "aegra:run:counter:run-cluster"
+        )
+        mock_pipe = MagicMock()
+        mock_pipe.execute = AsyncMock()
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.pipeline.return_value = mock_pipe
+        cluster_client.execute_command = AsyncMock()
+        # Simulate redis<8.0 RedisCluster where .publish() does not exist.
+        del cluster_client.publish
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = cluster_client
+
+            await broker.put("evt-1", ("values", {"ok": True}))
+
+        cluster_client.pipeline.assert_called_once_with(transaction=False)
+        mock_pipe.rpush.assert_called_once()
+        mock_pipe.incr.assert_called_once_with("aegra:run:counter:run-cluster")
+        mock_pipe.execute.assert_awaited_once()
+        cluster_client.execute_command.assert_awaited_once()
+        args = cluster_client.execute_command.call_args.args
+        assert args[0] == "PUBLISH"
+        assert args[1] == "aegra:run:run-cluster"
+
+    @pytest.mark.asyncio
+    async def test_request_cancel_falls_back_to_execute_command_on_cluster(self) -> None:
+        """Cancel broadcasts work on redis<8.0 RedisCluster via execute_command('PUBLISH', ...)."""
+        manager = RedisBrokerManager()
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.execute_command = AsyncMock()
+        del cluster_client.publish
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = cluster_client
+
+            await manager.request_cancel("run-cluster")
+
+        cluster_client.execute_command.assert_awaited_once()
+        assert cluster_client.execute_command.call_args.args[:2] == ("PUBLISH", "aegra:run:cancel")
+
+    @pytest.mark.asyncio
+    async def test_put_handles_redis_cluster_exception_gracefully(self) -> None:
+        """RedisClusterException is caught and retried like RedisError."""
+        broker = RedisRunBroker(
+            "run-cluster", "aegra:run:run-cluster", "aegra:run:cache:run-cluster", "aegra:run:counter:run-cluster"
+        )
+        mock_pipe = MagicMock()
+        mock_pipe.execute = AsyncMock(side_effect=RedisClusterException("cluster down"))
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.pipeline.return_value = mock_pipe
+        cluster_client.execute_command = AsyncMock()
+        del cluster_client.publish
+
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch("aegra_api.services.redis_broker.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_rm.get_client.return_value = cluster_client
+
+            await broker.put("evt-end", ("end", {"status": "error"}))
+
+        assert mock_pipe.execute.await_count == _PUT_MAX_ATTEMPTS
+        assert broker.is_finished() is True
+
+    @pytest.mark.asyncio
+    async def test_subscribed_cluster_fallback_closes_owned_pool(self) -> None:
+        """On redis<8.0 RedisCluster without .pubsub(), _subscribed() tears down its owned pool."""
+        from aegra_api.services.redis_broker import _subscribed
+
+        mock_pubsub = MagicMock()
+        mock_pubsub.subscribe = AsyncMock()
+        mock_pubsub.aclose = AsyncMock()
+        mock_pubsub.connection = MagicMock()
+        mock_pubsub.connection.disconnect = AsyncMock()
+
+        mock_pool = MagicMock()
+        mock_pool.disconnect = AsyncMock()
+
+        cluster_client = MagicMock(spec=RedisCluster)
+        del cluster_client.pubsub
+        cluster_client.get_default_node.return_value = ClusterNode("127.0.0.1", 6379)
+
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch("aegra_api.services.redis_broker._cluster_pubsub_pool", return_value=mock_pool),
+            patch("aegra_api.services.redis_broker.aioredis.Redis") as mock_redis_cls,
+        ):
+            mock_rm.get_client.return_value = cluster_client
+            mock_redis_cls.return_value.pubsub.return_value = mock_pubsub
+
+            async with _subscribed("aegra:run:run-cluster") as pubsub:
+                assert pubsub is mock_pubsub
+
+        mock_pubsub.subscribe.assert_awaited_once_with("aegra:run:run-cluster")
+        mock_pubsub.connection.disconnect.assert_awaited_once_with(nowait=True)
+        mock_pubsub.aclose.assert_awaited_once()
+        mock_pool.disconnect.assert_awaited_once()

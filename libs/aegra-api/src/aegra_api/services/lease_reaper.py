@@ -11,12 +11,11 @@ import contextlib
 from datetime import UTC, datetime, timedelta
 
 import structlog
-from redis import RedisError
 from sqlalchemy import select, update
 
 from aegra_api.core.orm import Run as RunORM
 from aegra_api.core.orm import _get_session_maker
-from aegra_api.core.redis_manager import redis_manager
+from aegra_api.core.redis_manager import REDIS_ERRORS, redis_manager
 from aegra_api.models.run_job import RunJob
 from aegra_api.observability.metrics import REAPER_RECOVERED_RUNS
 from aegra_api.services.run_status import set_thread_status_if_no_active_runs
@@ -230,7 +229,7 @@ class LeaseReaper:
         try:
             client = redis_manager.get_client()
             queued = set(await client.lrange(settings.worker.WORKER_QUEUE_KEY, 0, -1))  # type: ignore[invalid-await]
-        except RedisError:
+        except REDIS_ERRORS:
             # Nothing can be pushed either; workers fall back to the Postgres poll.
             logger.warning("Redis unavailable; cannot check stuck pending runs against the queue", run_ids=run_ids)
             return []
@@ -247,7 +246,7 @@ class LeaseReaper:
                 await client.rpush(queue_key, run_id)  # type: ignore[arg-type]
                 pushed.append(run_id)
                 logger.info("Re-enqueued recovered run", run_id=run_id)
-        except RedisError:
+        except REDIS_ERRORS:
             logger.warning(
                 "Redis unavailable during re-enqueue; workers will pick up via Postgres poll",
                 run_ids=run_ids[len(pushed) :],

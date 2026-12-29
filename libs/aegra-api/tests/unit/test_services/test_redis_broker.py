@@ -711,6 +711,122 @@ class TestRedisRunBroker:
 
         assert events == [missed, end]
 
+    async def test_live_terminal_event_rechecks_replay_after_empty_periodic_check(self) -> None:
+        """An earlier empty periodic check must not hide events cached before live end."""
+        broker = self._make_broker()
+        missed = ("run-123_event_1", ("values", 1))
+        end = ("run-123_event_2", ("end", {"status": "success"}))
+        first_check_done = asyncio.Event()
+        calls = 0
+
+        async def recover() -> list[tuple[str, Any]]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_check_done.set()
+                return []
+            return [missed, end]
+
+        async def poll(**_kwargs: Any) -> dict[str, str]:
+            await first_check_done.wait()
+            await asyncio.sleep(0)
+            return {"type": "message", "data": json.dumps({"event_id": end[0], "payload": end[1]})}
+
+        client = MagicMock(pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))))
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch.object(broker, "_recover_terminal_replay", side_effect=recover),
+        ):
+            mock_rm.get_client.return_value = client
+            async with asyncio.timeout(1):
+                events = [event async for event in broker.aiter()]
+
+        assert calls == 2
+        assert events == [missed, end]
+
+    async def test_live_terminal_event_waits_for_background_save_without_cancelling_on_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broker = self._make_broker()
+        missed = ("run-123_event_1", ("values", 1))
+        end = ("run-123_event_2", ("end", {"status": "success"}))
+        saved = asyncio.Event()
+
+        async def fast_save() -> None:
+            await asyncio.sleep(0.02)
+            saved.set()
+
+        async def recover() -> list[tuple[str, Any]]:
+            return [missed, end] if saved.is_set() else []
+
+        async def poll(**_kwargs: Any) -> dict[str, str]:
+            await asyncio.sleep(0.005)
+            return {"type": "message", "data": json.dumps({"event_id": end[0], "payload": end[1]})}
+
+        broker._save_task = asyncio.create_task(fast_save())
+        client = MagicMock(pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))))
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch.object(broker, "_recover_terminal_replay", side_effect=recover),
+        ):
+            mock_rm.get_client.return_value = client
+            async with asyncio.timeout(1):
+                events = [event async for event in broker.aiter()]
+
+        assert events == [missed, end]
+
+        # On timeout, _save_task must remain alive (shielded) while an unfinished end_check is cancelled.
+        broker2 = self._make_broker()
+        monkeypatch.setattr("aegra_api.services.redis_broker._TERMINAL_REPLAY_WAIT_SECONDS", 0.02)
+        save_cancelled = False
+
+        async def slow_save() -> None:
+            nonlocal save_cancelled
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                save_cancelled = True
+                raise
+
+        end_check_cancelled = asyncio.Event()
+
+        async def slow_check() -> list[tuple[str, Any]]:
+            try:
+                await asyncio.sleep(10)
+            except asyncio.CancelledError:
+                end_check_cancelled.set()
+                raise
+            return []
+
+        broker2._save_task = asyncio.create_task(slow_save())
+        in_flight = asyncio.create_task(slow_check())
+        try:
+            assert await broker2._reconcile_on_live_end(in_flight) == []
+            assert end_check_cancelled.is_set()
+            assert not broker2._save_task.done()
+            assert not save_cancelled
+        finally:
+            broker2._save_task.cancel()
+            await asyncio.gather(broker2._save_task, return_exceptions=True)
+
+    async def test_subscribe_exits_cleanly_when_marked_finished_while_idle(self) -> None:
+        broker = self._make_broker()
+
+        async def poll(**_kwargs: Any) -> None:
+            broker.mark_finished()
+            return None
+
+        client = MagicMock(
+            pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))),
+            lrange=AsyncMock(return_value=[]),
+        )
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            async with asyncio.timeout(1):
+                events = [event async for event in broker.aiter()]
+
+        assert events == []
+
     def test_mark_finished(self) -> None:
         broker = self._make_broker()
         broker.mark_finished()
@@ -831,6 +947,32 @@ class TestRedisBrokerManager:
             result = await manager.get_event_sequence("run-123")
 
         assert result == 0
+
+    @pytest.mark.asyncio
+    async def test_durable_sequence_helpers_handle_non_cluster_and_db_errors(self) -> None:
+        manager = self._make_manager()
+        standalone = MagicMock()
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = standalone
+            await manager.start_run_sequence("run-123", "user-1")
+        assert "run-123" not in manager._sequence_users
+
+        cluster = MagicMock(spec=RedisCluster)
+        cluster.execute_command = AsyncMock(side_effect=RedisConnectionError("down"))
+        cluster.lrange = AsyncMock(return_value=[])
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch("aegra_api.services.redis_broker.read_event_sequence", AsyncMock(side_effect=OSError("db read"))),
+            patch(
+                "aegra_api.services.redis_broker.reserve_event_sequence", AsyncMock(side_effect=OSError("db reserve"))
+            ),
+            patch("aegra_api.services.redis_broker.record_event_sequence", AsyncMock(side_effect=OSError("db record"))),
+        ):
+            mock_rm.get_client.return_value = cluster
+            event_id = await manager.allocate_event_id("run-123", user_id="user-1")
+            assert manager._sequence_users["run-123"] == "user-1"
+            assert extract_event_sequence(event_id) > 0
+            await manager._record_unreplayed_sequence("run-123", 10)
 
     @pytest.mark.asyncio
     async def test_request_cancel_publishes_to_redis(self) -> None:

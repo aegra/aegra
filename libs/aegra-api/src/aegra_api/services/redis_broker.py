@@ -506,22 +506,16 @@ class RedisRunBroker(BaseRunBroker):
 
                     events = [live] if live is not None else []
                     is_live_end = live is not None and _is_end_payload(live[1])
-                    if (end_check is not None and (end_check.done() or is_live_end)) or is_live_end:
-                        task = (
-                            end_check if end_check is not None else asyncio.create_task(self._recover_terminal_replay())
-                        )
-                        try:
-                            recovered = (
-                                task.result()
-                                if task.done()
-                                else await asyncio.wait_for(task, _TERMINAL_REPLAY_WAIT_SECONDS)
-                            )
-                        except TimeoutError:
-                            logger.debug("Timed out waiting for terminal replay recovery", run_id=self.run_id)
-                            recovered = []
-                        finally:
-                            end_check = None
-                            next_end_check = loop.time() + _END_CHECK_INTERVAL
+                    if is_live_end:
+                        recovered = await self._reconcile_on_live_end(end_check)
+                        end_check = None
+                        next_end_check = loop.time() + _END_CHECK_INTERVAL
+                        if recovered:
+                            events = _merge_terminal_replay(recovered, set(delivered), live)
+                    elif end_check is not None and end_check.done():
+                        recovered = end_check.result()
+                        end_check = None
+                        next_end_check = loop.time() + _END_CHECK_INTERVAL
                         if recovered:
                             events = _merge_terminal_replay(recovered, set(delivered), live)
                     if not events and self._finished:
@@ -539,6 +533,35 @@ class RedisRunBroker(BaseRunBroker):
                 if end_check is not None:
                     end_check.cancel()
                     await asyncio.gather(end_check, return_exceptions=True)
+
+    async def _reconcile_on_live_end(
+        self, end_check: asyncio.Task[list[tuple[str, Any]]] | None
+    ) -> list[tuple[str, Any]]:
+        """Recover any buffered events before emitting a live terminal event."""
+        deadline = asyncio.get_running_loop().time() + _TERMINAL_REPLAY_WAIT_SECONDS
+        try:
+            if self._save_task is not None and not self._save_task.done():
+                await asyncio.wait_for(asyncio.shield(self._save_task), _TERMINAL_REPLAY_WAIT_SECONDS)
+
+            if end_check is not None:
+                recovered = (
+                    end_check.result()
+                    if end_check.done()
+                    else await asyncio.wait_for(end_check, max(0.0, deadline - asyncio.get_running_loop().time()))
+                )
+                if recovered:
+                    return recovered
+
+            return await asyncio.wait_for(
+                self._recover_terminal_replay(), max(0.0, deadline - asyncio.get_running_loop().time())
+            )
+        except TimeoutError:
+            logger.debug("Timed out waiting for terminal replay recovery", run_id=self.run_id)
+            return []
+        finally:
+            if end_check is not None and not end_check.done():
+                end_check.cancel()
+                await asyncio.gather(end_check, return_exceptions=True)
 
     async def _recover_terminal_replay(self) -> list[tuple[str, Any]]:
         if await self._check_end_in_buffer():

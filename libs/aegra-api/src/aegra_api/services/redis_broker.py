@@ -464,9 +464,10 @@ class RedisRunBroker(BaseRunBroker):
 
     async def aiter(self) -> AsyncIterator[tuple[str, Any]]:
         attempt = 0
+        delivered: deque[str] = deque(maxlen=_REPLAY_MAX_EVENTS)
         while not self._finished:
             try:
-                async with contextlib.aclosing(self._subscribe_and_listen()) as events:
+                async with contextlib.aclosing(self._subscribe_and_listen(delivered)) as events:
                     async for event_id, payload in events:
                         attempt = 0
                         yield event_id, payload
@@ -481,13 +482,12 @@ class RedisRunBroker(BaseRunBroker):
                 )
                 await asyncio.sleep(delay)
 
-    async def _subscribe_and_listen(self) -> AsyncGenerator[tuple[str, Any]]:
+    async def _subscribe_and_listen(self, delivered: deque[str]) -> AsyncGenerator[tuple[str, Any]]:
         """Subscribe to the channel and yield events until end or disconnect."""
         async with _subscribed(self._channel) as pubsub:
             loop = asyncio.get_running_loop()
             next_end_check = loop.time()
             end_check: asyncio.Task[list[tuple[str, Any]]] | None = None
-            delivered: deque[str] = deque(maxlen=_REPLAY_MAX_EVENTS)
             try:
                 while True:
                     if end_check is None and loop.time() >= next_end_check:
@@ -515,6 +515,7 @@ class RedisRunBroker(BaseRunBroker):
                                 else await asyncio.wait_for(task, _TERMINAL_REPLAY_WAIT_SECONDS)
                             )
                         except TimeoutError:
+                            logger.debug("Timed out waiting for terminal replay recovery", run_id=self.run_id)
                             recovered = []
                         finally:
                             end_check = None

@@ -212,6 +212,32 @@ async def test_ask_to_a_node_without_slots_is_followed(cluster: FakeRedisCluster
     assert cluster.migrating_to.calls["BLPOP"] == 1
 
 
+@pytest.mark.parametrize("known_target", [False, True])
+async def test_concurrent_ask_redirects_keep_the_allowance_on_the_command_connection(
+    cluster: FakeRedisCluster, connect: ConnectManager, known_target: bool
+) -> None:
+    manager = await connect(cluster.layout)
+    client = manager.get_client()
+    assert isinstance(client, RedisCluster)
+    target = cluster.layout[1] if known_target else await cluster.add_node()
+    key = next(f"ask-{i}" for i in range(100) if cluster.owner_of_key(f"ask-{i}") is cluster.layout[0])
+    cluster.migrating_to = target
+
+    await client.rpush(key, "first")
+    node = client.get_node(host=HOST, port=target.port)
+    assert node is not None
+    await asyncio.gather(*(client.execute_command("PING", target_nodes=node) for _ in range(2)))
+    assert len(node._free) >= 2
+
+    async with asyncio.timeout(_DEADLINE):
+        counts = await asyncio.gather(client.rpush(key, "second"), client.rpush(key, "third"))
+        last = await client.rpush(key, "fourth")
+
+    assert sorted(counts) == [2, 3]
+    assert last == 4
+    assert target.calls["ASKING"] == 4
+
+
 async def test_subscriber_leaves_a_dead_default_node(cluster: FakeRedisCluster, connect: ConnectManager) -> None:
     client = (await connect(cluster.layout)).get_client()
     dead = cluster.layout[0]

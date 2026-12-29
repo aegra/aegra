@@ -1,6 +1,8 @@
 """Redis connection manager for the event broker."""
 
-from typing import Any
+from contextvars import ContextVar
+from inspect import signature
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import redis
@@ -13,8 +15,9 @@ from redis.asyncio.sentinel import Sentinel
 from redis.backoff import ExponentialBackoff, NoBackoff
 from redis.cluster import PRIMARY
 from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import RedisClusterException
+from redis.exceptions import RedisClusterException, ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis.typing import EncodableT
 
 from aegra_api.settings import ClusterConfig, SentinelConfig, settings
 
@@ -26,6 +29,8 @@ REDIS_ERRORS: tuple[type[Exception], ...] = (RedisError, RedisClusterException)
 
 # Older releases reissue BLPOP on their own (5.x), or drop a failed seed for good (before 7.2).
 _MIN_CLUSTER_REDIS_PY: tuple[int, int] = (7, 2)
+_NATIVE_ASKING = "asking" in signature(ClusterNode.execute_command).parameters
+_legacy_ask_lookup: ContextVar[RedisCluster | None] = ContextVar("_legacy_ask_lookup", default=None)
 
 
 def _require_cluster_capable_redis_py() -> None:
@@ -33,6 +38,36 @@ def _require_cluster_capable_redis_py() -> None:
     if (int(major), int(minor)) < _MIN_CLUSTER_REDIS_PY:
         required = ".".join(str(part) for part in _MIN_CLUSTER_REDIS_PY)
         raise RuntimeError(f"Redis Cluster mode needs redis-py {required} or newer, found {redis.__version__}")
+
+
+class _LegacyAskTarget:
+    """Adapt redis-py's split ASK dispatch while reusing the target's pool."""
+
+    def __init__(self, node: ClusterNode) -> None:
+        self._node = node
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._node, name)
+
+    async def execute_command(self, *args: EncodableT, **kwargs: Any) -> Any:
+        if args == ("ASKING",):
+            # Send the real ASKING when the redirected command can use the same socket.
+            return True
+        connection = self._node.acquire_connection()
+        try:
+            await self._node.disconnect_if_needed(connection)
+            await connection.send_packed_command(connection.pack_command("ASKING"), False)
+            await self._node.parse_response(connection, "ASKING")
+            await connection.send_packed_command(connection.pack_command(*args), False)
+            return await self._node.parse_response(connection, args[0], **kwargs)
+        except ResponseError:
+            raise
+        except BaseException:
+            # A cancelled or incomplete exchange may leave ASKING or an unread reply on the socket.
+            await connection.disconnect(nowait=True)
+            raise
+        finally:
+            self._node.release(connection)
 
 
 class AskSafeRedisCluster(RedisCluster):
@@ -58,17 +93,30 @@ class AskSafeRedisCluster(RedisCluster):
         node_name: str | None = None,
     ) -> ClusterNode | None:
         node = super().get_node(host, port, node_name)
-        if node is not None:
-            return node
-        if node_name:
-            host, _, port_str = node_name.rpartition(":")
-            port = int(port_str)
-        if not host or not port:
-            return None
-        # Registered like redis-py's own MOVED handling, so the next topology refresh owns its cleanup.
-        node = ClusterNode(host, port, PRIMARY, **self.nodes_manager.connection_kwargs)
-        self.nodes_manager.set_nodes(self.nodes_manager.nodes_cache, {node.name: node})
+        if node is None:
+            if node_name:
+                host, _, port_str = node_name.rpartition(":")
+                port = int(port_str)
+            if not host or not port:
+                return None
+            # Use the cluster cache so redis-py closes the target when refreshing topology.
+            node = ClusterNode(host, port, PRIMARY, **self.nodes_manager.connection_kwargs)
+            self.nodes_manager.set_nodes(self.nodes_manager.nodes_cache, {node.name: node})
+
+        if node_name is not None and _legacy_ask_lookup.get() is self:
+            return cast(ClusterNode, _LegacyAskTarget(node))
         return node
+
+    async def _execute_command(self, target_node: ClusterNode, *args: EncodableT, **kwargs: Any) -> Any:
+        if _NATIVE_ASKING:
+            return await super()._execute_command(target_node, *args, **kwargs)
+
+        # The legacy redirect loop looks up ASK targets by name; MOVED uses the slot map.
+        token = _legacy_ask_lookup.set(self)
+        try:
+            return await super()._execute_command(target_node, *args, **kwargs)
+        finally:
+            _legacy_ask_lookup.reset(token)
 
 
 class RedisManager:

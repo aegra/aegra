@@ -134,6 +134,58 @@ def test_rejects_a_function_that_is_not_async(tmp_path: Path, monkeypatch: pytes
         load_cron_user_resolver()
 
 
+@pytest.mark.parametrize(
+    "resolver",
+    [
+        "async def cron_user() -> dict:\n    return {}\n",
+        "async def cron_user(identity: str, db: str) -> dict:\n    return {}\n",
+        "async def cron_user(*, identity: str) -> dict:\n    return {}\n",
+    ],
+    ids=["no-parameter", "second-required-parameter", "keyword-only-identity"],
+)
+def test_rejects_an_async_function_that_cannot_take_the_identity(
+    resolver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path, {"cron_user": "./resolvers.py:cron_user"})
+    (tmp_path / "resolvers.py").write_text(resolver)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(TypeError, match="resolvers.py:cron_user"):
+        load_cron_user_resolver()
+
+
+@pytest.mark.parametrize(
+    "resolver",
+    [
+        "async def cron_user(identity: str, db: str | None = None) -> dict:\n    return {'identity': identity}\n",
+        (
+            "import functools\n\n\n"
+            "def with_db(fn):\n"
+            "    @functools.wraps(fn)\n"
+            "    async def wrapper(identity: str) -> dict:\n"
+            "        return await fn(identity, 'db')\n"
+            "    return wrapper\n\n\n"
+            "@with_db\n"
+            "async def cron_user(identity: str, db: str) -> dict:\n"
+            "    return {'identity': identity}\n"
+        ),
+    ],
+    ids=["defaulted-extra-parameter", "decorator-supplying-an-argument"],
+)
+@pytest.mark.asyncio
+async def test_loads_an_async_function_that_takes_the_identity(
+    resolver: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path, {"cron_user": "./resolvers.py:cron_user"})
+    (tmp_path / "resolvers.py").write_text(resolver)
+    monkeypatch.chdir(tmp_path)
+
+    loaded = load_cron_user_resolver()
+
+    assert loaded is not None
+    assert await loaded("alice") == {"identity": "alice"}
+
+
 def test_shares_the_module_the_auth_handler_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write_config(tmp_path, {"path": "./deploy_auth.py:auth", "cron_user": "./deploy_auth.py:cron_user"})
     monkeypatch.chdir(tmp_path)

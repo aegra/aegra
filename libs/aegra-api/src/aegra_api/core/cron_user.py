@@ -32,7 +32,8 @@ def load_cron_user_resolver() -> CronUserResolver | None:
         FileNotFoundError: If the named file does not exist
         ImportError: If the named module cannot be imported
         AttributeError: If the module defines no such name
-        TypeError: If the name is not an async function
+        TypeError: If the name is not an async function, or cannot be called with the
+            owner's identity as its one positional argument
     """
     auth_config = load_auth_config()
     path = auth_config.get("cron_user") if auth_config else None
@@ -47,6 +48,13 @@ def load_cron_user_resolver() -> CronUserResolver | None:
         raise AttributeError(f"auth.cron_user {path!r}: {name!r} not found")
     if not inspect.iscoroutinefunction(resolver):
         raise TypeError(f"auth.cron_user {path!r} must name an async function")
+    # follow_wrapped=False checks the function the scheduler calls, not the one a decorator wraps.
+    try:
+        inspect.signature(resolver, follow_wrapped=False).bind("identity")
+    except TypeError as e:
+        raise TypeError(
+            f"auth.cron_user {path!r} must take the owner's identity as its one positional argument: {e}"
+        ) from e
 
     logger.info("Loaded cron user resolver", path=path)
     return resolver

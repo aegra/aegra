@@ -66,8 +66,7 @@ def normalize_checkpoint(payload: dict[str, Any]) -> dict[str, Any]:
                 case {"configurable": {"checkpoint_id": parent_id}} if parent_id is not None:
                     checkpoint["parent_id"] = parent_id
             return checkpoint
-        case _:
-            return payload
+    return payload
 
 
 def normalize_updates(payload: Any) -> dict[str, Any]:

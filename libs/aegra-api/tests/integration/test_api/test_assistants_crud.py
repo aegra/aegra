@@ -832,8 +832,6 @@ class TestGetAssistantSubgraphs:
 
 
 class TestGetAssistantSubgraphByNamespace:
-    """Test GET /assistants/{assistant_id}/subgraphs/{namespace}"""
-
     def test_get_assistant_subgraph_by_namespace(self, client: TestClient, mock_assistant_service: AsyncMock) -> None:
         """Test getting specific subgraph by namespace"""
         subgraphs = {

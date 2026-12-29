@@ -702,11 +702,11 @@ class AssistantService(Authenticated):
         namespace: str,
         recurse: bool = False,
     ) -> dict[str, Any]:
-        """Get a specific subgraph of an assistant by namespace"""
-        subgraphs = await self.get_assistant_subgraphs(assistant_id, namespace=namespace, recurse=recurse)
-        if not subgraphs or namespace not in subgraphs:
+        # LangGraph's recursive namespace filter can stop at a sibling with a shared prefix.
+        subgraphs = await self.get_assistant_subgraphs(assistant_id, namespace=None, recurse=recurse)
+        if namespace not in subgraphs:
             raise HTTPException(404, detail=f"Subgraph namespace '{namespace}' not found")
-        return subgraphs
+        return {namespace: subgraphs[namespace]}
 
 
 def get_assistant_service(

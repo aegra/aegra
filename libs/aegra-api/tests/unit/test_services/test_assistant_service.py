@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from fastapi import HTTPException
+from langgraph.graph import END, START, StateGraph
 from sqlalchemy.dialects import postgresql
 
 from aegra_api.core.orm import AssistantVersion as AssistantVersionORM
@@ -1390,17 +1391,28 @@ class TestAuthDispatch:
 
 
 class TestGetAssistantSubgraph:
-    """Test AssistantService.get_assistant_subgraph"""
-
     @pytest.mark.asyncio
-    async def test_get_assistant_subgraph_success(self, assistant_service: AssistantService) -> None:
-        expected = {"agent:sub": {"input_schema": {}, "output_schema": {}}}
-        with patch.object(
-            assistant_service, "get_assistant_subgraphs", new=AsyncMock(return_value=expected)
-        ) as mock_get:
-            result = await assistant_service.get_assistant_subgraph("asst-1", "agent:sub", recurse=True)
-            mock_get.assert_awaited_once_with("asst-1", namespace="agent:sub", recurse=True)
-            assert result == expected
+    @pytest.mark.parametrize(("namespace", "recurse"), [("ab", False), ("ab", True), ("ab|leaf", True)])
+    async def test_exact_namespace_with_prefix_sibling(
+        self, assistant_service: AssistantService, namespace: str, recurse: bool
+    ) -> None:
+        leaf = StateGraph(dict).add_node("inner", lambda state: state).add_edge(START, "inner").compile()
+        branch = StateGraph(dict).add_node("leaf", leaf).add_edge(START, "leaf").compile()
+        graph = StateGraph(dict)
+        for name in ("a", "ab"):
+            graph.add_node(name, branch)
+            graph.add_edge(START, name)
+            graph.add_edge(name, END)
+        assistant_service.session.scalar.return_value = Mock(graph_id="test-graph")
+        assistant_service.langgraph_service.get_graph_for_validation.return_value = graph.compile()
+
+        result = await assistant_service.get_assistant_subgraph("asst-1", namespace, recurse=recurse)
+        assert list(result) == [namespace]
+        assert "input_schema" in result[namespace]
+        if not recurse:
+            with pytest.raises(HTTPException) as exc:
+                await assistant_service.get_assistant_subgraph("asst-1", "ab|leaf")
+            assert exc.value.status_code == 404
 
     @pytest.mark.asyncio
     async def test_get_assistant_subgraph_not_found_empty(self, assistant_service: AssistantService) -> None:

@@ -475,7 +475,7 @@ curl -X POST http://localhost:8000/threads/$THREAD/commands \
 
 The server adds `additional_kwargs.injected_by`, the identity of the authenticated caller, replacing any value the client sent. Only the thread's owner can inject, and the `@auth.on.threads.create_run` handler runs for the command; see [authentication](/guides/authentication).
 
-The graph decides whether it takes live input: an inject is refused with `not_supported` until a pending or running run of the thread has declared it, and with `no_such_run` when the thread has no such run. `run.start` on a thread with an active run still starts a second run.
+The graph decides whether it takes live input: an inject is refused with `not_supported` until a pending or running run of the thread has declared it, and with `no_such_run` when the thread has no such run. A retry that repeats a message the thread still keeps, same `message.id` and same message, succeeds even after its run has ended; a different message under that id gets the same refusal as a new one. `run.start` on a thread with an active run still starts a second run.
 
 #### Reading injected messages in a graph
 

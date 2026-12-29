@@ -4,7 +4,8 @@ The command stores each message in ``run_inputs``; the graph reads them through 
 ``InjectedInput`` reader Aegra pins on every run's config under ``INJECTED_INPUT_KEY``:
 
 * ``accept()`` declares that the run takes live input. Until a pending or running
-  run of the thread has declared it, ``input.inject`` is refused.
+  run of the thread has declared it, ``input.inject`` is refused, except a repeat of
+  a message the thread still holds, which succeeds as the first send did.
 * ``pending()`` returns the messages no other run, and no other node of this run,
   has taken, oldest first, each a message dict a ``messages`` reducer accepts
   (``id`` is the message id).
@@ -282,6 +283,28 @@ async def thread_admission(session: AsyncSession, *, thread_id: str, user_id: st
     return "accepting" if any(declarations) else "not_accepting"
 
 
+async def holds_message(
+    session: AsyncSession, *, thread_id: str, user_id: str, message_id: str, message: dict[str, Any]
+) -> bool:
+    """Whether the caller's thread still holds ``message`` under ``message_id``; reads only.
+
+    Compared in the database, so the column type cleans ``message`` as it cleaned the stored copy.
+    """
+    return bool(
+        await session.scalar(
+            select(
+                exists().where(
+                    RunInputORM.thread_id == thread_id,
+                    RunInputORM.user_id == user_id,
+                    RunInputORM.message_id == message_id,
+                    RunInputORM.message == message,
+                    ~_expired(),
+                )
+            )
+        )
+    )
+
+
 async def store_message(
     session: AsyncSession, *, thread_id: str, user_id: str, message_id: str, message: dict[str, Any]
 ) -> bool:
@@ -298,14 +321,9 @@ async def store_message(
         .on_conflict_do_nothing(index_elements=["thread_id", "message_id"])
         .returning(RunInputORM.seq)
     )
-    same = True
-    if inserted is None:
-        # Compared in the database, so the column type cleans the repeat as it cleaned the stored copy.
-        same = bool(
-            await session.scalar(
-                select(exists().where(*owned, RunInputORM.message_id == message_id, RunInputORM.message == message))
-            )
-        )
+    same = inserted is not None or await holds_message(
+        session, thread_id=thread_id, user_id=user_id, message_id=message_id, message=message
+    )
     await session.commit()
     return same
 

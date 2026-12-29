@@ -58,6 +58,7 @@ def _v2_enabled(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.fixture
 def stored(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     monkeypatch.setattr(inject, "thread_admission", AsyncMock(return_value="accepting"))
+    monkeypatch.setattr(inject, "holds_message", AsyncMock(return_value=False))
     mock = AsyncMock(return_value=True)
     monkeypatch.setattr(inject, "store_message", mock)
     return mock

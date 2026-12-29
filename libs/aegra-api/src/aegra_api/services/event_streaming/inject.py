@@ -22,7 +22,7 @@ from aegra_api.core.auth_scope import ensure_thread_visible
 from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models import User
 from aegra_api.services.event_streaming.protocol import ErrorCode, build_error, build_success
-from aegra_api.services.injected_input import store_message, thread_admission
+from aegra_api.services.injected_input import holds_message, store_message, thread_admission
 
 _ROLES = frozenset({"user", "system"})
 _MESSAGE_FIELDS = frozenset({"role", "content", "name", "id"})
@@ -70,16 +70,22 @@ async def input_inject(
     if invalid is not None:
         return build_error(command_id, "invalid_argument", invalid)
 
+    message_id = raw.get("id") or str(uuid4())
+    message = _graph_message(raw, message_id=message_id, injected_by=user.identity)
+
     admission = await thread_admission(session, thread_id=thread_id, user_id=user.identity)
-    if admission == "no_active_run":
-        return build_error(command_id, "no_such_run", "No active run on this thread; use run.start to send input.")
-    if admission == "not_accepting":
+    if admission != "accepting":
+        # A retry of a message the thread still holds succeeds as the first send did, after its run ended too.
+        if "id" in raw and await holds_message(
+            session, thread_id=thread_id, user_id=user.identity, message_id=message_id, message=message
+        ):
+            return build_success(command_id, {}, applied_through_seq=0)
+        if admission == "no_active_run":
+            return build_error(command_id, "no_such_run", "No active run on this thread; use run.start to send input.")
         return build_error(
             command_id, "not_supported", "The active run does not take input.inject; its graph never accepted it."
         )
 
-    message_id = raw.get("id") or str(uuid4())
-    message = _graph_message(raw, message_id=message_id, injected_by=user.identity)
     if not await store_message(
         session, thread_id=thread_id, user_id=user.identity, message_id=message_id, message=message
     ):

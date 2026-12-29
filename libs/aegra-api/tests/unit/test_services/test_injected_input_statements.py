@@ -15,7 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ClauseElement
 
 from aegra_api.services import injected_input
-from aegra_api.services.injected_input import InjectedInput, mark_delivered, store_message, thread_admission
+from aegra_api.services.injected_input import (
+    InjectedInput,
+    holds_message,
+    mark_delivered,
+    store_message,
+    thread_admission,
+)
 
 
 class _Session:
@@ -185,6 +191,25 @@ class TestThreadStatements:
         for stmt in compare:
             assert _scoped_to(stmt, "run_inputs", thread_id="t1", user_id="u1")
         assert recorder.commits == 1
+
+    @pytest.mark.parametrize("found", [True, False])
+    async def test_holds_message_reads_the_callers_unexpired_copy_and_writes_nothing(self, found: bool) -> None:
+        recorder = _Session(scalar=[found])
+        message = {"role": "user", "content": "hi", "id": "m1"}
+
+        held = await holds_message(
+            cast(AsyncSession, recorder), thread_id="t1", user_id="u1", message_id="m1", message=message
+        )
+
+        assert held is found
+        (stmt,) = recorder.statements
+        text, params = _sql(stmt)
+        assert text.startswith("SELECT EXISTS")
+        assert _scoped_to(stmt, "run_inputs", thread_id="t1", user_id="u1", message_id="m1")
+        assert "run_inputs.message = " in text
+        assert message in params.values()
+        assert "NOT (run_inputs.created_at <= now() - " in text
+        assert recorder.commits == 0
 
     async def test_mark_delivered_settles_only_what_this_run_holds(self, session: _Session) -> None:
         await mark_delivered(run_id="r1", thread_id="t1", user_id="u1")

@@ -31,6 +31,13 @@ def stored(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     return mock
 
 
+@pytest.fixture
+def held(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    mock = AsyncMock(return_value=False)
+    monkeypatch.setattr(inject, "holds_message", mock)
+    return mock
+
+
 def _inject(params: dict[str, Any]) -> dict[str, Any]:
     return {"id": 4, "method": "input.inject", "params": params}
 
@@ -235,6 +242,70 @@ class TestInjectAdmission:
 
         assert resp["error"] == "invalid_argument"
         assert "m1" in resp["message"]
+
+
+class TestInjectRepeatAfterTheRun:
+    """A retry of a message the thread still holds succeeds once no run takes input, as the first send did."""
+
+    @pytest.mark.parametrize("refusal", ["no_active_run", "not_accepting"])
+    async def test_repeat_of_a_held_message_succeeds_and_stores_nothing(
+        self, *, admission: AsyncMock, stored: AsyncMock, held: AsyncMock, user: User, refusal: str
+    ) -> None:
+        admission.return_value = refusal
+        held.return_value = True
+
+        resp, _ = await _dispatch(
+            _inject({"namespace": [], "message": {"role": "user", "content": "hi", "id": "m1"}}), user
+        )
+
+        assert resp == {"type": "success", "id": 4, "result": {}, "meta": {"applied_through_seq": 0}}
+        stored.assert_not_awaited()
+        assert held.call_args.kwargs["thread_id"] == "t1"
+        assert held.call_args.kwargs["user_id"] == "u1"
+        assert held.call_args.kwargs["message_id"] == "m1"
+        assert held.call_args.kwargs["message"] == {
+            "role": "user",
+            "content": "hi",
+            "id": "m1",
+            "additional_kwargs": {"injected_by": "u1"},
+        }
+
+    @pytest.mark.parametrize(
+        ("refusal", "error"), [("no_active_run", "no_such_run"), ("not_accepting", "not_supported")]
+    )
+    async def test_id_the_thread_does_not_hold_keeps_the_refusal(
+        self, *, admission: AsyncMock, stored: AsyncMock, held: AsyncMock, user: User, refusal: str, error: str
+    ) -> None:
+        admission.return_value = refusal
+
+        resp, _ = await _dispatch(
+            _inject({"namespace": [], "message": {"role": "user", "content": "hi", "id": "m1"}}), user
+        )
+
+        assert resp["error"] == error
+        held.assert_awaited_once()
+        stored.assert_not_awaited()
+
+    async def test_refused_message_without_an_id_is_not_looked_up(
+        self, admission: AsyncMock, stored: AsyncMock, held: AsyncMock, user: User
+    ) -> None:
+        admission.return_value = "no_active_run"
+
+        resp, _ = await _dispatch(_inject({"namespace": [], "message": {"role": "user", "content": "hi"}}), user)
+
+        assert resp["error"] == "no_such_run"
+        held.assert_not_awaited()
+
+    async def test_admitted_message_is_stored_without_a_lookup(
+        self, admission: AsyncMock, stored: AsyncMock, held: AsyncMock, user: User
+    ) -> None:
+        resp, _ = await _dispatch(
+            _inject({"namespace": [], "message": {"role": "user", "content": "hi", "id": "m1"}}), user
+        )
+
+        assert resp["type"] == "success"
+        stored.assert_awaited_once()
+        held.assert_not_awaited()
 
 
 class TestInjectValidation:

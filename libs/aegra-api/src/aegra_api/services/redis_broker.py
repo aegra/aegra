@@ -130,10 +130,38 @@ def _deserialize_payload(raw: Any) -> Any:
     return raw
 
 
+def _is_end_payload(payload: Any) -> bool:
+    return isinstance(payload, tuple) and bool(payload) and payload[0] == "end"
+
+
+def _merge_terminal_replay(
+    recovered: list[tuple[str, Any]], last_live_id: str | None, pending_live: tuple[str, Any] | None
+) -> list[tuple[str, Any]]:
+    start = next((index + 1 for index, (event_id, _) in enumerate(recovered) if event_id == last_live_id), 0)
+    events = recovered[start:]
+    if pending_live is None or _is_end_payload(pending_live[1]):
+        return events
+
+    live_id = pending_live[0]
+    if any(event_id == live_id for event_id, _ in recovered):
+        return events
+    # Non-resumable messages can be live even when the terminal replay has no copy.
+    sequence = extract_event_sequence(live_id)
+    index = next(
+        (
+            index
+            for index, (event_id, payload) in enumerate(events)
+            if _is_end_payload(payload) or (sequence > 0 and extract_event_sequence(event_id) > sequence)
+        ),
+        len(events),
+    )
+    events.insert(index, pending_live)
+    return events
+
+
 def _is_end_message(raw: str) -> bool:
     """Whether a buffered message is a run's final event."""
-    payload = _deserialize_payload(json.loads(raw)["payload"])
-    return isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end"
+    return _is_end_payload(_deserialize_payload(json.loads(raw)["payload"]))
 
 
 def _backoff_delay(attempt: int) -> float:
@@ -306,7 +334,7 @@ class RedisRunBroker(BaseRunBroker):
             }
         )
 
-        is_end = isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end"
+        is_end = _is_end_payload(payload)
 
         async with self._write_lock:
             # Cache and publish are retried independently so a publish failure
@@ -465,44 +493,32 @@ class RedisRunBroker(BaseRunBroker):
                         end_check = asyncio.create_task(self._recover_terminal_replay())
 
                     message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
+                    live: tuple[str, Any] | None = None
+                    if message is not None and message["type"] == "message":
+                        data = json.loads(message["data"])
+                        event_id = data["event_id"]
+                        # Redis can apply a publish and then lose its reply, causing a retry.
+                        if event_id != last_yielded_event_id:
+                            live = event_id, _deserialize_payload(data["payload"])
 
+                    events = [live] if live is not None else []
                     if end_check is not None and end_check.done():
                         recovered = end_check.result()
                         end_check = None
                         next_end_check = loop.time() + _END_CHECK_INTERVAL
                         if recovered:
-                            # Live delivery may have advanced while the replay read was in flight.
-                            start = next(
-                                (i + 1 for i, (eid, _) in enumerate(recovered) if eid == last_yielded_event_id), 0
-                            )
-                            for event_id, payload in recovered[start:]:
-                                is_end = isinstance(payload, tuple) and payload[0] == "end"
-                                if is_end:
-                                    self._finished = True
-                                yield event_id, payload
-                                if is_end:
-                                    return
-                    if message is None:
-                        if self._finished:
-                            break
-                        continue
-                    if message["type"] != "message":
-                        continue
+                            events = _merge_terminal_replay(recovered, last_yielded_event_id, live)
+                    if not events and self._finished:
+                        break
 
-                    data = json.loads(message["data"])
-                    event_id = data["event_id"]
-                    # A retry can republish the last event if Redis lost its reply.
-                    if event_id == last_yielded_event_id:
-                        continue
-                    last_yielded_event_id = event_id
-
-                    payload = _deserialize_payload(data["payload"])
-                    is_end = isinstance(payload, tuple) and payload[0] == "end"
-                    if is_end:
-                        self._finished = True
-                    yield event_id, payload
-                    if is_end:
-                        return
+                    for event_id, payload in events:
+                        last_yielded_event_id = event_id
+                        is_end = _is_end_payload(payload)
+                        if is_end:
+                            self._finished = True
+                        yield event_id, payload
+                        if is_end:
+                            return
             finally:
                 if end_check is not None:
                     end_check.cancel()
@@ -510,7 +526,9 @@ class RedisRunBroker(BaseRunBroker):
 
     async def _recover_terminal_replay(self) -> list[tuple[str, Any]]:
         if await self._check_end_in_buffer():
-            return await self.replay(None)
+            replayed = await self.replay(None)
+            if replayed and _is_end_payload(replayed[-1][1]):
+                return replayed
         return []
 
     async def _check_end_in_buffer(self) -> bool:

@@ -645,20 +645,25 @@ class TestRedisRunBroker:
 
         assert check_stopped.is_set()
 
-    async def test_finished_replay_is_drained_before_a_live_end(self) -> None:
+    @pytest.mark.parametrize("pending_kind", ["end", "cached", "live-only"])
+    async def test_finished_replay_merges_pending_live_event(self, pending_kind: str) -> None:
         broker = self._make_broker()
         polling, recovered = asyncio.Event(), asyncio.Event()
-        end = ("evt-2", ("end", {"status": "success"}))
+        first = ("run-123_event_1", ("values", 1))
+        live_only = ("run-123_event_2", ("values", 2))
+        cached = ("run-123_event_3", ("values", 3))
+        end = ("run-123_event_4", ("end", {"status": "success"}))
+        pending = {"end": end, "cached": cached, "live-only": live_only}[pending_kind]
 
         async def recover() -> list[tuple[str, Any]]:
             await polling.wait()
             recovered.set()
-            return [("evt-1", ("values", 1)), end]
+            return [first, cached, end]
 
         async def poll(**_kwargs: Any) -> dict[str, str]:
             polling.set()
             await recovered.wait()
-            return {"type": "message", "data": json.dumps({"event_id": end[0], "payload": end[1]})}
+            return {"type": "message", "data": json.dumps({"event_id": pending[0], "payload": pending[1]})}
 
         client = MagicMock(pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))))
         with (
@@ -669,7 +674,7 @@ class TestRedisRunBroker:
             async with asyncio.timeout(1):
                 events = [event async for event in broker.aiter()]
 
-        assert events == [("evt-1", ("values", 1)), end]
+        assert events == ([first, live_only, cached, end] if pending_kind == "live-only" else [first, cached, end])
 
     def test_mark_finished(self) -> None:
         broker = self._make_broker()

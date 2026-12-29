@@ -10,7 +10,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_openai import OpenAIEmbeddings
 from langgraph.store.base.embed import ensure_embeddings
 
-from aegra_api.config import StoreIndexConfig
+from aegra_api.config import ConfigError, StoreIndexConfig
 from aegra_api.core.store_index import is_embed_path, resolve_store_index
 
 ASYNC_EMBED_FILE = """
@@ -152,11 +152,15 @@ def test_path_keeps_other_index_keys(tmp_path: Path) -> None:
     assert resolved["dims"] == 2
 
 
-def test_missing_file_raises_with_resolved_path(tmp_path: Path) -> None:
+def test_missing_file_raises_config_error_with_resolved_path(tmp_path: Path) -> None:
+    """A mistyped path is a config mistake, not an OSError that startup reads as a database failure."""
     index: StoreIndexConfig = {"dims": 2, "embed": "./missing.py:embed"}
 
-    with pytest.raises(FileNotFoundError, match="missing.py"):
+    with pytest.raises(ConfigError) as raised:
         resolve_store_index(index, base_dir=tmp_path)
+
+    assert not isinstance(raised.value, OSError)
+    assert str((tmp_path / "missing.py").resolve()) in str(raised.value)
 
 
 def test_missing_attribute_raises(tmp_path: Path) -> None:

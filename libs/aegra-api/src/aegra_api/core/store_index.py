@@ -11,6 +11,8 @@ from langchain_core.embeddings import Embeddings
 from langgraph.store.base.embed import AEmbeddingsFunc, EmbeddingsFunc
 from langgraph.store.postgres.base import PostgresIndexConfig
 
+from aegra_api.config import ConfigError
+
 logger = structlog.get_logger(__name__)
 
 _EMBED_KWARGS = "embed_kwargs"
@@ -60,7 +62,7 @@ def load_embed(embed: str, *, base_dir: Path | None) -> Embeddings | EmbeddingsF
     """Import the ``Embeddings`` instance or embedding function a ``path/to/file.py:name`` names.
 
     Raises:
-        FileNotFoundError: If the file does not exist.
+        ConfigError: If the file does not exist.
         AttributeError: If the file defines no such name.
         TypeError: If the name is neither an ``Embeddings`` instance nor callable.
     """
@@ -69,7 +71,8 @@ def load_embed(embed: str, *, base_dir: Path | None) -> Embeddings | EmbeddingsF
     if not path.is_absolute():
         path = ((base_dir or Path.cwd()) / path).resolve()
     if not path.is_file():
-        raise FileNotFoundError(f"store.index.embed file not found: {path}")
+        # Not FileNotFoundError: startup reads any OSError from database setup as a failed connection.
+        raise ConfigError(f"store.index.embed file not found: {path}")
 
     module_name = f"aegra_store_embed_{path.stem}"
     spec = importlib.util.spec_from_file_location(module_name, path)

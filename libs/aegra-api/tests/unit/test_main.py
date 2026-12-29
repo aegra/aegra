@@ -11,6 +11,7 @@ import pytest
 import aegra_api.main as main_module
 from aegra_api.config import ConfigError
 from aegra_api.core import auth_middleware
+from aegra_api.core.store_index import resolve_store_index
 from aegra_api.observability.base import get_observability_manager
 from aegra_api.services import run_preparation, webhook_policy
 
@@ -327,6 +328,29 @@ async def test_closes_db_manager_when_graph_load_fails(
             pass
 
     assert lifespan_events == ["db.initialize", "graphs.initialize", "db.close"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_missing_store_embed_file_stops_startup_without_database_tips(
+    monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str], tmp_path: Path
+) -> None:
+    """A mistyped ``store.index.embed`` path must not send the operator to check PostgreSQL."""
+
+    async def load_store_index() -> None:
+        lifespan_events.append("db.initialize")
+        resolve_store_index({"dims": 2, "embed": "./missing.py:embed"}, base_dir=tmp_path)
+
+    main_module.db_manager.initialize = AsyncMock(side_effect=load_store_index)
+    connection_help = MagicMock()
+    monkeypatch.setattr(main_module, "_log_connection_help", connection_help)
+
+    with pytest.raises(ConfigError, match="missing.py"):
+        async with main_module.lifespan(MagicMock()):
+            pass
+
+    connection_help.assert_not_called()
+    assert lifespan_events == ["db.initialize"]
 
 
 @pytest.mark.unit

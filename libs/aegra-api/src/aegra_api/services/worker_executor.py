@@ -128,8 +128,9 @@ class WorkerExecutor(BaseExecutor):
             try:
                 if await client.exists(done_key):
                     return
-            except REDIS_ERRORS:
-                pass
+            except REDIS_ERRORS as exc:
+                # Not fatal: every second poll asks Postgres, which has the final status.
+                logger.debug("Done-key check failed, relying on Postgres", run_id=run_id, error=str(exc))
 
             poll_count += 1
             if poll_count % 2 == 0 and await _is_run_terminal(run_id):

@@ -1,6 +1,7 @@
 """Failover behavior of the Redis Cluster clients and broker, against real redis-py over real sockets."""
 
 import asyncio
+import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
@@ -71,6 +72,17 @@ async def _wait_for_subscriber(cluster: FakeRedisCluster, channel: str) -> None:
     async with asyncio.timeout(_DEADLINE):
         while not cluster.subscribers[channel]:
             await asyncio.sleep(0.01)
+
+
+@contextlib.asynccontextmanager
+async def _cancel_listener() -> AsyncIterator[str]:
+    """Run a cancel listener, which sends no command of its own, and yield its channel."""
+    manager = RedisBrokerManager()
+    await manager.start()
+    try:
+        yield manager._cancel_channel
+    finally:
+        await manager.stop()
 
 
 async def _emit(manager: RedisBrokerManager, run_id: str, payload: tuple[str, Any]) -> None:
@@ -221,3 +233,56 @@ async def test_live_event_is_published_while_the_replay_shard_is_down(
     await asyncio.wait_for(task, _DEADLINE)
 
     assert [payload for _, payload in received] == [("end", {"status": "success"})]
+
+
+async def test_idle_subscriber_finds_the_new_nodes_after_every_node_is_replaced(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect([await cluster.add_node()])
+    async with _cancel_listener() as channel:
+        await _wait_for_subscriber(cluster, channel)
+        retired = cluster.layout
+        cluster.layout = [await cluster.add_node(), await cluster.add_node()]
+        for node in retired:
+            await node.stop()
+
+        await _wait_for_subscriber(cluster, channel)
+
+        assert cluster.node_serving(channel) in cluster.layout
+
+
+async def test_subscriber_leaves_a_node_that_stays_connected_but_stops_answering(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_HEALTH_CHECK_INTERVAL", 1)
+    await connect(cluster.layout)
+    async with _cancel_listener() as channel:
+        await _wait_for_subscriber(cluster, channel)
+        silent = cluster.node_serving(channel)
+        silent.frozen = True
+        cluster.layout = [await cluster.add_node() if node is silent else node for node in cluster.layout]
+        cluster.subscribers[channel].clear()
+
+        await _wait_for_subscriber(cluster, channel)
+
+        assert cluster.node_serving(channel) is not silent
+
+
+async def test_idle_subscriber_keeps_its_connection_while_the_node_answers(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_HEALTH_CHECK_INTERVAL", 1)
+    await connect(cluster.layout)
+    async with _cancel_listener() as channel:
+        await _wait_for_subscriber(cluster, channel)
+        before = set(cluster.subscribers[channel])
+        node = cluster.node_serving(channel)
+        node.calls.clear()
+
+        async with asyncio.timeout(_DEADLINE):
+            while node.calls["PING"] < 2:
+                await asyncio.sleep(0.05)
+        # Longer than the time a silent node is given.
+        await asyncio.sleep(_SOCKET_TIMEOUT * 4)
+
+        assert cluster.subscribers[channel] == before

@@ -97,7 +97,9 @@ class FakeNode:
         if command == "COMMAND":
             return _command_table()
         if command == "PING":
-            return b"+PONG\r\n"
+            # RESP2 answers a subscribed connection with a push-shaped pong, which redis-py matches on.
+            subscribed = any(writer in writers for writers in self.cluster.subscribers.values())
+            return _array([_bulk("pong"), _bulk(args[0] if args else "")]) if subscribed else b"+PONG\r\n"
         if command == "SUBSCRIBE":
             self.cluster.subscribers[args[0]].add(writer)
             return _array([_bulk("subscribe"), _bulk(args[0]), b":1\r\n"])
@@ -136,6 +138,11 @@ class FakeRedisCluster:
     async def aclose(self) -> None:
         for node in self._started:
             await node.stop()
+
+    def node_serving(self, channel: str) -> FakeNode:
+        """The node the only subscriber of ``channel`` is connected to."""
+        (writer,) = self.subscribers[channel]
+        return next(node for node in self._started if writer in node._writers)
 
     def _slot_ranges(self) -> list[tuple[int, int, FakeNode]]:
         size = 16384 // len(self.layout)

@@ -19,7 +19,7 @@ from typing import Any
 import redis.asyncio as aioredis
 import structlog
 from redis.asyncio.client import PubSub
-from redis.asyncio.cluster import RedisCluster
+from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.exceptions import ConnectionError as RedisConnectionError
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
@@ -96,27 +96,62 @@ async def _publish(client: aioredis.Redis | RedisCluster, channel: str, message:
 _cluster_pubsub_pools: set[aioredis.ConnectionPool] = set()
 
 
-def _cluster_pubsub_pool(client: RedisCluster) -> aioredis.ConnectionPool:
-    """Build a single-connection pool against a random node: any node relays every channel, and a new
-    pick per attempt spreads subscribers and moves a reconnect off a dead node.
+class _ClusterPubSub(PubSub):
+    """Raises once a health-check PING stays unanswered. redis-py sends it but never expects the reply,
+    so a node that hangs without closing the connection would hold its subscribers forever.
     """
-    if len(_cluster_pubsub_pools) >= settings.redis.REDIS_MAX_CONNECTIONS:
-        raise RedisConnectionError("Too many pub/sub connections")
+
+    _silent_since: float | None = None
+
+    async def get_message(
+        self, ignore_subscribe_messages: bool = False, timeout: float | None = 0.0
+    ) -> dict[str, Any] | None:
+        message = await super().get_message(ignore_subscribe_messages, timeout)
+        now = asyncio.get_running_loop().time()
+        # redis-py pushes next_health_check forward on every reply, so it only stays overdue on silence.
+        conn = self.connection
+        if conn is None or not conn.health_check_interval or now <= conn.next_health_check:
+            self._silent_since = None
+        elif self._silent_since is None:
+            self._silent_since = now
+        elif now - self._silent_since > settings.redis.REDIS_CLUSTER_SOCKET_TIMEOUT:
+            raise RedisConnectionError("Cluster node stopped answering pub/sub health checks")
+        return message
+
+
+async def _pick_live_node(client: RedisCluster) -> ClusterNode:
+    """Any node relays every channel, so a random one spreads subscribers and moves a reconnect elsewhere."""
+    # Does nothing unless an earlier failure asked for a topology refresh.
+    await client.initialize()
     if not client.get_nodes():
         raise RedisConnectionError("No cluster nodes available for pub/sub")
     node = client.get_random_node()
+    # Pub/sub bypasses the cluster client, which only refreshes its topology after one of its own
+    # commands fails. Without this probe a subscriber would keep picking nodes that are gone.
+    await client.execute_command("PING", target_nodes=node)
+    return node
+
+
+def _cluster_pubsub_pool(node: ClusterNode) -> aioredis.ConnectionPool:
+    """Build a single-connection pool. Nothing is awaited between the cap check and the registration,
+    so concurrent subscribers cannot slip past the cap.
+    """
+    if len(_cluster_pubsub_pools) >= settings.redis.REDIS_MAX_CONNECTIONS:
+        raise RedisConnectionError("Too many pub/sub connections")
     pool_kwargs = dict(node.connection_kwargs)
     pool_kwargs.pop("host", None)
     pool_kwargs.pop("port", None)
     pool_kwargs.pop("event_dispatcher", None)
     pool_kwargs["decode_responses"] = True
-    return aioredis.ConnectionPool(
+    pool = aioredis.ConnectionPool(
         connection_class=node.connection_class,
         host=node.host,
         port=node.port,
         max_connections=1,
         **pool_kwargs,
     )
+    _cluster_pubsub_pools.add(pool)
+    return pool
 
 
 @contextlib.asynccontextmanager
@@ -126,9 +161,8 @@ async def _subscribed(channel: str) -> AsyncIterator[PubSub]:
     owned_pool: aioredis.ConnectionPool | None = None
     pubsub: PubSub
     if isinstance(client, RedisCluster):
-        owned_pool = _cluster_pubsub_pool(client)
-        _cluster_pubsub_pools.add(owned_pool)
-        pubsub = aioredis.Redis(connection_pool=owned_pool).pubsub()
+        owned_pool = _cluster_pubsub_pool(await _pick_live_node(client))
+        pubsub = _ClusterPubSub(owned_pool)
     else:
         pubsub = client.pubsub()
     try:

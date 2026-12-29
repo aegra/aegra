@@ -327,9 +327,9 @@ def get_extensions() -> dict[str, Any]:
     if config is None:
         return {}
 
-    extensions = config.get("extensions")
-    if extensions is None:
+    if "extensions" not in config:
         return {}
+    extensions = config["extensions"]
     if not isinstance(extensions, dict):
         logger.warning(f"'extensions' in {_resolve_config_path()} is not a JSON object, ignoring it")
         return {}

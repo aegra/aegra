@@ -27,7 +27,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Feature | Status | Notes |
 |:--|:--|:--|
 | Thread CRUD | Supported | Create, read, update, delete, search, and count threads. |
-| Thread search with `select` and `extract` | Supported | `POST /threads/search` filters by `ids`, `status`, `metadata` and `values` (JSONB containment on the latest values). `select` returns only the named fields: `thread_id`, `status`, `metadata`, `created_at`, `updated_at`, `values`, `interrupts`. `config` and `context` are not returned on threads and return `422`. `extract` reads up to 10 paths from `values`, `metadata` or `interrupts` into `extracted`. |
+| Thread search with `select` and `extract` | Supported | `POST /threads/search` filters by `ids`, `status`, `metadata` and `values` (JSONB containment on the latest values). `select` returns only the named fields: `thread_id`, `status`, `metadata`, `created_at`, `updated_at`, `values`, `interrupts`. `config` and `context` are not returned on threads and return `422`. `extract` reads up to 10 paths from `values`, `metadata` or `interrupts` into `extracted`. A path is at most 256 characters and 32 steps; an alias is at most 64 characters. |
 | State persistence | Supported | PostgreSQL checkpoints via LangGraph. |
 | Thread state inspection | Supported | Get current state, values, and next nodes for any thread. Thread objects also carry the latest `values` and `interrupts`. |
 | Thread history | Supported | Full checkpoint history with replay capability and metadata filtering. |
@@ -46,6 +46,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 | Any JSON run input | Supported | `input` takes any JSON value (object, list, string, number, boolean), for graphs whose input is not an object. The `Run` response returns it as sent, and returns a non-object `output` the same way. |
 | Missing-thread behavior (`if_not_exists`) | Supported | `create` (the default) creates the thread, `reject` returns `404`. LangGraph Platform defaults to `reject`. A stateless run always gets its own thread, so the field has no effect there. |
 | Delayed runs (`after_seconds`) | Coming soon | Runs start at once. A value above `0` returns `422` instead of being ignored. Tracked in [#574](https://github.com/aegra/aegra/issues/574). |
+| Strict resume (`strict_resume`) | Coming soon | A resume that answers an interrupt that is not waiting is not refused. `true` returns `422` instead of being ignored. |
 | Unknown run and cron fields | Supported | A request field Aegra does not declare is dropped and logged at warning level with its name, so a client sending something the server does not act on shows up in the log. |
 | Checkpoint durability | Supported | `durability` (`sync`, `async`, `exit`) per run or cron, deprecated `checkpoint_during` alias, server default via `checkpointer.durability` or `AEGRA_CHECKPOINT_DURABILITY`. |
 | Cron / scheduled jobs | Supported | Create, read, update, delete, search, and count scheduled jobs, including metadata filtering. Standard and seconds-level cron expressions. IANA timezone support. |
@@ -87,6 +88,7 @@ description: "What Aegra supports today, what's coming soon, and what's not yet 
 |:--|:--|:--|
 | Configurable auth handlers | Supported | Write Python functions for JWT, OAuth, Firebase, or custom schemes. |
 | Fine-grained authorization | Supported | Per-resource access control based on user identity. |
+| Handler filters on columns | Supported | A filter dict returned by an `@auth.on` handler matches metadata, except `graph_id` and `name` on assistants and `status` on threads, which match the real column. If a handler uses one of those names for a metadata key (for example your own thread `status` such as `open` or `restricted`), move it to the `{"metadata": {"status": "open"}}` form before you upgrade. Otherwise the filter can return fewer rows or more: `{"status": "idle"}` matches every idle thread of that user, including one whose metadata `status` is `restricted`. See [Filter shapes](/guides/authentication#filter-shapes). |
 | Studio auth bypass | Supported | Optional flag to disable auth for local development. |
 
 ### Extensibility

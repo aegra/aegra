@@ -12,7 +12,12 @@ from aegra_api.models.search_limit import (
     resolve_search_limit,
     search_limit_json_schema_extra,
 )
-from aegra_api.utils.json_path import EXTRACT_ROOTS, parse_extract_path
+from aegra_api.utils.json_path import (
+    EXTRACT_ROOTS,
+    MAX_EXTRACT_PATH_LENGTH,
+    MAX_EXTRACT_PATH_STEPS,
+    parse_extract_path,
+)
 from aegra_api.utils.status_compat import validate_thread_status
 
 # Upper bound keeping now + timedelta(minutes=ttl) finite and timedelta-safe
@@ -164,6 +169,8 @@ class ThreadSearchItem(Thread):
 ThreadSelectField = Literal["thread_id", "status", "metadata", "created_at", "updated_at", "values", "interrupts"]
 
 MAX_EXTRACT_PATHS = 10
+# Every returned row repeats each alias as a key in `extracted`.
+MAX_EXTRACT_ALIAS_LENGTH = 64
 _EXTRACT_ALIAS_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*")
 # An alias equal to a thread field would read as that field to a client merging `extracted` into the thread.
 _RESERVED_EXTRACT_ALIASES: frozenset[str] = frozenset(ThreadSearchItem.model_fields) | {"config", "context"}
@@ -184,10 +191,12 @@ class ThreadSearchRequest(BaseModel):
     )
     extract: dict[str, str] | None = Field(
         None,
-        description=f"Up to {MAX_EXTRACT_PATHS} paths to read from each thread, keyed by alias, e.g. "
+        description=f"Up to {MAX_EXTRACT_PATHS} paths to read from each thread, keyed by alias "
+        f"(at most {MAX_EXTRACT_ALIAS_LENGTH} characters), e.g. "
         '`{"last_message": "values.messages[-1]"}`. Paths start at '
         f"{', '.join(f'`{root}`' for root in EXTRACT_ROOTS)} and use `.key` and `[index]` steps; "
-        "negative indexes count from the end. Results go under `extracted`; a path that is missing reads null.",
+        f"negative indexes count from the end. A path is at most {MAX_EXTRACT_PATH_LENGTH} characters and "
+        f"{MAX_EXTRACT_PATH_STEPS} steps. Results go under `extracted`; a path that is missing reads null.",
     )
     # None default + validate_default so omitted and JSON null share one resolver.
     limit: int | None = Field(
@@ -245,6 +254,10 @@ class ThreadSearchRequest(BaseModel):
         if len(v) > MAX_EXTRACT_PATHS:
             raise ValueError(f"extract takes at most {MAX_EXTRACT_PATHS} paths, got {len(v)}")
         for alias, path in v.items():
+            if len(alias) > MAX_EXTRACT_ALIAS_LENGTH:
+                raise ValueError(
+                    f"extract alias is {len(alias)} characters long; the limit is {MAX_EXTRACT_ALIAS_LENGTH}"
+                )
             if not _EXTRACT_ALIAS_RE.fullmatch(alias):
                 raise ValueError(f"extract alias {alias!r} must match ^[a-zA-Z_][a-zA-Z0-9_]*$")
             if alias in _RESERVED_EXTRACT_ALIASES:

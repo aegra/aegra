@@ -53,7 +53,7 @@ from aegra_api.services.run_status import interrupt_run_before_delete, store_thr
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService
 from aegra_api.services.thread_ttl import get_thread_ttl_config, prune_expired_threads_for_user, prune_threads_by_id
-from aegra_api.utils.json_path import parse_extract_path, resolve_extract_path
+from aegra_api.utils.json_path import ExtractPath, parse_extract_path, resolve_extract_path
 from aegra_api.utils.jsonb import jsonb_patch, jsonb_shallow_merge
 from aegra_api.utils.run_utils import checkpoint_coordinates
 
@@ -197,15 +197,20 @@ def _serialize_thread(thread_orm: ThreadORM, default_metadata: dict[str, Any] | 
 _STATE_COLUMNS: dict[str, Any] = {"values": ThreadORM.values_json, "interrupts": ThreadORM.interrupts_json}
 
 
-def _state_fields_needed(request: ThreadSearchRequest) -> set[str]:
+def _state_fields_needed(request: ThreadSearchRequest, extract_paths: dict[str, ExtractPath] | None) -> set[str]:
     """The cached state fields (values, interrupts) the response reads, so the rest stay unloaded."""
     if request.select is None:
         return set(_STATE_COLUMNS)
-    roots = {parse_extract_path(path)[0] for path in (request.extract or {}).values()}
+    roots = {root for root, _ in (extract_paths or {}).values()}
     return (set(request.select) | roots) & set(_STATE_COLUMNS)
 
 
-def _project_thread(thread_orm: ThreadORM, request: ThreadSearchRequest, state_fields: set[str]) -> dict[str, Any]:
+def _project_thread(
+    thread_orm: ThreadORM,
+    request: ThreadSearchRequest,
+    state_fields: set[str],
+    extract_paths: dict[str, ExtractPath] | None,
+) -> dict[str, Any]:
     """One search result with only the selected fields, plus `extracted` when the request has `extract`."""
     full = _serialize_thread_summary(thread_orm).model_dump()
     if "values" in state_fields:
@@ -216,8 +221,8 @@ def _project_thread(thread_orm: ThreadORM, request: ThreadSearchRequest, state_f
         full["interrupts"] = interrupts if isinstance(interrupts, dict) else {}
 
     item = dict(full) if request.select is None else {name: full[name] for name in request.select}
-    if request.extract is not None:
-        item["extracted"] = {alias: resolve_extract_path(full, path) for alias, path in request.extract.items()}
+    if extract_paths is not None:
+        item["extracted"] = {alias: resolve_extract_path(full, path) for alias, path in extract_paths.items()}
     return item
 
 
@@ -1095,13 +1100,19 @@ async def search_threads(
         result = await session.scalars(stmt)
         return [_serialize_thread(t) for t in result.all()]
 
-    state_fields = _state_fields_needed(request)
+    # Parsed once here: the projection resolves every path on every row.
+    extract_paths = (
+        {alias: parse_extract_path(path) for alias, path in request.extract.items()}
+        if request.extract is not None
+        else None
+    )
+    state_fields = _state_fields_needed(request, extract_paths)
     # Unread state columns stay out of the query: a thread's values can hold its whole conversation.
     stmt = stmt.options(
         *(defer(col, raiseload=True) for name, col in _STATE_COLUMNS.items() if name not in state_fields)
     )
     result = await session.scalars(stmt)
-    items = [_project_thread(t, request, state_fields) for t in result.all()]
+    items = [_project_thread(t, request, state_fields, extract_paths) for t in result.all()]
     # sqlalchemy_safe would drop user keys starting with `_sa` from values, metadata and extracted.
     return JSONResponse(jsonable_encoder(items, sqlalchemy_safe=False))
 

@@ -6,8 +6,23 @@ from unittest.mock import patch
 
 import pytest
 
+from aegra_api import config as config_module
 from aegra_api.config import get_extensions, load_checkpointer_config, load_http_config, load_store_config
 from aegra_api.settings import settings
+
+
+@pytest.fixture(autouse=True)
+def _discover_config_from_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the config from the test's working directory, not an `AEGRA_CONFIG` set in the environment."""
+    monkeypatch.setattr(settings.app, "AEGRA_CONFIG", None)
+
+
+@pytest.fixture
+def logged_warnings(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Warnings the config module logs; structlog output does not reach caplog."""
+    recorded: list[str] = []
+    monkeypatch.setattr(config_module.logger, "warning", lambda event, *args, **kwargs: recorded.append(event))
+    return recorded
 
 
 def test_load_http_config_from_aegra_json(tmp_path, monkeypatch):
@@ -308,22 +323,29 @@ def test_get_extensions_returns_empty_dict_when_no_config(tmp_path: Path, monkey
 
 
 def test_get_extensions_returns_empty_dict_when_section_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logged_warnings: list[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "aegra.json").write_text(json.dumps({"graphs": {"agent": "./graph.py:graph"}}))
 
-    assert get_extensions() == {}
+    extensions = get_extensions()
+
+    assert extensions == {}
+    assert logged_warnings == []
 
 
-@pytest.mark.parametrize("value", [["a", "b"], "my_app", 42, True])
-def test_get_extensions_returns_empty_dict_when_section_not_an_object(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: object
+@pytest.mark.parametrize("value", [None, ["a", "b"], "my_app", 42, True])
+def test_get_extensions_warns_and_returns_empty_dict_when_section_not_an_object(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, logged_warnings: list[str], value: object
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "aegra.json").write_text(json.dumps({"extensions": value}))
 
-    assert get_extensions() == {}
+    extensions = get_extensions()
+
+    assert extensions == {}
+    assert len(logged_warnings) == 1
+    assert "not a JSON object" in logged_warnings[0]
 
 
 def test_get_extensions_returns_empty_dict_when_config_invalid_json(

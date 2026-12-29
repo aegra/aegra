@@ -22,6 +22,14 @@ Aegra is an open-source, self-hosted alternative to LangSmith Deployments. This 
 pip install aegra-api
 ```
 
+To serve the MCP endpoint at `/mcp`, install the `mcp` extra, which adds a compatible MCP SDK:
+
+```bash
+pip install "aegra-api[mcp]"
+```
+
+See the [MCP guide](https://docs.aegra.dev/guides/mcp) for configuration.
+
 ## Quick Start
 
 The easiest way to get started is with the [aegra-cli](../aegra-cli/README.md):
@@ -135,7 +143,7 @@ OTEL_TARGETS=LANGFUSE,PHOENIX
 | `/store/items/search` | POST | Semantic search |
 | `/store/namespaces` | POST | List store namespaces |
 | `/health` | GET | Health check |
-| `/mcp` | POST | MCP (Model Context Protocol) Streamable HTTP endpoint |
+| `/mcp` | POST | MCP (Model Context Protocol) Streamable HTTP endpoint (served when a compatible MCP SDK is installed, for example through the `mcp` extra) |
 
 ## Creating Graphs
 

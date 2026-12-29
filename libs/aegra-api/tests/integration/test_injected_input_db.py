@@ -375,7 +375,7 @@ async def _claim(
                 RunInputORM.thread_id == thread_id, RunInputORM.message_id == message_id
             )
         )
-        return row.one().tuple()
+        return row.one()._tuple()
 
 
 class TestRelease:

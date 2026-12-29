@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
@@ -782,6 +783,31 @@ class TestRedisBrokerManager:
         assert [before, *outage, after] == sorted({before, *outage, after})
         assert counter["value"] == after
 
+    @pytest.mark.asyncio
+    async def test_sequence_passes_a_fallback_id_the_replay_buffer_cannot_show(self) -> None:
+        """A worker taking the run over must not read an unreachable buffer as an empty one."""
+        manager = self._make_manager()
+        previous_id = int(time.time() * 1000)
+        counter = {"value": 5}
+
+        async def _incrby(_key: str, amount: int = 1) -> int:
+            counter["value"] += amount
+            return counter["value"]
+
+        client = MagicMock(
+            expire=AsyncMock(),
+            incr=_incrby,
+            incrby=_incrby,
+            lrange=AsyncMock(side_effect=RedisConnectionError("replay shard down")),
+        )
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            sequences = [extract_event_sequence(await manager.allocate_event_id("run-123")) for _ in range(2)]
+
+        assert previous_id < sequences[0] < sequences[1]
+        assert counter["value"] == sequences[1], "the next worker must see the lifted counter"
+
     def test_cleanup_forgets_the_last_sequence(self) -> None:
         manager = self._make_manager()
         manager._last_sequences.update({"run-1": 7, "run-2": 7})
@@ -864,10 +890,14 @@ class TestCancelBroadcastOrigin:
 
 
 class _ReplayShard:
-    """Holds one replay list, records the event ids of each write, and fails while it is down."""
+    """Holds one replay list, records the event ids of each write, and fails while it is down.
+    The counter is on another shard, with an outage of its own.
+    """
 
     def __init__(self) -> None:
         self.down = True
+        self.counter = 0
+        self.counter_down = False
         self.messages: list[str] = []
         self.writes: list[list[str]] = []
         self.published = 0
@@ -875,7 +905,19 @@ class _ReplayShard:
             spec=RedisCluster,
             execute_command=self._execute,
             lrange=self._lrange,
+            get=self._get,
+            incrby=self._incrby,
+            expire=AsyncMock(),
         )
+
+    async def _get(self, _key: str) -> str | None:
+        if self.counter_down:
+            raise RedisConnectionError("counter shard down")
+        return str(self.counter) if self.counter else None
+
+    async def _incrby(self, _key: str, amount: int) -> int:
+        self.counter += amount
+        return self.counter
 
     @property
     def event_ids(self) -> list[str]:
@@ -1069,6 +1111,36 @@ class TestSavingMissedEvents:
 
         assert shard.event_ids == ["run-1_event_1", "run-1_event_2"]
 
+    @pytest.mark.parametrize(("counter", "expected"), [(0, 7), (3, 7), (7, 7), (9, 9)])
+    @pytest.mark.asyncio
+    async def test_save_brings_the_counter_up_to_its_events_but_never_back(
+        self, shard: _ReplayShard, broker: RedisRunBroker, counter: int, expected: int
+    ) -> None:
+        shard.counter = counter
+        await self._put(broker, 7, 5)
+
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.counter == expected
+        assert shard.client.expire.await_count == (1 if counter < expected else 0)
+
+    @pytest.mark.asyncio
+    async def test_events_wait_until_the_counter_can_be_raised(
+        self, shard: _ReplayShard, broker: RedisRunBroker
+    ) -> None:
+        """Stored any earlier, a client could replay an id that the counter is still behind."""
+        shard.counter_down = True
+        await self._put(broker, 1)
+
+        shard.down = False
+        await asyncio.sleep(0.02)
+        assert shard.messages == []
+        shard.counter_down = False
+        await self._finish_saving(broker)
+
+        assert (shard.event_ids, shard.counter) == (["run-1_event_1"], 1)
+
     @pytest.mark.asyncio
     async def test_expired_events_are_not_saved_when_the_shard_comes_back(
         self, shard: _ReplayShard, broker: RedisRunBroker, monkeypatch: pytest.MonkeyPatch
@@ -1248,21 +1320,6 @@ class TestRedisClusterBroker:
 
         assert len(pending) == 2
         assert sum(isinstance(result, RedisConnectionError) for result in results) == 3
-
-    @pytest.mark.asyncio
-    async def test_takeover_continues_when_the_replay_buffer_is_unreachable(self) -> None:
-        manager = RedisBrokerManager()
-        client = MagicMock(
-            expire=AsyncMock(),
-            incr=AsyncMock(return_value=6),
-            lrange=AsyncMock(side_effect=RedisConnectionError("replay shard down")),
-        )
-
-        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
-            mock_rm.get_client.return_value = client
-            event_id = await manager.allocate_event_id("run-123")
-
-        assert extract_event_sequence(event_id) == 6
 
     @pytest.mark.asyncio
     async def test_subscribed_on_cluster_closes_owned_pool(self) -> None:

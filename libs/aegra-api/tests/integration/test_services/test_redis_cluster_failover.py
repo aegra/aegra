@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -12,9 +13,11 @@ from aegra_api.core import redis_manager as redis_manager_module
 from aegra_api.core.active_runs import active_runs
 from aegra_api.core.redis_manager import REDIS_ERRORS, RedisManager
 from aegra_api.services import redis_broker
+from aegra_api.services import streaming_service as streaming_service_module
 from aegra_api.services.event_streaming import session as session_module
 from aegra_api.services.event_streaming.session import ThreadEventSession
 from aegra_api.services.redis_broker import RedisBrokerManager, RedisRunBroker
+from aegra_api.services.streaming_service import StreamingService
 from aegra_api.utils import extract_event_sequence
 from tests.fixtures.fake_redis_cluster import HOST, FakeNode, FakeRedisCluster
 
@@ -402,6 +405,73 @@ async def test_replay_keeps_its_order_when_another_worker_takes_over_before_the_
         ("values", 2),
         ("end", {"status": "success"}),
     ]
+
+
+async def test_sequence_keeps_increasing_when_the_replay_shard_is_down_during_a_takeover(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    first_worker, second_worker = RedisBrokerManager(), RedisBrokerManager()
+    run_id, counter_node = _run_id_on_shards(
+        cluster, down=[first_worker._counter_prefix], up=first_worker._cache_prefix
+    )
+    replay_node = cluster.owner_of_key(f"{first_worker._cache_prefix}{run_id}")
+    await counter_node.stop()
+    await _emit(first_worker, run_id, ("values", "fallback id"))
+    await counter_node.start()
+
+    await replay_node.stop()
+    await _emit(second_worker, run_id, ("values", "taken over"))
+    await replay_node.start()
+    await _emit(second_worker, run_id, ("values", "recovered"))
+    await _wait_until(lambda: not second_worker.get_or_create_broker(run_id)._unsaved)
+
+    events = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
+    assert [payload[1] for _, payload in events] == ["fallback id", "taken over", "recovered"]
+    sequences = [extract_event_sequence(event_id) for event_id, _ in events]
+    assert sequences == sorted(set(sequences)), "a consumer drops events whose sequence goes backwards"
+
+
+async def test_late_client_gets_live_events_after_a_worker_that_was_cut_off_saves_its_own(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The worker numbered its events by time while it could not reach the counter. A client that
+    replays such an id skips every live event with a lower one.
+    """
+    await connect(cluster.layout)
+    cut_off, successor, api = RedisBrokerManager(), RedisBrokerManager(), RedisBrokerManager()
+    monkeypatch.setattr(streaming_service_module, "broker_manager", api)
+    reconnected = asyncio.Event()
+    save = RedisRunBroker._save_batch
+
+    async def _save_once_reconnected(broker: RedisRunBroker, batch: list[str]) -> None:
+        await reconnected.wait()
+        await save(broker, batch)
+
+    monkeypatch.setattr(RedisRunBroker, "_save_batch", _save_once_reconnected)
+    nodes = list(cluster.layout)
+    for node in nodes:
+        await node.stop()
+    await _emit(cut_off, "run-1", ("values", {"step": "cut off"}))
+    for node in nodes:
+        await node.start()
+    await _emit(successor, "run-1", ("values", {"step": "taken over"}))
+    reconnected.set()
+    await _wait_until(lambda: not cut_off.get_or_create_broker("run-1")._unsaved)
+
+    async def _read_stream() -> str:
+        run = MagicMock(run_id="run-1", status="running")
+        return "".join([chunk async for chunk in StreamingService().stream_run_execution(run)])
+
+    client = asyncio.create_task(_read_stream())
+    await _wait_for_subscriber(cluster, f"{api._channel_prefix}run-1")
+    await _emit(successor, "run-1", ("values", {"step": "live"}))
+    await _emit(successor, "run-1", ("end", {"status": "success"}))
+    async with asyncio.timeout(_DEADLINE):
+        received = await client
+
+    assert [step for step in ("cut off", "taken over", "live") if step not in received] == []
+    assert "event: end" in received
 
 
 async def test_v2_cursor_issued_during_an_outage_does_not_hide_a_later_run(

@@ -360,7 +360,20 @@ class RedisRunBroker(BaseRunBroker):
 
     async def _save_batch(self, batch: list[str]) -> None:
         client = redis_manager.get_client()
+        # First, so that a worker which took the run over is already numbering past these events.
+        await self._raise_counter(client, max(extract_event_sequence(json.loads(raw)["event_id"]) for raw in batch))
         await self._write_on_cluster(client, _CLUSTER_MERGE_SCRIPT, *batch)
+
+    async def _raise_counter(self, client: aioredis.Redis | RedisCluster, sequence: int) -> None:
+        """Bring the shared counter up to a fallback id it never saw. A client that replayed that id
+        skips every later event with a lower one.
+        """
+        current = int(await client.get(self._counter_key) or 0)
+        if current >= sequence:
+            return
+        # Added, not set: another worker may count on in between, and the counter must never go back.
+        await client.incrby(self._counter_key, sequence - current)
+        await client.expire(self._counter_key, _REPLAY_TTL_SECONDS)
 
     async def _write_on_cluster(self, client: aioredis.Redis | RedisCluster, script: str, *messages: str) -> None:
         await client.execute_command(
@@ -654,7 +667,12 @@ class RedisBrokerManager(BaseBrokerManager):
         seq = int(await client.incr(counter_key))
         last = self._last_sequences.get(run_id)
         if last is None:
-            last = await self._last_replayed_sequence(run_id)
+            try:
+                last = await self._last_replayed_sequence(run_id)
+            except _BROKER_ERRORS as e:
+                # Unknown, not zero: the last id may be a fallback, which only the current time passes.
+                logger.warning(f"Failed to read the last event of run {run_id}: {e}")
+                last = int(time.time() * 1000)
         if seq <= last:
             seq = int(await client.incrby(counter_key, last + 1 - seq))
         await client.expire(counter_key, _REPLAY_TTL_SECONDS)
@@ -664,12 +682,8 @@ class RedisBrokerManager(BaseBrokerManager):
         """Sequence of the newest buffered event. A run taken over from another worker may end on a
         fallback id, which the shared counter never saw.
         """
-        try:
-            client = redis_manager.get_client()
-            newest = await client.lrange(f"{self._cache_prefix}{run_id}", -1, -1)  # type: ignore[invalid-await]
-        except _BROKER_ERRORS as e:
-            logger.warning(f"Failed to read the last event of run {run_id}: {e}")
-            return 0
+        client = redis_manager.get_client()
+        newest = await client.lrange(f"{self._cache_prefix}{run_id}", -1, -1)  # type: ignore[invalid-await]
         return extract_event_sequence(json.loads(newest[0])["event_id"]) if newest else 0
 
     async def _listen_for_cancel_commands(self) -> None:

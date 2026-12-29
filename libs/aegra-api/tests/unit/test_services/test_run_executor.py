@@ -14,6 +14,7 @@ from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, Run
 from aegra_api.models.runs import Durability
 from aegra_api.services import run_executor as run_executor_module
 from aegra_api.services import webhook_delivery
+from aegra_api.services.redis_broker import RedisBrokerManager
 from aegra_api.services.run_executor import (
     _GraphResult,
     _lease_loss_cancellations,
@@ -203,8 +204,6 @@ class TestExecuteRunException:
 
     @pytest.mark.asyncio
     async def test_execute_run_starts_redis_run_sequence(self) -> None:
-        from aegra_api.services.redis_broker import RedisBrokerManager
-
         redis_bm = MagicMock(spec=RedisBrokerManager)
         redis_bm.start_run_sequence = AsyncMock()
         mock_start = AsyncMock(return_value=True)

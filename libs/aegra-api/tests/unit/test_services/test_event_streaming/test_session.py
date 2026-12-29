@@ -878,8 +878,6 @@ class TestResumeEdgeCases:
     async def test_resume_buffer_overflow_restarts_full_replay_on_mismatch(
         self, manager: BrokerManager, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import aegra_api.services.event_streaming.session as session_module
-
         monkeypatch.setattr(session_module, "_MAX_RESUME_BUFFER", 1)
         await _seed(
             manager,
@@ -898,8 +896,6 @@ class TestResumeEdgeCases:
     async def test_cursor_position_past_limit_stays_monotonic(
         self, manager: BrokerManager, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import aegra_api.services.event_streaming.session as session_module
-
         monkeypatch.setattr(session_module, "_CURSOR_POSITION_LIMIT", 2)
         await _seed(
             manager,
@@ -916,8 +912,6 @@ class TestResumeEdgeCases:
         assert seqs[-1] >= 2 * session_module._CURSOR_VERSION
 
     async def test_active_run_flushes_unmatched_resume_buffer_before_live_tail(self, manager: BrokerManager) -> None:
-        import aegra_api.services.event_streaming.session as session_module
-
         broker = manager.get_or_create_broker("run-1")
         await broker.put("run-1_event_1", ("values", _protocol_event("values", {"step": 1})))
 

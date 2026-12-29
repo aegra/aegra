@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -14,9 +15,9 @@ from aegra_api.services.run_event_sequence import (
 )
 
 
-def _session_maker(session: AsyncMock):  # type: ignore[no-untyped-def]
+def _session_maker(session: AsyncMock) -> Callable[[], AbstractAsyncContextManager[AsyncMock]]:
     @asynccontextmanager
-    async def _ctx():  # type: ignore[no-untyped-def]
+    async def _ctx() -> AsyncIterator[AsyncMock]:
         yield session
 
     return _ctx

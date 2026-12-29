@@ -17,10 +17,11 @@ from redis.asyncio.sentinel import (
 )
 from redis.backoff import ExponentialBackoff
 from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from aegra_api.core import redis_manager as redis_manager_module
-from aegra_api.core.redis_manager import AskSafeRedisCluster, RedisManager
+from aegra_api.core.redis_manager import AskSafeRedisCluster, RedisManager, _LegacyAskTarget
 from aegra_api.settings import RedisSettings, settings
 
 
@@ -787,10 +788,6 @@ class TestRedisClusterManager:
 
     @pytest.mark.asyncio
     async def test_legacy_ask_target_reraises_response_error_and_disconnects_on_io_error(self) -> None:
-        from redis.exceptions import ResponseError
-
-        from aegra_api.core.redis_manager import _LegacyAskTarget
-
         conn = MagicMock()
         conn.pack_command = MagicMock(side_effect=lambda *a: [a])
         conn.send_packed_command = AsyncMock()
@@ -819,8 +816,6 @@ class TestRedisClusterManager:
     async def test_ask_safe_cluster_delegates_directly_when_native_asking_enabled(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from aegra_api.core.redis_manager import AskSafeRedisCluster
-
         monkeypatch.setattr(redis_manager_module, "_NATIVE_ASKING", True)
         cluster = AskSafeRedisCluster.__new__(AskSafeRedisCluster)
         node = MagicMock()

@@ -27,6 +27,7 @@ from aegra_api.services.redis_broker import (
     RedisRunBroker,
     _cluster_pubsub_pool,
     _deserialize_payload,
+    _merge_terminal_replay,
     _pick_live_node,
     _publish,
     _serialize_payload,
@@ -675,6 +676,14 @@ class TestRedisRunBroker:
                 events = [event async for event in broker.aiter()]
 
         assert events == ([first, live_only, cached, end] if pending_kind == "live-only" else [first, cached, end])
+
+    def test_terminal_recovery_filters_delivered_ids_without_losing_earlier_gaps(self) -> None:
+        delivered = {"run-123_event_1", "run-123_event_3", "run-123_event_4"}
+        missed = ("run-123_event_2", ("values", 2))
+        end = ("run-123_event_5", ("end", {}))
+        recovered = [("run-123_event_1", ("values", 1)), missed, ("run-123_event_4", ("values", 4)), end]
+
+        assert _merge_terminal_replay(recovered, delivered, None) == [missed, end]
 
     def test_mark_finished(self) -> None:
         broker = self._make_broker()

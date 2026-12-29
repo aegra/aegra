@@ -135,15 +135,14 @@ def _is_end_payload(payload: Any) -> bool:
 
 
 def _merge_terminal_replay(
-    recovered: list[tuple[str, Any]], last_live_id: str | None, pending_live: tuple[str, Any] | None
+    recovered: list[tuple[str, Any]], delivered: set[str], pending_live: tuple[str, Any] | None
 ) -> list[tuple[str, Any]]:
-    start = next((index + 1 for index, (event_id, _) in enumerate(recovered) if event_id == last_live_id), 0)
-    events = recovered[start:]
+    events = [(event_id, payload) for event_id, payload in recovered if event_id not in delivered]
     if pending_live is None or _is_end_payload(pending_live[1]):
         return events
 
     live_id = pending_live[0]
-    if any(event_id == live_id for event_id, _ in recovered):
+    if live_id in delivered or any(event_id == live_id for event_id, _ in events):
         return events
     # Non-resumable messages can be live even when the terminal replay has no copy.
     sequence = extract_event_sequence(live_id)
@@ -486,7 +485,7 @@ class RedisRunBroker(BaseRunBroker):
             loop = asyncio.get_running_loop()
             next_end_check = loop.time()
             end_check: asyncio.Task[list[tuple[str, Any]]] | None = None
-            last_yielded_event_id: str | None = None
+            delivered: deque[str] = deque(maxlen=_REPLAY_MAX_EVENTS)
             try:
                 while True:
                     if end_check is None and loop.time() >= next_end_check:
@@ -498,7 +497,7 @@ class RedisRunBroker(BaseRunBroker):
                         data = json.loads(message["data"])
                         event_id = data["event_id"]
                         # Redis can apply a publish and then lose its reply, causing a retry.
-                        if event_id != last_yielded_event_id:
+                        if not delivered or event_id != delivered[-1]:
                             live = event_id, _deserialize_payload(data["payload"])
 
                     events = [live] if live is not None else []
@@ -507,12 +506,12 @@ class RedisRunBroker(BaseRunBroker):
                         end_check = None
                         next_end_check = loop.time() + _END_CHECK_INTERVAL
                         if recovered:
-                            events = _merge_terminal_replay(recovered, last_yielded_event_id, live)
+                            events = _merge_terminal_replay(recovered, set(delivered), live)
                     if not events and self._finished:
                         break
 
                     for event_id, payload in events:
-                        last_yielded_event_id = event_id
+                        delivered.append(event_id)
                         is_end = _is_end_payload(payload)
                         if is_end:
                             self._finished = True

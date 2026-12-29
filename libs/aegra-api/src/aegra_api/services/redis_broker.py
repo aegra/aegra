@@ -40,6 +40,14 @@ _REPLAY_TTL_SECONDS = REPLAY_RETENTION_SECONDS
 # Max events in the replay buffer (prevents unbounded growth)
 _REPLAY_MAX_EVENTS = 10_000
 
+# Append, trim and expire in one step, so a node lost midway cannot leave a buffer that never expires.
+# Not MULTI: redis-py does not refresh the topology when a cluster transaction times out.
+_CLUSTER_APPEND_SCRIPT = """
+for i = 3, #ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end
+redis.call('LTRIM', KEYS[1], ARGV[1], -1)
+redis.call('EXPIRE', KEYS[1], ARGV[2])
+"""
+
 # Reconnect backoff for Redis pub/sub listeners
 _BACKOFF_BASE = 0.5
 _BACKOFF_MAX = 30.0
@@ -250,18 +258,29 @@ class RedisRunBroker(BaseRunBroker):
     async def _cache_event(self, message: str) -> None:
         """Append the event to the replay buffer and bump the sequence counter."""
         client = redis_manager.get_client()
-        # Cluster mode rejects MULTI/EXEC across different slots (cache vs counter keys).
-        is_cluster = isinstance(client, RedisCluster)
-        pipe = client.pipeline(transaction=False) if is_cluster else client.pipeline()
+        if isinstance(client, RedisCluster):
+            # The counter may sit on another shard, whose outage must not fail this write.
+            # allocate_event_id() already advances it for every event.
+            await self._cache_on_cluster(client, message)
+            return
+        pipe = client.pipeline()
         pipe.rpush(self._cache_key, message)
         pipe.ltrim(self._cache_key, -_REPLAY_MAX_EVENTS, -1)
         pipe.expire(self._cache_key, _REPLAY_TTL_SECONDS)
-        # On a cluster the counter may sit on another shard, whose outage must not fail this write.
-        # allocate_event_id() already advances it for every event.
-        if not is_cluster:
-            pipe.incr(self._counter_key)
-            pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
+        pipe.incr(self._counter_key)
+        pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
         await pipe.execute()
+
+    async def _cache_on_cluster(self, client: RedisCluster, message: str) -> None:
+        await client.execute_command(
+            "EVAL",
+            _CLUSTER_APPEND_SCRIPT,
+            1,
+            self._cache_key,
+            -_REPLAY_MAX_EVENTS,
+            _REPLAY_TTL_SECONDS,
+            message,
+        )
 
     async def _publish_event(self, message: str) -> None:
         """Broadcast the event to live subscribers."""

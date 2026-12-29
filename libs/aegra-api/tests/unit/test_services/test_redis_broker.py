@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,6 +14,8 @@ from redis.exceptions import RedisClusterException
 from aegra_api.services import redis_broker as redis_broker_module
 from aegra_api.services.redis_broker import (
     _PUT_MAX_ATTEMPTS,
+    _REPLAY_MAX_EVENTS,
+    _REPLAY_TTL_SECONDS,
     RedisBrokerManager,
     RedisRunBroker,
     _cluster_pubsub_pool,
@@ -823,15 +826,12 @@ class TestRedisClusterBroker:
     """Test RedisRunBroker and RedisBrokerManager compatibility with RedisCluster."""
 
     @pytest.mark.asyncio
-    async def test_cache_event_uses_non_transactional_pipeline_on_cluster(self) -> None:
-        """Cluster mode avoids CROSSSLOT by running _cache_event with transaction=False."""
+    async def test_replay_write_is_one_atomic_command_on_cluster(self) -> None:
+        """Append, trim and expiry reach the server together, on a single key."""
         broker = RedisRunBroker(
             "run-cluster", "aegra:run:run-cluster", "aegra:run:cache:run-cluster", "aegra:run:counter:run-cluster"
         )
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock()
         cluster_client = MagicMock(spec=RedisCluster)
-        cluster_client.pipeline.return_value = mock_pipe
         cluster_client.execute_command = AsyncMock()
         # Simulate redis<8.0 RedisCluster where .publish() does not exist.
         del cluster_client.publish
@@ -841,15 +841,13 @@ class TestRedisClusterBroker:
 
             await broker.put("evt-1", ("values", {"ok": True}))
 
-        cluster_client.pipeline.assert_called_once_with(transaction=False)
-        mock_pipe.rpush.assert_called_once()
-        # The counter can live on another shard, whose outage must not fail this write.
-        mock_pipe.incr.assert_not_called()
-        mock_pipe.execute.assert_awaited_once()
-        cluster_client.execute_command.assert_awaited_once()
-        args = cluster_client.execute_command.call_args.args
-        assert args[0] == "PUBLISH"
-        assert args[1] == "aegra:run:run-cluster"
+        write, publish = (call.args for call in cluster_client.execute_command.await_args_list)
+        command, script, key_count, key, start, ttl, message = write
+        # One key: the counter can live on another shard, whose outage must not fail this write.
+        assert (command, key_count, key) == ("EVAL", 1, "aegra:run:cache:run-cluster")
+        assert all(name in script for name in ("RPUSH", "LTRIM", "EXPIRE"))
+        assert (start, ttl) == (-_REPLAY_MAX_EVENTS, _REPLAY_TTL_SECONDS)
+        assert publish == ("PUBLISH", "aegra:run:run-cluster", message)
 
     @pytest.mark.asyncio
     async def test_publish_moves_to_another_node_when_the_channel_shard_is_down(self) -> None:
@@ -885,11 +883,13 @@ class TestRedisClusterBroker:
         broker = RedisRunBroker(
             "run-cluster", "aegra:run:run-cluster", "aegra:run:cache:run-cluster", "aegra:run:counter:run-cluster"
         )
-        mock_pipe = MagicMock()
-        mock_pipe.execute = AsyncMock(side_effect=RedisClusterException("cluster down"))
+
+        def _execute(command: str, *_args: Any) -> None:
+            if command == "EVAL":
+                raise RedisClusterException("cluster down")
+
         cluster_client = MagicMock(spec=RedisCluster)
-        cluster_client.pipeline.return_value = mock_pipe
-        cluster_client.execute_command = AsyncMock()
+        cluster_client.execute_command = AsyncMock(side_effect=_execute)
         del cluster_client.publish
 
         with (
@@ -900,9 +900,9 @@ class TestRedisClusterBroker:
 
             await broker.put("evt-end", ("end", {"status": "error"}))
 
-        assert mock_pipe.execute.await_count == _PUT_MAX_ATTEMPTS
         # Any live node relays the channel, so a lost replay write does not cost the live event.
-        cluster_client.execute_command.assert_awaited_once()
+        commands = [call.args[0] for call in cluster_client.execute_command.await_args_list]
+        assert commands == ["EVAL"] * _PUT_MAX_ATTEMPTS + ["PUBLISH"]
         assert broker.is_finished() is True
 
     @pytest.mark.asyncio

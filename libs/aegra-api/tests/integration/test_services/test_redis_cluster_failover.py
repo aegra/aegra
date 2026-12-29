@@ -325,3 +325,18 @@ async def test_close_leaves_no_connection_open_after_a_timed_out_command(
     async with asyncio.timeout(_DEADLINE):
         while cluster.open_connections():
             await asyncio.sleep(0.01)
+
+
+async def test_replay_write_that_loses_its_reply_keeps_its_expiry(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    manager = RedisBrokerManager()
+    run_id, node = _run_id_on_shards(cluster, down=[manager._cache_prefix], up=manager._counter_prefix)
+    node.dies_after_replay_write = True
+
+    await _emit(manager, run_id, ("values", 0))
+
+    cache_key = f"{manager._cache_prefix}{run_id}"
+    assert cluster.lists[cache_key]
+    assert cache_key in cluster.expiring, "the list would outlive its retention window"

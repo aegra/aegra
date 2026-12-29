@@ -48,6 +48,8 @@ class FakeNode:
         self.cluster = cluster
         self.port = 0
         self.frozen = False
+        # Dies right after applying the first replay write, before the client gets a reply.
+        self.dies_after_replay_write = False
         self.calls: Counter[str] = Counter()
         self._server: asyncio.Server | None = None
         self._writers: set[asyncio.StreamWriter] = set()
@@ -79,7 +81,12 @@ class FakeNode:
                 self.calls[command] += 1
                 if self.frozen:
                     continue
-                writer.write(self._reply(command, args[1:], writer, asking=asking))
+                reply = self._reply(command, args[1:], writer, asking=asking)
+                if self.dies_after_replay_write and command in ("RPUSH", "EVAL"):
+                    self.dies_after_replay_write = False
+                    await self.stop()
+                    return
+                writer.write(reply)
                 asking = command == "ASKING"
                 await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
@@ -105,6 +112,8 @@ class FakeNode:
             return _array([_bulk("subscribe"), _bulk(args[0]), b":1\r\n"])
         if command == "PUBLISH":
             return self.cluster.publish(args[0], args[1])
+        if command == "EVAL":
+            return self._redirect(args[2], asking=asking) or self.cluster.append_to_replay(args[2:])
         if command in _KEYED_COMMANDS:
             return self._redirect(args[0], asking=asking) or self.cluster.execute(command, args)
         return b"+OK\r\n"
@@ -126,6 +135,7 @@ class FakeRedisCluster:
     migrating_to: FakeNode | None = None
     lists: defaultdict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     counters: Counter[str] = field(default_factory=Counter)
+    expiring: set[str] = field(default_factory=set)
     subscribers: defaultdict[str, set[asyncio.StreamWriter]] = field(default_factory=lambda: defaultdict(set))
     _started: list[FakeNode] = field(default_factory=list)
 
@@ -185,8 +195,17 @@ class FakeRedisCluster:
             writer.write(_array([_bulk("message"), _bulk(channel), _bulk(message)]))
         return b":%d\r\n" % len(writers)
 
+    def append_to_replay(self, args: list[str]) -> bytes:
+        """Stands in for the broker's only script, applied as one step like on a real server."""
+        key, _start, _ttl, *messages = args
+        self.lists[key].extend(messages)
+        self.expiring.add(key)
+        return b"$-1\r\n"
+
     def execute(self, command: str, args: list[str]) -> bytes:
         key = args[0]
+        if command == "EXPIRE":
+            self.expiring.add(key)
         if command in ("INCR", "INCRBY"):
             self.counters[key] += int(args[1]) if command == "INCRBY" else 1
             return b":%d\r\n" % self.counters[key]

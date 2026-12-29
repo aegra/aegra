@@ -222,6 +222,8 @@ While a shard is down, live SSE events are published through another node. Event
 
 `REDIS_MAX_CONNECTIONS` limits the command connections to each node. SSE subscribers and the cancel listener open their own connections, spread across the nodes, and the same number limits their total per Aegra instance.
 
+Replay writes use a short server-side script, so if you restrict the cluster user with ACLs, allow it to run `EVAL`.
+
 #### Cluster TLS
 
 Use the `rediss+cluster://` scheme with the `ssl_*` options supported by `redis.asyncio.cluster.RedisCluster`:

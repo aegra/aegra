@@ -107,6 +107,30 @@ class TestForwarding:
         assert events[0]["params"]["data"] == {"a": 1}
         assert events[0]["params"]["namespace"] == []
 
+    async def test_checkpoints_expose_step_and_parent_without_repeating_state(self, manager: BrokerManager) -> None:
+        root = {"configurable": {"checkpoint_id": "c1"}}
+        first = {"config": root, "parent_config": None, "metadata": {"step": -1, "source": "input"}}
+        second = {
+            "config": {"configurable": {"checkpoint_id": "c2"}},
+            "parent_config": root,
+            "metadata": {"step": 0, "source": "loop"},
+            "values": {"a": 1},
+        }
+        await _seed(
+            manager,
+            "run-1",
+            [
+                ("checkpoints", _protocol_event("checkpoints", first)),
+                ("checkpoints", _protocol_event("checkpoints", second)),
+                ("end", {"status": "success"}),
+            ],
+        )
+        events = await _collect(_make_session("t1", channels={"checkpoints"}, run_ids=("run-1",)))
+        assert [event["params"]["data"] for event in events] == [
+            {"id": "c1", "step": -1, "source": "input"},
+            {"id": "c2", "parent_id": "c1", "step": 0, "source": "loop"},
+        ]
+
     async def test_namespace_preserved(self, manager: BrokerManager) -> None:
         await _seed(
             manager,

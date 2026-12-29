@@ -355,7 +355,9 @@ class TestUpdateThreadMetadata:
         session.execute.assert_not_awaited()
         session.add.assert_not_called()
 
-    async def test_missing_thread_is_created_for_the_caller(self) -> None:
+    async def test_missing_thread_is_created_for_the_caller(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Without a server TTL the thread is the only row added, whatever AEGRA_THREAD_TTL the environment sets.
+        monkeypatch.setattr(thread_ttl_module, "get_thread_ttl_config", lambda: None)
         session = _session_returning(None)
         session.add = MagicMock()
 

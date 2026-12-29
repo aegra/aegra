@@ -182,8 +182,10 @@ class TestStatelessWaitForRun:
         )
         assert resp.status_code == 422
 
-    def test_delegates_to_threaded_wait(self) -> None:
+    def test_delegates_to_threaded_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Successful call delegates to wait_for_run and returns output."""
+        # No server TTL, whatever AEGRA_THREAD_TTL the environment sets: this session has no flush for a TTL row.
+        monkeypatch.setattr(thread_ttl_module, "get_thread_ttl_config", lambda: None)
         app = create_test_app(include_runs=True, include_threads=False)
 
         assistant = _assistant_row()

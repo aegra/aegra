@@ -482,8 +482,10 @@ class RedisRunBroker(BaseRunBroker):
                 )
                 await asyncio.sleep(delay)
 
-    async def _subscribe_and_listen(self, delivered: deque[str]) -> AsyncGenerator[tuple[str, Any]]:
+    async def _subscribe_and_listen(self, delivered: deque[str] | None = None) -> AsyncGenerator[tuple[str, Any]]:
         """Subscribe to the channel and yield events until end or disconnect."""
+        if delivered is None:
+            delivered = deque(maxlen=_REPLAY_MAX_EVENTS)
         async with _subscribed(self._channel) as pubsub:
             loop = asyncio.get_running_loop()
             next_end_check = loop.time()

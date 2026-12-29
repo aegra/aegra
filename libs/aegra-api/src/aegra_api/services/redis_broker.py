@@ -369,10 +369,10 @@ class RedisRunBroker(BaseRunBroker):
         skips every later event with a lower one.
         """
         current = int(await client.get(self._counter_key) or 0)
-        if current >= sequence:
-            return
-        # Added, not set: another worker may count on in between, and the counter must never go back.
-        await client.incrby(self._counter_key, sequence - current)
+        if current < sequence:
+            # Added, not set: another worker may count on in between, and the counter must never go back.
+            await client.incrby(self._counter_key, sequence - current)
+        # Also when it was high enough: an earlier attempt may have raised it and failed before this line.
         await client.expire(self._counter_key, _REPLAY_TTL_SECONDS)
 
     async def _write_on_cluster(self, client: aioredis.Redis | RedisCluster, script: str, *messages: str) -> None:

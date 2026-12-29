@@ -1123,7 +1123,21 @@ class TestSavingMissedEvents:
         await self._finish_saving(broker)
 
         assert shard.counter == expected
-        assert shard.client.expire.await_count == (1 if counter < expected else 0)
+        shard.client.expire.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_counter_still_expires_when_the_connection_is_lost_after_raising_it(
+        self, shard: _ReplayShard, broker: RedisRunBroker
+    ) -> None:
+        """The retry finds the counter high enough. A finished run has no later event to set its expiry."""
+        shard.client.expire.side_effect = [RedisConnectionError("connection lost"), True]
+        await self._put(broker, 7)
+
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert (shard.event_ids, shard.counter) == (["run-1_event_7"], 7)
+        assert shard.client.expire.await_count == 2
 
     @pytest.mark.asyncio
     async def test_events_wait_until_the_counter_can_be_raised(

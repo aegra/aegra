@@ -37,7 +37,7 @@ async def broker(client: aioredis.Redis) -> AsyncIterator[RedisRunBroker]:
 
 @pytest.mark.parametrize(("stored", "missed", "expected"), MERGE_CASES.values(), ids=MERGE_CASES)
 async def test_missed_events_are_merged_in_order(
-    client: aioredis.Redis, broker: RedisRunBroker, stored: list[str], missed: list[str], expected: list[str]
+    *, client: aioredis.Redis, broker: RedisRunBroker, stored: list[str], missed: list[str], expected: list[str]
 ) -> None:
     if stored:
         await client.rpush(broker._cache_key, *stored)

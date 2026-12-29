@@ -240,7 +240,11 @@ class TestSeqAndFilter:
         )
         assert [e["seq"] for e in events] == [all_events[0]["seq"], all_events[-1]["seq"]]
 
-    async def test_since_skips_already_seen(self, manager: BrokerManager) -> None:
+    @pytest.mark.parametrize("buffer_size", [1, 10_000])
+    async def test_since_skips_already_seen(
+        self, manager: BrokerManager, monkeypatch: pytest.MonkeyPatch, buffer_size: int
+    ) -> None:
+        monkeypatch.setattr("aegra_api.services.event_streaming.session._MAX_RESUME_BUFFER", buffer_size)
         await _seed(
             manager,
             "run-1",
@@ -252,14 +256,16 @@ class TestSeqAndFilter:
         )
         initial = await _collect(_make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",)))
         events = await _collect(
-            _make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",), since=initial[0]["seq"])
+            _make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",), since=initial[2]["seq"])
         )
-        assert [e["seq"] for e in events] == [e["seq"] for e in initial[1:]]
+        assert [e["seq"] for e in events] == [e["seq"] for e in initial[3:]]
 
     @pytest.mark.parametrize("change", ["backfill", "expiry", "legacy"])
+    @pytest.mark.parametrize("buffer_size", [1, 10_000])
     async def test_since_replays_available_history_when_prefix_cannot_be_verified(
-        self, manager: BrokerManager, change: str
+        self, manager: BrokerManager, monkeypatch: pytest.MonkeyPatch, change: str, buffer_size: int
     ) -> None:
+        monkeypatch.setattr("aegra_api.services.event_streaming.session._MAX_RESUME_BUFFER", buffer_size)
         earlier = [("values", _protocol_event("values", {"value": "earlier"})), ("end", {"status": "success"})]
         later = [("values", _protocol_event("values", {"value": "later"})), ("end", {"status": "success"})]
         run_ids = ("run-1", "run-2")
@@ -267,7 +273,9 @@ class TestSeqAndFilter:
         if change == "expiry":
             await _seed(manager, "run-1", earlier)
         await _seed(manager, "run-2", later)
-        initial = await _collect(_make_session("t1", channels={"values"}, run_ids=run_ids, statuses=statuses))
+        initial = await _collect(
+            _make_session("t1", channels={"values", "lifecycle"}, run_ids=run_ids, statuses=statuses)
+        )
         if change == "backfill":
             await _seed(manager, "run-1", earlier)
         if change == "expiry":
@@ -275,11 +283,11 @@ class TestSeqAndFilter:
 
         since = 2 if change == "legacy" else initial[-1]["seq"]
         replayed = await _collect(
-            _make_session("t1", channels={"values"}, run_ids=run_ids, statuses=statuses, since=since)
+            _make_session("t1", channels={"values", "lifecycle"}, run_ids=run_ids, statuses=statuses, since=since)
         )
 
         expected = ["earlier", "later"] if change == "backfill" else ["later"]
-        assert [event["params"]["data"]["value"] for event in replayed] == expected
+        assert [event["params"]["data"]["value"] for event in replayed if event["method"] == "values"] == expected
         assert replayed[-1]["event_id"] == initial[-1]["event_id"]
 
     async def test_applied_through_seq_tracks_max(self, manager: BrokerManager) -> None:

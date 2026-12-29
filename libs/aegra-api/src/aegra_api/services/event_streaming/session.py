@@ -55,6 +55,10 @@ RunLister = Callable[[], Awaitable[list[tuple[str, str | None, str | None]]]]
 _ChannelEvent = tuple[str, dict[str, Any], list[str]]
 
 
+class _RestartReplay(Exception):
+    """A changed prefix must be read again because it exceeded the resume buffer."""
+
+
 class ThreadEventSession:
     """Forwards native v3 events for all runs on a thread, filtered to channels."""
 
@@ -76,6 +80,7 @@ class ThreadEventSession:
         self._since = since if since is not None and _CURSOR_VERSION <= since < 2 * _CURSOR_VERSION else None
         self._resume_position = (self._since - _CURSOR_VERSION) // _CURSOR_POSITION_UNIT if self._since else 0
         self._resume_buffer: list[dict[str, Any]] = []
+        self._resume_overflow = False
         self._fingerprint = blake2s(digest_size=4)
         self._position = 0
         self._namespaces = NamespacePrefixes(namespaces) if namespaces else None
@@ -106,6 +111,17 @@ class ThreadEventSession:
         the full grace window; a terminal run still waits one grace window so a
         same-thread follow-up run is not dropped, but never blocks forever.
         """
+        try:
+            async for envelope in self._stream():
+                yield envelope
+        except _RestartReplay:
+            self._position = self._seq = 0
+            self._fingerprint = blake2s(digest_size=4)
+            self._drained.clear()
+            async for envelope in self._stream():
+                yield envelope
+
+    async def _stream(self) -> AsyncIterator[dict[str, Any]]:
         idle_deadline: float | None = None
         loop = asyncio.get_running_loop()
 
@@ -210,12 +226,14 @@ class ThreadEventSession:
                 envelope = build_event(channel, data, namespace=namespace, seq=self._seq, event_id=wire_id, node=node)
                 if self._since is None:
                     envelopes.append(envelope)
-                else:
-                    self._resume_buffer.append(envelope)
+                elif not self._resume_overflow:
+                    if len(self._resume_buffer) == _MAX_RESUME_BUFFER:
+                        self._resume_buffer.clear()
+                        self._resume_overflow = True
+                    else:
+                        self._resume_buffer.append(envelope)
 
-            if self._since is not None and (
-                self._position >= self._resume_position or len(self._resume_buffer) >= _MAX_RESUME_BUFFER
-            ):
+            if self._since is not None and self._position >= self._resume_position:
                 envelopes.extend(self._finish_resume(matched=self._seq == self._since))
         return envelopes
 
@@ -235,6 +253,9 @@ class ThreadEventSession:
     def _finish_resume(self, *, matched: bool = False) -> list[dict[str, Any]]:
         self._since = None
         buffered, self._resume_buffer = self._resume_buffer, []
+        overflow, self._resume_overflow = self._resume_overflow, False
+        if overflow and not matched:
+            raise _RestartReplay
         return [] if matched else buffered
 
     def _channel_events(self, method: str, payload: Any) -> list[_ChannelEvent]:

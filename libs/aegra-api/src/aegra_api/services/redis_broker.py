@@ -98,6 +98,8 @@ _CLUSTER_APPEND_BATCH = 100
 _SAVE_RETRY_SECONDS = 2.0
 # Bound how long an idle subscriber waits to discover a terminal event it missed.
 _END_CHECK_INTERVAL = 5.0
+# Bound how long a live terminal event waits for an in-flight replay recovery check.
+_TERMINAL_REPLAY_WAIT_SECONDS = 0.25
 # How far another worker's clock may run ahead before its time-based ids beat the ones issued here.
 _CLOCK_SKEW_SECONDS = 60
 
@@ -501,10 +503,22 @@ class RedisRunBroker(BaseRunBroker):
                             live = event_id, _deserialize_payload(data["payload"])
 
                     events = [live] if live is not None else []
-                    if end_check is not None and end_check.done():
-                        recovered = end_check.result()
-                        end_check = None
-                        next_end_check = loop.time() + _END_CHECK_INTERVAL
+                    is_live_end = live is not None and _is_end_payload(live[1])
+                    if (end_check is not None and (end_check.done() or is_live_end)) or is_live_end:
+                        task = (
+                            end_check if end_check is not None else asyncio.create_task(self._recover_terminal_replay())
+                        )
+                        try:
+                            recovered = (
+                                task.result()
+                                if task.done()
+                                else await asyncio.wait_for(task, _TERMINAL_REPLAY_WAIT_SECONDS)
+                            )
+                        except TimeoutError:
+                            recovered = []
+                        finally:
+                            end_check = None
+                            next_end_check = loop.time() + _END_CHECK_INTERVAL
                         if recovered:
                             events = _merge_terminal_replay(recovered, set(delivered), live)
                     if not events and self._finished:

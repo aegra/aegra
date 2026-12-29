@@ -685,6 +685,32 @@ class TestRedisRunBroker:
 
         assert _merge_terminal_replay(recovered, delivered, None) == [missed, end]
 
+    async def test_live_terminal_event_waits_for_in_flight_replay_recovery(self) -> None:
+        broker = self._make_broker()
+        missed = ("run-123_event_1", ("values", 1))
+        end = ("run-123_event_2", ("end", {"status": "success"}))
+        recovery_started = asyncio.Event()
+
+        async def slow_recover() -> list[tuple[str, Any]]:
+            recovery_started.set()
+            await asyncio.sleep(0.03)
+            return [missed, end]
+
+        async def poll(**_kwargs: Any) -> dict[str, str]:
+            await recovery_started.wait()
+            return {"type": "message", "data": json.dumps({"event_id": end[0], "payload": end[1]})}
+
+        client = MagicMock(pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))))
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch.object(broker, "_recover_terminal_replay", side_effect=slow_recover),
+        ):
+            mock_rm.get_client.return_value = client
+            async with asyncio.timeout(1):
+                events = [event async for event in broker.aiter()]
+
+        assert events == [missed, end]
+
     def test_mark_finished(self) -> None:
         broker = self._make_broker()
         broker.mark_finished()

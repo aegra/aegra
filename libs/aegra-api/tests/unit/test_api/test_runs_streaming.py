@@ -443,6 +443,35 @@ class TestRunsStreamingEndpoints:
         assert response.client_close_handler_callable is None
 
     @pytest.mark.asyncio
+    async def test_stream_run_on_timed_out_run_ends_without_subscribing(
+        self, mock_user: User, mock_session: AsyncMock
+    ) -> None:
+        run_orm = RunORM(
+            run_id="run-42",
+            thread_id="test-thread",
+            assistant_id="agent",
+            user_id=mock_user.identity,
+            status="timeout",
+            input={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        mock_session.scalar.return_value = run_orm
+
+        with (
+            patch("aegra_api.api.runs.streaming_service.stream_run_execution") as mock_stream,
+            patch("aegra_api.api.runs._get_session_maker", return_value=_make_session_maker(mock_session)),
+        ):
+            response = await stream_run("test-thread", "run-42", last_event_id=None, user=mock_user)
+            body = ""
+            async for chunk in response.body_iterator:
+                body += chunk if isinstance(chunk, str) else chunk.decode()
+
+        mock_stream.assert_not_called()
+        assert body.startswith("event: end")
+        assert '"timeout"' in body
+
+    @pytest.mark.asyncio
     async def test_stream_run_not_found(self, mock_user: User, mock_session: AsyncMock) -> None:
         """Test streaming non-existent run."""
         mock_session.scalar.return_value = None

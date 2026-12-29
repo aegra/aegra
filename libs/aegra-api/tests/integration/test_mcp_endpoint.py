@@ -1,6 +1,7 @@
 """Integration tests for the MCP endpoint."""
 
 import json
+import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -300,3 +301,43 @@ def test_tools_call_create_run_handler_denies_via_http(monkeypatch: pytest.Monke
     # MCP INVALID_PARAMS
     assert data["error"].get("code") == -32602
     assert "Forbidden" in str(data["error"].get("message", ""))
+
+
+def test_tools_list_and_call_over_10000_same_named_assistants_return_quickly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assistants = [_assistant(assistant_id=f"aaaaaaaa-{i:06d}", name="x") for i in range(10_000)]
+
+    async def search_assistants(
+        self: AssistantService,
+        request: Any,
+        *,
+        sort_column: Any | None = None,
+        sort_asc: bool = False,
+    ) -> list[Assistant]:
+        return assistants[request.offset : request.offset + request.limit]
+
+    monkeypatch.setattr(AssistantService, "search_assistants", search_assistants)
+
+    app = _make_mcp_app()
+    with (
+        TestClient(app) as client,
+        patch(
+            "aegra_api.adapters.mcp_adapter._authenticate_scope",
+            new_callable=AsyncMock,
+            return_value=_auth_user(),
+        ),
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=_session_maker_mock()),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+    ):
+        _post_mcp(client, method="initialize", params=_INIT_PARAMS, req_id=1)
+        start = time.perf_counter()
+        list_resp = _post_mcp(client, method="tools/list", params={"cursor": "10100"}, req_id=2)
+        call_resp = _post_mcp(client, method="tools/call", params={"name": "missing", "arguments": {}}, req_id=3)
+        elapsed = time.perf_counter() - start
+
+    assert list_resp.status_code == 200, list_resp.text
+    assert _parse_mcp_response(list_resp)["result"]["tools"] == []
+    assert call_resp.status_code == 200, call_resp.text
+    assert _parse_mcp_response(call_resp)["error"]["code"] == -32602
+    assert elapsed < 5.0

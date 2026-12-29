@@ -20,8 +20,10 @@ import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
+from aegra_api.models.enums import TERMINAL_RUN_STATUSES
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.channels import is_supported_channel
+from aegra_api.services.event_streaming.namespaces import NamespacePrefixes
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
     normalize_input_requested,
@@ -41,8 +43,6 @@ _POLL_INTERVAL_SECONDS = 0.25
 # oldest first. Status backstops runs whose broker events expired (see
 # _drain_run); graph_name feeds the run's root lifecycle events.
 RunLister = Callable[[], Awaitable[list[tuple[str, str | None, str | None]]]]
-
-_TERMINAL_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
 
 # A projected channel event: (wire method, params.data, namespace).
 _ChannelEvent = tuple[str, dict[str, Any], list[str]]
@@ -66,7 +66,7 @@ class ThreadEventSession:
         self._channels = channels
         self._list_run_ids = list_run_ids
         self._since = since
-        self._namespaces = [tuple(prefix) for prefix in namespaces] if namespaces else None
+        self._namespaces = NamespacePrefixes(namespaces) if namespaces else None
         self._depth = depth
         self._idle_grace = idle_grace_seconds
         self._seq = 0
@@ -143,7 +143,7 @@ class ThreadEventSession:
         self._open_namespaces = {}
 
         replayed = await broker.replay(None)
-        if run_status in _TERMINAL_RUN_STATUSES and not replayed:
+        if run_status in TERMINAL_RUN_STATUSES and not replayed:
             return
 
         for envelope in self._emit([("lifecycle", self._root_lifecycle("running"), [])], f"{run_id}:running"):
@@ -156,7 +156,7 @@ class ThreadEventSession:
             if _is_terminal(raw_event):
                 return
 
-        if run_status in _TERMINAL_RUN_STATUSES:
+        if run_status in TERMINAL_RUN_STATUSES:
             for envelope in self._project(f"{run_id}:status-end", ("end", {"status": run_status})):
                 yield envelope
             return
@@ -371,7 +371,7 @@ class ThreadEventSession:
             return False
         if self._namespaces is None:
             return True
-        return any(_prefix_matches(namespace, prefix) for prefix in self._namespaces)
+        return self._namespaces.matches(namespace)
 
 
 def _namespace_depth(namespace: list[str]) -> int:
@@ -388,26 +388,6 @@ def _custom_events(method: str, data: Any, namespace: list[str]) -> list[_Channe
     if method.startswith("custom:"):
         wrapped = {"name": method[len("custom:") :], "payload": data}
     return [("custom", wrapped, namespace)]
-
-
-def _prefix_matches(namespace: list[str], prefix: tuple[str, ...]) -> bool:
-    """True if *namespace* starts with *prefix*, ignoring dynamic ``:task_id`` suffixes.
-
-    Subgraph namespace segments carry a runtime task id (``node:<uuid>``); a
-    client's include-list uses the clean node name (``node``). Compare literally
-    first, then against the suffix-stripped segment when the prefix has no ``:``.
-    """
-    if len(prefix) > len(namespace):
-        return False
-    for i, segment in enumerate(prefix):
-        candidate = namespace[i]
-        if candidate == segment:
-            continue
-        if ":" in segment:
-            return False
-        if candidate.split(":", 1)[0] != segment:
-            return False
-    return True
 
 
 def _is_terminal(raw_event: Any) -> bool:

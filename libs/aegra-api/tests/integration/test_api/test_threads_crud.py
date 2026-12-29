@@ -1,6 +1,7 @@
 """Integration tests for threads CRUD operations"""
 
 import secrets
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
@@ -15,8 +16,10 @@ from sqlalchemy import Select, Update
 from sqlalchemy.dialects import postgresql
 
 from aegra_api.api import threads as threads_module
+from aegra_api.core import orm as orm_module
 from aegra_api.core.orm import get_session as core_get_session
 from aegra_api.settings import settings
+from aegra_api.utils.json_path import ExtractPath
 from tests.fixtures.clients import create_test_app, make_client
 from tests.fixtures.database import (
     DummyScalarResult,
@@ -309,6 +312,36 @@ class TestCreateThread:
         assert "INSERT INTO thread" in sql
         assert "ON CONFLICT (thread_id) DO NOTHING" in sql
         assert "RETURNING" in sql
+
+    def test_create_thread_wide_metadata_at_depth_cap_logs_one_warning(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Values nested past the JSONB strip cap log one summary line per bind, not one per value."""
+        app = create_test_app(include_runs=False, include_threads=True)
+        dialect = postgresql.dialect()
+
+        class Session(DummySessionBase):
+            async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+                # Run the column bind processors the driver would run on execute.
+                for bind in stmt.compile(dialect=dialect).bind_names:
+                    processor = bind.type.bind_processor(dialect)
+                    if processor is not None:
+                        processor(bind.effective_value)
+                return await super().scalars(stmt)
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        # The response serializer has its own depth limit; this test covers the write path.
+        client = TestClient(app, raise_server_exceptions=False)
+        warnings: list[tuple[str, dict[str, Any]]] = []
+        monkeypatch.setattr(orm_module._logger, "warning", lambda event, **kw: warnings.append((event, kw)))
+        width = 100_000
+        body = '{"metadata":{"a":' + "[" * 199 + ",".join(["0"] * width) + "]" * 199 + "}}"
+
+        start = time.perf_counter()
+        resp = client.post("/threads", content=body, headers={"Content-Type": "application/json"})
+        elapsed = time.perf_counter() - start
+
+        assert resp.status_code != 422
+        assert warnings == [("jsonb_strip_depth_exceeded", {"max_depth": 200, "values": width})]
+        assert elapsed < 10
 
     def test_create_thread_conflict_with_other_owner_conflicts(self) -> None:
         """thread_pkey is global while the read is scoped, so the ID can be taken
@@ -1416,6 +1449,79 @@ class TestUpdateThread:
         assert data["metadata"]["initial"] is True
 
 
+class TestHandlerColumnFilter:
+    """A handler filter keyed on a thread column narrows by that column, not by metadata (#360)."""
+
+    @staticmethod
+    def _list_threads_sql(monkeypatch: pytest.MonkeyPatch, handler_filter: dict[str, Any]) -> tuple[int, str]:
+        app = create_test_app(include_runs=False, include_threads=True)
+        statements: list[Any] = []
+
+        class Session(DummySessionBase):
+            async def scalars(self, stmt: Any = None) -> DummyScalarResult:
+                statements.append(stmt)
+                return DummyScalarResult([])
+
+        app.dependency_overrides[core_get_session] = override_get_session_dep(Session)
+        monkeypatch.setattr(threads_module, "handle_event", AsyncMock(return_value=handler_filter))
+
+        resp = make_client(app).get("/threads")
+
+        return resp.status_code, str(statements[0].compile(dialect=postgresql.dialect()))
+
+    def test_status_from_a_handler_filters_the_status_column(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        status_code, sql = self._list_threads_sql(monkeypatch, {"status": "idle"})
+
+        assert status_code == 200
+        assert "thread.status = " in sql
+        assert "@>" not in sql
+
+    def test_other_handler_keys_still_filter_metadata(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        status_code, sql = self._list_threads_sql(monkeypatch, {"team_id": "t1"})
+
+        assert status_code == 200
+        assert "thread.metadata_json @> " in sql
+        assert "thread.status = " not in sql
+
+    def test_column_filter_with_an_unsupported_operator_is_500(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        app.dependency_overrides[core_get_session] = override_get_session_dep(DummySessionBase)
+        monkeypatch.setattr(threads_module, "handle_event", AsyncMock(return_value={"status": {"$contains": "idle"}}))
+
+        resp = make_client(app).get("/threads")
+
+        assert resp.status_code == 500
+        assert "'status' column" in resp.text
+
+    def test_envelope_and_sibling_with_the_same_key_both_filter(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        status_code, sql = self._list_threads_sql(
+            monkeypatch,
+            {"metadata": {"$or": [{"team": "t1"}, {"team": "t2"}]}, "$or": [{"status": "idle"}, {"status": "busy"}]},
+        )
+
+        assert status_code == 200
+        assert sql.count(" OR ") == 2
+        assert "thread.metadata_json @> " in sql
+        assert "thread.status = " in sql
+
+    @pytest.mark.parametrize(
+        "handler_filter",
+        [{"metadata": {}}, {"$or": [{"metadata": {}}, {"status": "idle"}]}],
+        ids=["top_level", "in_or_branch"],
+    )
+    def test_empty_metadata_envelope_is_500(
+        self, monkeypatch: pytest.MonkeyPatch, handler_filter: dict[str, Any]
+    ) -> None:
+        app = create_test_app(include_runs=False, include_threads=True)
+        app.dependency_overrides[core_get_session] = override_get_session_dep(DummySessionBase)
+        monkeypatch.setattr(threads_module, "handle_event", AsyncMock(return_value=handler_filter))
+
+        resp = make_client(app).get("/threads")
+
+        assert resp.status_code == 500
+        assert "empty 'metadata' envelope" in resp.text
+
+
 _CACHED_VALUES = {"messages": [{"type": "ai", "content": "done"}]}
 _CACHED_INTERRUPTS = {"task-1": [{"value": "approve?", "id": "int-1"}]}
 
@@ -1836,6 +1942,9 @@ class TestSearchSelectAndExtract:
             ({"extract": {"status": "values.a"}}, "is a thread field name"),
             ({"extract": {"a": "config.configurable.thread_id"}}, "must start with one of"),
             ({"extract": {"a": "values.messages[-1"}}, "malformed"),
+            ({"extract": {"a": "values." + "k" * 256}}, "the limit is 256"),
+            ({"extract": {"a": "values" + ".k" * 33}}, "more than 32 steps"),
+            ({"extract": {"a" * 65: "values.a"}}, "the limit is 64"),
             ({"values": "done"}, "valid dictionary"),
         ],
     )
@@ -1846,6 +1955,44 @@ class TestSearchSelectAndExtract:
 
         assert resp.status_code == 422
         assert message in resp.text
+
+    def test_ten_long_extract_paths_over_many_rows_return_422_before_the_query(self) -> None:
+        statements: list[Any] = []
+        client = _search_client([_cached_thread_row(f"t-{i}") for i in range(1000)], statements)
+        path = "metadata" + ".a" * 50_000
+        body = {"limit": 1000, "select": ["thread_id"], "extract": {f"p{i}": path for i in range(10)}}
+
+        started = time.perf_counter()
+        resp = client.post("/threads/search", json=body)
+        elapsed = time.perf_counter() - started
+
+        assert resp.status_code == 422
+        assert "the limit is 256" in resp.text
+        assert statements == []
+        assert elapsed < 2
+
+    def test_extract_parses_each_path_once_per_request_not_per_row(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[str] = []
+        real_parse = threads_module.parse_extract_path
+
+        def counting_parse(path: str) -> ExtractPath:
+            calls.append(path)
+            return real_parse(path)
+
+        monkeypatch.setattr(threads_module, "parse_extract_path", counting_parse)
+        client = _search_client([_cached_thread_row(f"t-{i}") for i in range(50)], [])
+        deep_path = "metadata" + ".a" * 32
+
+        resp = client.post(
+            "/threads/search",
+            json={"select": ["thread_id"], "extract": {"last": "values.messages[-1].content", "deep": deep_path}},
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert len(body) == 50
+        assert all(row["extracted"] == {"last": "done", "deep": None} for row in body)
+        assert sorted(calls) == sorted(["values.messages[-1].content", deep_path])
 
     def test_search_schema_items_require_no_field_and_carry_extracted(self) -> None:
         schema = _search_client([], []).get("/openapi.json").json()

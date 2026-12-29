@@ -425,9 +425,10 @@ class RedisRunBroker(BaseRunBroker):
         attempt = 0
         while not self._finished:
             try:
-                async for event_id, payload in self._subscribe_and_listen():
-                    attempt = 0
-                    yield event_id, payload
+                async with contextlib.aclosing(self._subscribe_and_listen()) as events:
+                    async for event_id, payload in events:
+                        attempt = 0
+                        yield event_id, payload
                 # Clean exit from _subscribe_and_listen (end event or finished)
                 break
             except _BROKER_ERRORS as e:
@@ -444,47 +445,61 @@ class RedisRunBroker(BaseRunBroker):
         async with _subscribed(self._channel) as pubsub:
             loop = asyncio.get_running_loop()
             next_end_check = loop.time()
+            end_check: asyncio.Task[list[tuple[str, Any]]] | None = None
             last_yielded_event_id: str | None = None
-            while True:
-                if loop.time() >= next_end_check:
-                    if await self._check_end_in_buffer():
-                        for event_id, payload in await self.replay(last_yielded_event_id):
-                            yield event_id, payload
-                            if isinstance(payload, tuple) and payload[0] == "end":
-                                self._finished = True
-                                return
-                    next_end_check = loop.time() + _END_CHECK_INTERVAL
+            try:
+                while True:
+                    if end_check is not None and end_check.done():
+                        recovered = end_check.result()
+                        end_check = None
+                        next_end_check = loop.time() + _END_CHECK_INTERVAL
+                        if recovered:
+                            # Live delivery may have advanced while the replay read was in flight.
+                            start = next(
+                                (i + 1 for i, (eid, _) in enumerate(recovered) if eid == last_yielded_event_id), 0
+                            )
+                            for event_id, payload in recovered[start:]:
+                                is_end = isinstance(payload, tuple) and payload[0] == "end"
+                                if is_end:
+                                    self._finished = True
+                                yield event_id, payload
+                                if is_end:
+                                    return
 
-                message = await pubsub.get_message(
-                    ignore_subscribe_messages=True,
-                    timeout=0.5,
-                )
-                if message is None:
-                    if self._finished:
-                        break
-                    continue
+                    if end_check is None and loop.time() >= next_end_check:
+                        end_check = asyncio.create_task(self._recover_terminal_replay())
 
-                if message["type"] != "message":
-                    continue
+                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
+                    if message is None:
+                        if self._finished:
+                            break
+                        continue
+                    if message["type"] != "message":
+                        continue
 
-                data = json.loads(message["data"])
-                event_id: str = data["event_id"]
+                    data = json.loads(message["data"])
+                    event_id = data["event_id"]
+                    # A retry can republish the last event if Redis lost its reply.
+                    if event_id == last_yielded_event_id:
+                        continue
+                    last_yielded_event_id = event_id
 
-                # Drop an at-least-once republish (put() retries a transient
-                # publish failure). event_ids are unique per event and the write
-                # lock keeps a retry adjacent, so skipping a repeat of the last
-                # id de-duplicates without dropping a distinct event.
-                if event_id == last_yielded_event_id:
-                    continue
-                last_yielded_event_id = event_id
+                    payload = _deserialize_payload(data["payload"])
+                    is_end = isinstance(payload, tuple) and payload[0] == "end"
+                    if is_end:
+                        self._finished = True
+                    yield event_id, payload
+                    if is_end:
+                        return
+            finally:
+                if end_check is not None:
+                    end_check.cancel()
+                    await asyncio.gather(end_check, return_exceptions=True)
 
-                payload = _deserialize_payload(data["payload"])
-
-                yield event_id, payload
-
-                if isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end":
-                    self._finished = True
-                    break
+    async def _recover_terminal_replay(self) -> list[tuple[str, Any]]:
+        if await self._check_end_in_buffer():
+            return await self.replay(None)
+        return []
 
     async def _check_end_in_buffer(self) -> bool:
         """Check if an 'end' event is already in the replay buffer.

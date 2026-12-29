@@ -550,12 +550,15 @@ class TestRedisRunBroker:
         """A run that ends between replay and subscribe still delivers its end."""
         broker = self._make_broker()
 
+        async def poll(**_kwargs: Any) -> None:
+            await asyncio.sleep(0)
+
         mock_pubsub = AsyncMock()
         mock_pubsub.subscribe = AsyncMock()
         mock_pubsub.unsubscribe = AsyncMock()
         mock_pubsub.aclose = AsyncMock()
         # Return None (no live messages) — should exit because end is in buffer
-        mock_pubsub.get_message = AsyncMock(return_value=None)
+        mock_pubsub.get_message = AsyncMock(side_effect=poll)
 
         mock_client = MagicMock()
         mock_client.pubsub.return_value = mock_pubsub
@@ -575,9 +578,13 @@ class TestRedisRunBroker:
 
     async def test_aiter_recovers_events_saved_after_subscribe(self, monkeypatch: pytest.MonkeyPatch) -> None:
         broker = self._make_broker()
+
+        async def poll(**_kwargs: Any) -> None:
+            await asyncio.sleep(0)
+
         missed = json.dumps({"event_id": "evt-1", "payload": ["values", {"value": 1}]})
         end = json.dumps({"event_id": "evt-2", "payload": ["end", {"status": "success"}]})
-        mock_pubsub = AsyncMock(get_message=AsyncMock(return_value=None))
+        mock_pubsub = AsyncMock(get_message=AsyncMock(side_effect=poll))
         mock_client = MagicMock(
             pubsub=MagicMock(return_value=mock_pubsub),
             lrange=AsyncMock(side_effect=[RedisConnectionError("replay unavailable"), [end], [missed, end]]),
@@ -588,6 +595,54 @@ class TestRedisRunBroker:
             events = [event async for event in broker.aiter()]
 
         assert events == [("evt-1", ("values", {"value": 1})), ("evt-2", ("end", {"status": "success"}))]
+
+    async def test_live_delivery_continues_while_periodic_replay_check_stalls(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broker = self._make_broker()
+        check_started = asyncio.Event()
+        check_stopped = asyncio.Event()
+        messages: asyncio.Queue[dict[str, str]] = asyncio.Queue()
+        checks = 0
+
+        async def check_tail(*_args: Any) -> list[str]:
+            nonlocal checks
+            checks += 1
+            if checks == 1:
+                return []
+            check_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                check_stopped.set()
+            return []
+
+        async def poll(**_kwargs: Any) -> dict[str, str] | None:
+            try:
+                return await asyncio.wait_for(messages.get(), 0.01)
+            except TimeoutError:
+                return None
+
+        client = MagicMock(
+            pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))),
+            lrange=AsyncMock(side_effect=check_tail),
+        )
+        monkeypatch.setattr("aegra_api.services.redis_broker._END_CHECK_INTERVAL", 0)
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            stream = broker.aiter()
+            try:
+                async with asyncio.timeout(1):
+                    read = asyncio.create_task(anext(stream))
+                    await check_started.wait()
+                    messages.put_nowait({"type": "message", "data": '{"event_id":"evt-1","payload":["values",1]}'})
+                    assert await read == ("evt-1", ("values", 1))
+                    messages.put_nowait({"type": "message", "data": '{"event_id":"evt-2","payload":["end",{}]}'})
+                    assert await anext(stream) == ("evt-2", ("end", {}))
+            finally:
+                await stream.aclose()
+
+        assert check_stopped.is_set()
 
     def test_mark_finished(self) -> None:
         broker = self._make_broker()

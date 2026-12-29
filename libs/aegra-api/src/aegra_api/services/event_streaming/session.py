@@ -10,14 +10,15 @@ channel, splits interrupts onto the ``input`` channel, normalizes state
 message payloads, and derives the terminal lifecycle event.
 
 ``seq`` is the reconnect cursor: a client resends the last ``seq`` it saw as
-``since`` and the session skips anything at or below it. ``event_id`` is a
-distinct unique-per-event string used by the client for dedup.
+``since`` and the session verifies the replayed prefix before skipping it.
+``event_id`` stays stable when the available history changes and must be replayed.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
+from hashlib import blake2s
 from typing import Any
 
 from aegra_api.models.enums import TERMINAL_RUN_STATUSES
@@ -38,6 +39,12 @@ __all__ = ["RunLister", "ThreadEventSession", "validate_channels"]
 # Grace window covering the SDK gap between stream open and run.start landing.
 _IDLE_GRACE_SECONDS = 30.0
 _POLL_INTERVAL_SECONDS = 0.25
+
+# A version bit, 24 position bits and 27 fingerprint bits fit in an SDK-safe integer.
+_CURSOR_VERSION = 1 << 51
+_CURSOR_POSITION_UNIT = 1 << 27
+_CURSOR_POSITION_LIMIT = _CURSOR_VERSION // _CURSOR_POSITION_UNIT
+_MAX_RESUME_BUFFER = 10_000
 
 # Async callable returning the thread's (run_id, status, graph_name) rows,
 # oldest first. Status backstops runs whose broker events expired (see
@@ -65,7 +72,12 @@ class ThreadEventSession:
         self._thread_id = thread_id
         self._channels = channels
         self._list_run_ids = list_run_ids
-        self._since = since
+        # Old position-only cursors cannot prove that the replay prefix is still intact.
+        self._since = since if since is not None and _CURSOR_VERSION <= since < 2 * _CURSOR_VERSION else None
+        self._resume_position = (self._since - _CURSOR_VERSION) // _CURSOR_POSITION_UNIT if self._since else 0
+        self._resume_buffer: list[dict[str, Any]] = []
+        self._fingerprint = blake2s(digest_size=4)
+        self._position = 0
         self._namespaces = NamespacePrefixes(namespaces) if namespaces else None
         self._depth = depth
         self._idle_grace = idle_grace_seconds
@@ -105,6 +117,9 @@ class ThreadEventSession:
                     yield envelope
                 self._drained.add(run_id)
 
+            for envelope in self._finish_resume():
+                progressed = True
+                yield envelope
             if progressed:
                 idle_deadline = None
                 continue
@@ -161,6 +176,9 @@ class ThreadEventSession:
                 yield envelope
             return
 
+        # We reached live data before finding the anchor in replay.
+        for envelope in self._finish_resume():
+            yield envelope
         async for event_id, raw_event in broker.aiter():
             if event_id in seen:
                 continue
@@ -186,26 +204,38 @@ class ThreadEventSession:
         """
         envelopes: list[dict[str, Any]] = []
         for index, (channel, data, namespace) in enumerate(channel_events):
-            # seq counts before channel filtering — absolute cursor, so a
-            # reconnect with a different channel set still resumes correctly.
-            self._seq += 1
-            if not self._wants(channel, data):
-                continue
-            if not self._wants_namespace(namespace):
-                continue
-            if self._since is not None and self._seq <= self._since:
-                continue
-            envelopes.append(
-                build_event(
-                    channel,
-                    data,
-                    namespace=namespace,
-                    seq=self._seq,
-                    event_id=f"{event_id}:{index}",
-                    node=node,
-                )
-            )
+            wire_id = f"{event_id}:{index}"
+            self._advance_cursor(wire_id)
+            if self._wants(channel, data) and self._wants_namespace(namespace):
+                envelope = build_event(channel, data, namespace=namespace, seq=self._seq, event_id=wire_id, node=node)
+                if self._since is None:
+                    envelopes.append(envelope)
+                else:
+                    self._resume_buffer.append(envelope)
+
+            if self._since is not None and (
+                self._position >= self._resume_position or len(self._resume_buffer) >= _MAX_RESUME_BUFFER
+            ):
+                envelopes.extend(self._finish_resume(matched=self._seq == self._since))
         return envelopes
+
+    def _advance_cursor(self, event_id: str) -> None:
+        # Include filtered events so every subscription sees the same cursor for a given event.
+        self._position += 1
+        encoded = event_id.encode()
+        self._fingerprint.update(len(encoded).to_bytes(4, "big"))
+        self._fingerprint.update(encoded)
+        if self._position < _CURSOR_POSITION_LIMIT:
+            fingerprint = int.from_bytes(self._fingerprint.digest(), "big") % _CURSOR_POSITION_UNIT
+            self._seq = _CURSOR_VERSION + self._position * _CURSOR_POSITION_UNIT + fingerprint
+        else:
+            # For exceptionally long histories, keep streaming with JS-safe seqs and replay on resume.
+            self._seq = 2 * _CURSOR_VERSION + self._position - _CURSOR_POSITION_LIMIT
+
+    def _finish_resume(self, *, matched: bool = False) -> list[dict[str, Any]]:
+        self._since = None
+        buffered, self._resume_buffer = self._resume_buffer, []
+        return [] if matched else buffered
 
     def _channel_events(self, method: str, payload: Any) -> list[_ChannelEvent]:
         """Map one raw broker event to zero or more (channel, data, namespace)."""

@@ -157,9 +157,10 @@ class TestForwarding:
         ]
         await _seed(manager, "run-1", [_deserialize_payload(json.loads(_serialize_payload(raw))) for raw in raw_events])
 
-        events = await _collect(_make_session("t1", channels={"messages"}, run_ids=("run-1",), since=2))
+        initial = await _collect(_make_session("t1", channels={"messages"}, run_ids=("run-1",)))
+        events = await _collect(_make_session("t1", channels={"messages"}, run_ids=("run-1",), since=initial[0]["seq"]))
 
-        assert [e["seq"] for e in events] == [3]
+        assert [e["seq"] for e in events] == [initial[1]["seq"]]
         assert events[0]["params"]["node"] == "model"
         assert events[0]["params"]["data"] == {**delta, "run_id": "llm-1"}
 
@@ -194,17 +195,21 @@ class TestForwarding:
 
 
 class TestSeqAndFilter:
-    async def test_seq_monotonic_from_one(self, manager: BrokerManager) -> None:
+    async def test_seq_monotonic_and_js_safe(self, manager: BrokerManager) -> None:
         await _seed(manager, "run-1", [("values", _protocol_event("values", {"a": 1})), ("end", {"status": "success"})])
         events = await _collect(_make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",)))
-        # seq 1 = the run's root lifecycle running seed.
-        assert [e["seq"] for e in events] == [1, 2, 3]
+        sequences = [e["seq"] for e in events]
+        assert len(sequences) == 3
+        assert sequences == sorted(set(sequences))
+        assert 0 < sequences[0] <= sequences[-1] < 2**53
 
     async def test_seq_spans_multiple_runs(self, manager: BrokerManager) -> None:
         await _seed(manager, "run-1", [("values", _protocol_event("values", {"a": 1})), ("end", {"status": "success"})])
         await _seed(manager, "run-2", [("values", _protocol_event("values", {"a": 2})), ("end", {"status": "success"})])
         events = await _collect(_make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1", "run-2")))
-        assert [e["seq"] for e in events] == [1, 2, 3, 4, 5, 6]
+        sequences = [e["seq"] for e in events]
+        assert len(sequences) == 6
+        assert sequences == sorted(set(sequences))
 
     async def test_channel_filter_drops_unsubscribed(self, manager: BrokerManager) -> None:
         await _seed(
@@ -230,8 +235,10 @@ class TestSeqAndFilter:
             ],
         )
         events = await _collect(_make_session("t1", channels={"lifecycle"}, run_ids=("run-1",)))
-        # running seed = seq 1; values/updates burn 2-3 unsubscribed; terminal = 4.
-        assert [(e["method"], e["seq"]) for e in events] == [("lifecycle", 1), ("lifecycle", 4)]
+        all_events = await _collect(
+            _make_session("t1", channels={"lifecycle", "values", "updates"}, run_ids=("run-1",))
+        )
+        assert [e["seq"] for e in events] == [all_events[0]["seq"], all_events[-1]["seq"]]
 
     async def test_since_skips_already_seen(self, manager: BrokerManager) -> None:
         await _seed(
@@ -243,14 +250,43 @@ class TestSeqAndFilter:
                 ("end", {"status": "success"}),
             ],
         )
-        events = await _collect(_make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",), since=1))
-        assert [e["seq"] for e in events] == [2, 3, 4]
+        initial = await _collect(_make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",)))
+        events = await _collect(
+            _make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",), since=initial[0]["seq"])
+        )
+        assert [e["seq"] for e in events] == [e["seq"] for e in initial[1:]]
+
+    @pytest.mark.parametrize("change", ["backfill", "expiry", "legacy"])
+    async def test_since_replays_available_history_when_prefix_cannot_be_verified(
+        self, manager: BrokerManager, change: str
+    ) -> None:
+        earlier = [("values", _protocol_event("values", {"value": "earlier"})), ("end", {"status": "success"})]
+        later = [("values", _protocol_event("values", {"value": "later"})), ("end", {"status": "success"})]
+        run_ids = ("run-1", "run-2")
+        statuses = dict.fromkeys(run_ids, "success")
+        if change == "expiry":
+            await _seed(manager, "run-1", earlier)
+        await _seed(manager, "run-2", later)
+        initial = await _collect(_make_session("t1", channels={"values"}, run_ids=run_ids, statuses=statuses))
+        if change == "backfill":
+            await _seed(manager, "run-1", earlier)
+        if change == "expiry":
+            manager.remove_broker("run-1")
+
+        since = 2 if change == "legacy" else initial[-1]["seq"]
+        replayed = await _collect(
+            _make_session("t1", channels={"values"}, run_ids=run_ids, statuses=statuses, since=since)
+        )
+
+        expected = ["earlier", "later"] if change == "backfill" else ["later"]
+        assert [event["params"]["data"]["value"] for event in replayed] == expected
+        assert replayed[-1]["event_id"] == initial[-1]["event_id"]
 
     async def test_applied_through_seq_tracks_max(self, manager: BrokerManager) -> None:
         await _seed(manager, "run-1", [("values", _protocol_event("values", {"a": 1})), ("end", {"status": "success"})])
         session = _make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",))
-        await _collect(session)
-        assert session.applied_through_seq == 3
+        events = await _collect(session)
+        assert session.applied_through_seq == events[-1]["seq"]
 
 
 class TestInterruptsToInputChannel:
@@ -535,8 +571,8 @@ class TestNamespaceFilter:
             ],
         )
         events = await _collect(_make_session("t1", channels={"values"}, run_ids=("run-1",), namespaces=[["sub_a"]]))
-        # seq 1 = running seed (lifecycle channel, unsubscribed), 2 = filtered sub_b.
-        assert [(e["params"]["data"], e["seq"]) for e in events] == [({"b": 2}, 3)]
+        all_events = await _collect(_make_session("t1", channels={"values"}, run_ids=("run-1",)))
+        assert [(e["params"]["data"], e["seq"]) for e in events] == [({"b": 2}, all_events[-1]["seq"])]
 
     async def test_empty_prefix_includes_every_subgraph(self, manager: BrokerManager) -> None:
         await _seed(

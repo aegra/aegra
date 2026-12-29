@@ -36,7 +36,7 @@ class EventStreamRequest(BaseModel):
     since: int | None = Field(
         None,
         ge=0,
-        description="Last seq the client saw; events at or below it are skipped on resume.",
+        description="Last seq the client saw; a matching replay prefix is skipped on resume.",
     )
 
 

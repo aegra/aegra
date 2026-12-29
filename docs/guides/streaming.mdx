@@ -357,7 +357,7 @@ Params outside the documented set are logged at warning level with their key nam
 
 ### Streaming events
 
-The SSE filter is a POST body listing the channels you want — no run id. Pass `since` (the last `seq` you saw) to resume after a dropped connection.
+The SSE filter is a POST body listing the channels you want — no run id. Pass `since` (the last `seq` you saw) to resume after a dropped connection. If replay history changed through expiry or backfill, the server sends the available history again. Use `event_id` to discard duplicates.
 
 ```bash
 curl -N -X POST http://localhost:8000/threads/$THREAD/stream/events \

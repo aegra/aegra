@@ -1,7 +1,9 @@
 """Unit tests for RedisRunBroker and RedisBrokerManager"""
 
 import asyncio
+import contextlib
 import json
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -703,11 +705,16 @@ class TestRedisBrokerManager:
             channel, message = mock_client.publish.call_args[0]
             assert channel == "aegra:run:cancel"
             payload = json.loads(message)
-            assert payload == {"run_id": "run-123", "action": "cancel", "emit_end_event": True}
+            assert payload == {
+                "run_id": "run-123",
+                "action": "cancel",
+                "emit_end_event": True,
+                "origin": manager._instance_id,
+            }
 
     @pytest.mark.asyncio
-    async def test_request_cancel_falls_back_on_redis_error(self) -> None:
-        """Test that request_cancel falls back to local execution on Redis error"""
+    async def test_request_cancel_cancels_locally_when_publish_fails(self) -> None:
+        """A run on this instance is cancelled even while Redis is unreachable"""
         manager = self._make_manager()
         mock_client = MagicMock()
         mock_client.publish = AsyncMock(side_effect=RedisConnectionError("Redis down"))
@@ -820,6 +827,36 @@ class TestRedisBrokerManager:
 
             await manager.stop()
             assert manager._running is False
+
+
+class TestCancelBroadcastOrigin:
+    @pytest.mark.asyncio
+    async def test_listener_skips_its_own_broadcast_and_obeys_other_instances(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """request_cancel() already cancelled the run here. A second cancel would hit its cleanup."""
+        manager = RedisBrokerManager()
+        manager._running = True
+        own = {"run_id": "own", "origin": manager._instance_id}
+        # An instance that runs an older version sends no origin.
+        messages = [own, {"run_id": "other", "origin": "another-instance"}, {"run_id": "older"}]
+
+        async def _get_message(**_kwargs: Any) -> dict[str, Any]:
+            data = messages.pop(0)
+            manager._running = bool(messages)
+            return {"type": "message", "data": json.dumps(data)}
+
+        @contextlib.asynccontextmanager
+        async def _fake_subscribed(_channel: str, **_kwargs: Any) -> AsyncIterator[MagicMock]:
+            yield MagicMock(get_message=_get_message)
+
+        monkeypatch.setattr(redis_broker_module, "_subscribed", _fake_subscribed)
+        execute = AsyncMock()
+        monkeypatch.setattr(manager, "_execute_cancel", execute)
+
+        await manager._subscribe_and_handle_cancels()
+
+        assert [call.args[0] for call in execute.await_args_list] == ["other", "older"]
 
 
 class TestRedisClusterBroker:

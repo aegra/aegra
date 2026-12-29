@@ -9,6 +9,7 @@ import pytest
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from aegra_api.core import redis_manager as redis_manager_module
+from aegra_api.core.active_runs import active_runs
 from aegra_api.core.redis_manager import REDIS_ERRORS, RedisManager
 from aegra_api.services import redis_broker
 from aegra_api.services.event_streaming import session as session_module
@@ -418,3 +419,35 @@ async def test_replay_write_that_loses_its_reply_keeps_its_expiry_and_is_read_on
 
     assert len(cluster.lists[cache_key]) > 3, "no write was repeated, so nothing was de-duplicated"
     assert [payload for _, payload in replayed] == [("values", 0), ("values", 1), ("values", 2)]
+
+
+async def test_cancel_listener_resubscribes_while_streams_hold_every_slot(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await connect(cluster.layout)
+    monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_MAX_CONNECTIONS", 1)
+    async with _cancel_listener() as channel:
+        await _wait_for_subscriber(cluster, channel)
+        stream = asyncio.create_task(_collect(RedisBrokerManager(), "stream", []))
+        await _wait_for_subscriber(cluster, "aegra:run:stream")
+        (lost,) = cluster.subscribers[channel]
+        lost.transport.abort()
+        cluster.unsubscribe(lost)
+
+        await _wait_for_subscriber(cluster, channel)
+
+        stream.cancel()
+        await asyncio.gather(stream, return_exceptions=True)
+
+
+async def test_own_run_is_cancelled_while_the_cancel_listener_is_away(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await connect(cluster.layout)
+    task = asyncio.create_task(asyncio.sleep(_DEADLINE))
+    monkeypatch.setitem(active_runs, "own-run", task)
+
+    await RedisBrokerManager().request_cancel("own-run")
+
+    with pytest.raises(asyncio.CancelledError):
+        await task

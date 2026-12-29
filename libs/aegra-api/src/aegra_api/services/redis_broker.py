@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from itertools import batched
 from typing import Any
+from uuid import uuid4
 
 import redis.asyncio as aioredis
 import structlog
@@ -104,7 +105,7 @@ async def _publish(client: aioredis.Redis | RedisCluster, channel: str, message:
         await client.execute_command("PUBLISH", channel, message, target_nodes=RedisCluster.RANDOM)
 
 
-# Open cluster subscriptions. They live outside the client's pools, so the cap is enforced here.
+# Open SSE subscriptions on a cluster. They live outside the client's pools, so the cap is enforced here.
 _cluster_pubsub_pools: set[aioredis.ConnectionPool] = set()
 
 
@@ -144,11 +145,11 @@ async def _pick_live_node(client: RedisCluster) -> ClusterNode:
     return node
 
 
-def _cluster_pubsub_pool(node: ClusterNode) -> aioredis.ConnectionPool:
+def _cluster_pubsub_pool(node: ClusterNode, *, capped: bool = True) -> aioredis.ConnectionPool:
     """Build a single-connection pool. Nothing is awaited between the cap check and the registration,
     so concurrent subscribers cannot slip past the cap.
     """
-    if len(_cluster_pubsub_pools) >= settings.redis.REDIS_MAX_CONNECTIONS:
+    if capped and len(_cluster_pubsub_pools) >= settings.redis.REDIS_MAX_CONNECTIONS:
         raise RedisConnectionError("Too many pub/sub connections")
     pool_kwargs = dict(node.connection_kwargs)
     pool_kwargs.pop("host", None)
@@ -162,18 +163,19 @@ def _cluster_pubsub_pool(node: ClusterNode) -> aioredis.ConnectionPool:
         max_connections=1,
         **pool_kwargs,
     )
-    _cluster_pubsub_pools.add(pool)
+    if capped:
+        _cluster_pubsub_pools.add(pool)
     return pool
 
 
 @contextlib.asynccontextmanager
-async def _subscribed(channel: str) -> AsyncIterator[PubSub]:
+async def _subscribed(channel: str, *, capped: bool = True) -> AsyncIterator[PubSub]:
     """Subscribe to a channel, returning the pooled connection on every exit path."""
     client = redis_manager.get_client()
     owned_pool: aioredis.ConnectionPool | None = None
     pubsub: PubSub
     if isinstance(client, RedisCluster):
-        owned_pool = _cluster_pubsub_pool(await _pick_live_node(client))
+        owned_pool = _cluster_pubsub_pool(await _pick_live_node(client), capped=capped)
         pubsub = _ClusterPubSub(owned_pool)
     else:
         pubsub = client.pubsub()
@@ -467,6 +469,8 @@ class RedisBrokerManager(BaseBrokerManager):
         self._cache_prefix = f"{self._channel_prefix}cache:"
         self._counter_prefix = f"{self._channel_prefix}counter:"
         self._cancel_channel = f"{self._channel_prefix}cancel"
+        # Marks our own cancel broadcasts, which request_cancel() has already applied here.
+        self._instance_id = uuid4().hex
         self._listener_task: asyncio.Task[None] | None = None
         self._running: bool = False
 
@@ -524,12 +528,15 @@ class RedisBrokerManager(BaseBrokerManager):
         *,
         emit_end_event: bool = True,
     ) -> None:
-        """Broadcast a cancel command via Redis pub/sub."""
+        """Cancel the run if it executes here, and tell the other instances via Redis pub/sub."""
+        # Not left to our own listener: it may be reconnecting while the publish below succeeds.
+        await self._execute_cancel(run_id, emit_end_event=emit_end_event)
         message = json.dumps(
             {
                 "run_id": run_id,
                 "action": action,
                 "emit_end_event": emit_end_event,
+                "origin": self._instance_id,
             }
         )
         try:
@@ -538,9 +545,6 @@ class RedisBrokerManager(BaseBrokerManager):
             logger.info(f"Published {action} command for run {run_id}")
         except _BROKER_ERRORS as e:
             logger.error(f"Failed to publish {action} for run {run_id}: {e}")
-            # Fall back to local execution - if the task is on this instance,
-            # we can still cancel it even if Redis publish fails.
-            await self._execute_cancel(run_id, emit_end_event=emit_end_event)
 
     async def get_event_sequence(self, run_id: str) -> int:
         """Read the current event sequence counter from Redis (O(1) GET)."""
@@ -616,7 +620,8 @@ class RedisBrokerManager(BaseBrokerManager):
 
     async def _subscribe_and_handle_cancels(self) -> None:
         """Subscribe to cancel channel and process commands until stopped."""
-        async with _subscribed(self._cancel_channel) as pubsub:
+        # Uncapped: SSE streams filling every slot must not keep this instance from hearing cancels.
+        async with _subscribed(self._cancel_channel, capped=False) as pubsub:
             while self._running:
                 message = await pubsub.get_message(
                     ignore_subscribe_messages=True,
@@ -629,6 +634,8 @@ class RedisBrokerManager(BaseBrokerManager):
 
                 try:
                     data = json.loads(message["data"])
+                    if data.get("origin") == self._instance_id:
+                        continue
                     emit_end_event = data.get("emit_end_event", True)
                     if not isinstance(emit_end_event, bool):
                         raise ValueError("emit_end_event must be a boolean")

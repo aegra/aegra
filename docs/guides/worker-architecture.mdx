@@ -246,6 +246,7 @@ That path interrupts the run, clears its lease, and marks the thread idle in one
 The API still broadcasts a best-effort cancellation after this transaction because an expired worker may be delayed rather than dead.
 It emits the terminal stream event itself so connected clients always receive a definitive end event.
 When the run has a live owner, the API leaves the database state unchanged and uses Redis pub/sub to ask that worker to cancel its task and finalize the run.
+If the instance that received the request is itself running the run, it cancels the task directly and does not depend on its own subscription.
 Requests for runs that are already terminal are no-ops, so a late cancellation cannot overwrite a successful or failed result.
 Worker finalization is also conditional on the run remaining active, which prevents a delayed worker from overwriting a terminal state committed by the API.
 The response contains the currently persisted state; set `wait=1` to wait for a live worker to finalize the run before returning.

@@ -175,7 +175,8 @@ class CronScheduler:
         resolved = await self._cron_user(cron.user_id)
         if resolved is None:
             return None
-        user = User.model_validate(resolved)
+        # Built from to_dict() as a request builds its user, so a User the resolver keeps is never changed or shared.
+        user = User.model_validate(resolved.to_dict() if isinstance(resolved, User) else resolved)
         if user.identity != cron.user_id:
             raise ValueError(f"Cron user resolver returned identity {user.identity!r} for owner {cron.user_id!r}")
         # A request defaults display_name to the identity (auth_deps._to_user_model); a firing matches it.

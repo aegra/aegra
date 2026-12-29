@@ -649,6 +649,22 @@ class TestFiringUser:
         assert mock_prepare.call_args[0][3].role == "admin"
 
     @pytest.mark.asyncio
+    async def test_gives_each_firing_its_own_copy_of_a_user_model_the_resolver_keeps(self) -> None:
+        kept = User(identity="alice", permissions=["reports:run"])
+        scheduler = CronScheduler()
+        scheduler._cron_user = AsyncMock(return_value=kept)
+        cron = _make_cron_orm(user_id="alice", thread_id="t-1")
+
+        mock_prepare = await self._fire(scheduler, cron, AsyncMock())
+
+        user = mock_prepare.call_args[0][3]
+        assert user is not kept
+        assert user.permissions == ["reports:run"]
+        assert user.permissions is not kept.permissions
+        assert user.display_name == "alice"
+        assert kept.display_name is None
+
+    @pytest.mark.asyncio
     async def test_disables_the_cron_when_the_resolver_returns_none(self) -> None:
         scheduler = CronScheduler()
         scheduler._cron_user = AsyncMock(return_value=None)

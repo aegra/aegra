@@ -83,6 +83,8 @@ redis.call('EXPIRE', KEYS[1], ARGV[2])
 _CLUSTER_APPEND_BATCH = 100
 # Pause between attempts to store the events a cluster shard missed.
 _SAVE_RETRY_SECONDS = 2.0
+# How far another worker's clock may run ahead before its time-based ids beat the ones issued here.
+_CLOCK_SKEW_SECONDS = 60
 
 # Reconnect backoff for Redis pub/sub listeners
 _BACKOFF_BASE = 0.5
@@ -649,34 +651,42 @@ class RedisBrokerManager(BaseBrokerManager):
         get different sequence numbers. This prevents the race condition where
         get_event_sequence + 1 could return the same value to two callers.
         """
-        counter_key = f"{self._counter_prefix}{run_id}"
+        last = await self._last_sequence(run_id)
         try:
-            seq = await self._next_sequence(run_id, counter_key)
+            seq = await self._next_sequence(run_id, last)
         except _BROKER_ERRORS as e:
             logger.warning(f"Failed to allocate event_id for run {run_id}: {e}")
             # Fallback: use timestamp-based ID (unique but not sequential)
-            seq = max(int(time.time() * 1000), self._last_sequences.get(run_id, 0) + 1)
+            last = max(last, self._last_sequences.get(run_id, 0))
+            seq = max(int(time.time() * 1000), last + 1)
         self._last_sequences[run_id] = max(seq, self._last_sequences.get(run_id, 0))
         return generate_event_id(run_id, seq)
 
-    async def _next_sequence(self, run_id: str, counter_key: str) -> int:
+    async def _next_sequence(self, run_id: str, last: int) -> int:
         """INCR the shared counter. After a fallback id, or a failover that lost increments, lift it past
         the last id: consumers drop any event whose sequence goes backwards.
         """
         client = redis_manager.get_client()
+        counter_key = f"{self._counter_prefix}{run_id}"
         seq = int(await client.incr(counter_key))
-        last = self._last_sequences.get(run_id)
-        if last is None:
-            try:
-                last = await self._last_replayed_sequence(run_id)
-            except _BROKER_ERRORS as e:
-                # Unknown, not zero: the last id may be a fallback, which only the current time passes.
-                logger.warning(f"Failed to read the last event of run {run_id}: {e}")
-                last = int(time.time() * 1000)
+        # Read again: a concurrent call may have handed out a fallback id in between.
+        last = max(last, self._last_sequences.get(run_id, 0))
         if seq <= last:
             seq = int(await client.incrby(counter_key, last + 1 - seq))
         await client.expire(counter_key, _REPLAY_TTL_SECONDS)
         return seq
+
+    async def _last_sequence(self, run_id: str) -> int:
+        """The id that the next one must pass."""
+        known = self._last_sequences.get(run_id)
+        if known is not None:
+            return known
+        try:
+            return await self._last_replayed_sequence(run_id)
+        except _BROKER_ERRORS as e:
+            # Unknown, not zero: it may be a fallback id from a worker whose clock is ahead of this one.
+            logger.warning(f"Failed to read the last event of run {run_id}: {e}")
+            return int((time.time() + _CLOCK_SKEW_SECONDS) * 1000)
 
     async def _last_replayed_sequence(self, run_id: str) -> int:
         """Sequence of the newest buffered event. A run taken over from another worker may end on a

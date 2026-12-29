@@ -32,7 +32,7 @@ from aegra_api.services.redis_broker import (
     _subscribed,
 )
 from aegra_api.settings import settings
-from aegra_api.utils import extract_event_sequence
+from aegra_api.utils import extract_event_sequence, generate_event_id
 from tests.fixtures.fake_redis_cluster import MERGE_CASES, merge_replay, replay_message
 
 
@@ -783,11 +783,14 @@ class TestRedisBrokerManager:
         assert [before, *outage, after] == sorted({before, *outage, after})
         assert counter["value"] == after
 
+    @pytest.mark.parametrize("clock_lead_seconds", [0, 30])
     @pytest.mark.asyncio
-    async def test_sequence_passes_a_fallback_id_the_replay_buffer_cannot_show(self) -> None:
-        """A worker taking the run over must not read an unreachable buffer as an empty one."""
+    async def test_sequence_passes_a_fallback_id_the_replay_buffer_cannot_show(self, clock_lead_seconds: int) -> None:
+        """A worker taking the run over must not read an unreachable buffer as an empty one, even when
+        the clock of the previous worker was ahead.
+        """
         manager = self._make_manager()
-        previous_id = int(time.time() * 1000)
+        previous_id = int((time.time() + clock_lead_seconds) * 1000)
         counter = {"value": 5}
 
         async def _incrby(_key: str, amount: int = 1) -> int:
@@ -807,6 +810,48 @@ class TestRedisBrokerManager:
 
         assert previous_id < sequences[0] < sequences[1]
         assert counter["value"] == sequences[1], "the next worker must see the lifted counter"
+
+    @pytest.mark.parametrize("replay_down", [False, True])
+    @pytest.mark.asyncio
+    async def test_fallback_id_passes_one_from_a_worker_whose_clock_is_ahead(self, replay_down: bool) -> None:
+        """The counter is still down when the run is taken over, so both workers number by time."""
+        manager = self._make_manager()
+        previous_id = int((time.time() + 30) * 1000)
+        stored = [json.dumps({"event_id": generate_event_id("run-123", previous_id), "payload": ["values", {}]})]
+        client = MagicMock(
+            incr=AsyncMock(side_effect=RedisConnectionError("counter shard down")),
+            lrange=AsyncMock(side_effect=RedisConnectionError("down") if replay_down else None, return_value=stored),
+        )
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            sequences = [extract_event_sequence(await manager.allocate_event_id("run-123")) for _ in range(2)]
+
+        assert previous_id < sequences[0] < sequences[1]
+
+    @pytest.mark.asyncio
+    async def test_sequence_passes_a_fallback_id_issued_while_the_counter_answered(self) -> None:
+        manager = self._make_manager()
+        counter = {"value": 5}
+        fallback_id = int(time.time() * 1000)
+
+        async def _incrby(_key: str, amount: int = 1) -> int:
+            counter["value"] += amount
+            return counter["value"]
+
+        async def _incr_during_a_fallback(key: str) -> int:
+            manager._last_sequences["run-123"] = fallback_id
+            return await _incrby(key)
+
+        client = MagicMock(
+            expire=AsyncMock(), incr=_incr_during_a_fallback, incrby=_incrby, lrange=AsyncMock(return_value=[])
+        )
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            sequence = extract_event_sequence(await manager.allocate_event_id("run-123"))
+
+        assert sequence == fallback_id + 1
 
     def test_cleanup_forgets_the_last_sequence(self) -> None:
         manager = self._make_manager()

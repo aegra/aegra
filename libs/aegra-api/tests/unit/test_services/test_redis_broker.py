@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+from collections import deque
 from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -859,6 +860,139 @@ class TestCancelBroadcastOrigin:
         assert [call.args[0] for call in execute.await_args_list] == ["other", "older"]
 
 
+class _ReplayShard:
+    """Records the event ids of each replay write, and fails the writes while it is down."""
+
+    def __init__(self) -> None:
+        self.down = True
+        self.newest: list[str] = []
+        self.writes: list[list[str]] = []
+        self.published = 0
+        self.client = MagicMock(spec=RedisCluster, execute_command=self._execute, lrange=self._lrange)
+
+    async def _lrange(self, *_args: Any) -> list[str]:
+        if self.down:
+            raise RedisConnectionError("replay shard down")
+        return self.newest
+
+    async def _execute(self, command: str, *args: Any) -> None:
+        if command != "EVAL":
+            self.published += 1
+            return
+        await asyncio.sleep(0)
+        if self.down:
+            raise RedisConnectionError("replay shard down")
+        self.writes.append([json.loads(message)["event_id"] for message in args[5:]])
+
+
+class TestSavingMissedEvents:
+    """Events a cluster could not store are saved in the background once their shard is back."""
+
+    @pytest.fixture
+    async def shard(self, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_ReplayShard]:
+        shard = _ReplayShard()
+        monkeypatch.setattr(redis_broker_module, "_PUT_MAX_ATTEMPTS", 1)
+        monkeypatch.setattr(redis_broker_module, "_SAVE_RETRY_SECONDS", 0.001)
+        monkeypatch.setattr(redis_broker_module, "redis_manager", MagicMock(get_client=lambda: shard.client))
+        yield shard
+        await RedisBrokerManager().stop()
+
+    async def _put(self, broker: RedisRunBroker, *numbers: int) -> None:
+        for number in numbers:
+            await broker.put(f"evt-{number}", ("values", number))
+
+    async def _finish_saving(self, broker: RedisRunBroker) -> None:
+        async with asyncio.timeout(5):
+            while broker._unsaved:
+                await asyncio.sleep(0.001)
+
+    @pytest.fixture
+    def broker(self) -> RedisRunBroker:
+        return RedisRunBroker("run-1", "channel", "cache", "counter")
+
+    @pytest.mark.asyncio
+    async def test_only_the_first_event_waits_for_a_shard_that_is_down(
+        self, shard: _ReplayShard, broker: RedisRunBroker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(redis_broker_module, "_SAVE_RETRY_SECONDS", 60)
+        write = AsyncMock(wraps=broker._cache_event)
+        monkeypatch.setattr(broker, "_cache_event", write)
+
+        await self._put(broker, 1, 2, 3)
+
+        write.assert_awaited_once()
+        assert shard.published == 3
+
+    @pytest.mark.asyncio
+    async def test_missed_events_are_saved_in_order_and_in_batches(
+        self, shard: _ReplayShard, broker: RedisRunBroker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(redis_broker_module, "_CLUSTER_APPEND_BATCH", 2)
+        await self._put(broker, 1, 2, 3)
+
+        shard.down = False
+        await self._finish_saving(broker)
+        await self._put(broker, 4)
+
+        assert shard.writes == [["evt-1", "evt-2"], ["evt-3"], ["evt-4"]]
+
+    @pytest.mark.asyncio
+    async def test_queue_overflowing_during_a_save_loses_only_the_oldest(
+        self, shard: _ReplayShard, broker: RedisRunBroker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The queue drops its oldest event to take a new one, which must not count as a saved one."""
+        broker._unsaved = deque(maxlen=2)
+        monkeypatch.setattr(redis_broker_module, "_CLUSTER_APPEND_BATCH", 1)
+        await self._put(broker, 1, 2)
+        append = shard.client.execute_command
+
+        async def _append_while_the_run_goes_on(command: str, *args: Any) -> None:
+            await append(command, *args)
+            if command == "EVAL" and len(shard.writes) == 1:
+                await self._put(broker, 3)
+
+        shard.client.execute_command = _append_while_the_run_goes_on
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.writes == [["evt-1"], ["evt-2"], ["evt-3"]]
+
+    @pytest.mark.asyncio
+    async def test_nothing_is_added_after_an_end_event_from_another_worker(
+        self, shard: _ReplayShard, broker: RedisRunBroker
+    ) -> None:
+        """Subscribers detect a finished run by its last buffered event."""
+        await self._put(broker, 1)
+        shard.newest = [json.dumps({"event_id": "evt-9", "payload": ["end", {"status": "success"}]})]
+
+        shard.down = False
+        await self._finish_saving(broker)
+
+        assert shard.writes == []
+
+    @pytest.mark.asyncio
+    async def test_saving_stops_when_the_events_would_have_expired(
+        self, shard: _ReplayShard, broker: RedisRunBroker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(redis_broker_module, "_REPLAY_TTL_SECONDS", 0.02)
+        await self._put(broker, 1)
+
+        await self._finish_saving(broker)
+        shard.down = False
+        await self._put(broker, 2)
+
+        assert shard.writes == [["evt-2"]]
+
+    @pytest.mark.asyncio
+    async def test_stopping_the_manager_ends_the_saving(self, shard: _ReplayShard, broker: RedisRunBroker) -> None:
+        await self._put(broker, 1)
+        assert redis_broker_module._save_tasks
+
+        await RedisBrokerManager().stop()
+
+        assert not redis_broker_module._save_tasks
+
+
 class TestRedisClusterBroker:
     """Test RedisRunBroker and RedisBrokerManager compatibility with RedisCluster."""
 
@@ -885,39 +1019,6 @@ class TestRedisClusterBroker:
         assert all(name in script for name in ("RPUSH", "LTRIM", "EXPIRE"))
         assert (start, ttl) == (-_REPLAY_MAX_EVENTS, _REPLAY_TTL_SECONDS)
         assert publish == ("PUBLISH", "aegra:run:run-cluster", message)
-
-    @pytest.mark.asyncio
-    async def test_unsaved_events_are_stored_in_batches_and_only_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A batch that was stored is not sent again when a later one fails."""
-        monkeypatch.setattr(redis_broker_module, "_CLUSTER_APPEND_BATCH", 2)
-        monkeypatch.setattr(redis_broker_module, "_PUT_MAX_ATTEMPTS", 1)
-        broker = RedisRunBroker("run-1", "channel", "cache", "counter")
-        attempts: list[list[str]] = []
-        failing = {1, 2, 3, 5}
-
-        async def _execute(command: str, *args: Any) -> None:
-            if command != "EVAL":
-                return
-            attempts.append([json.loads(message)["event_id"] for message in args[5:]])
-            if len(attempts) in failing:
-                raise RedisConnectionError("replay shard down")
-
-        cluster_client = MagicMock(spec=RedisCluster, execute_command=_execute)
-        monkeypatch.setattr(redis_broker_module, "redis_manager", MagicMock(get_client=lambda: cluster_client))
-
-        for index in range(1, 6):
-            await broker.put(f"evt-{index}", ("values", index))
-
-        assert attempts == [
-            ["evt-1"],
-            ["evt-1", "evt-2"],
-            ["evt-1", "evt-2"],
-            ["evt-1", "evt-2"],
-            ["evt-3", "evt-4"],
-            ["evt-3", "evt-4"],
-            ["evt-5"],
-        ]
-        assert not broker._unsaved
 
     @pytest.mark.asyncio
     async def test_publish_moves_to_another_node_when_the_channel_shard_is_down(self) -> None:

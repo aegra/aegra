@@ -14,8 +14,8 @@ import json
 import random
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
-from itertools import batched
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from itertools import islice
 from typing import Any
 from uuid import uuid4
 
@@ -52,6 +52,8 @@ redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
 # Keeps one catch-up write after a long outage small enough for the socket timeout.
 _CLUSTER_APPEND_BATCH = 100
+# Pause between attempts to store the events a cluster shard missed.
+_SAVE_RETRY_SECONDS = 2.0
 
 # Reconnect backoff for Redis pub/sub listeners
 _BACKOFF_BASE = 0.5
@@ -82,6 +84,12 @@ def _deserialize_payload(raw: Any) -> Any:
     return raw
 
 
+def _is_end_message(raw: str) -> bool:
+    """Whether a buffered message is a run's final event."""
+    payload = _deserialize_payload(json.loads(raw)["payload"])
+    return isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end"
+
+
 def _backoff_delay(attempt: int) -> float:
     """Calculate exponential backoff delay with jitter."""
     delay = min(_BACKOFF_BASE * (_BACKOFF_FACTOR**attempt), _BACKOFF_MAX)
@@ -107,6 +115,11 @@ async def _publish(client: aioredis.Redis | RedisCluster, channel: str, message:
 
 # Open SSE subscriptions on a cluster. They live outside the client's pools, so the cap is enforced here.
 _cluster_pubsub_pools: set[aioredis.ConnectionPool] = set()
+
+
+# Tasks storing events that a cluster shard missed. A run can end before its shard is back, so they
+# outlive its broker and are only stopped with the manager.
+_save_tasks: set[asyncio.Task[None]] = set()
 
 
 class _ClusterPubSub(PubSub):
@@ -210,6 +223,8 @@ class RedisRunBroker(BaseRunBroker):
         self._finished = False
         # Cluster only: events already sent live that the replay buffer still lacks, oldest first.
         self._unsaved: deque[str] = deque(maxlen=_REPLAY_MAX_EVENTS)
+        self._save_task: asyncio.Task[None] | None = None
+        self._save_deadline = 0.0
         # Serializes writes for this run so concurrent put() calls (e.g. a
         # cancel/error signal racing a stream write) keep cache-then-publish
         # ordering — without it, a backoff sleep on one put could let a later
@@ -242,11 +257,12 @@ class RedisRunBroker(BaseRunBroker):
             # Cache and publish are retried independently so a publish failure
             # never re-runs the cache pipeline (which would double-write the
             # replay buffer and double-increment the sequence counter).
-            cached = not resumable or await self._try_write("cache", self._cache_event, message)
+            # While earlier events wait to be saved, this one queues behind them and is sent live at once.
+            cached = not resumable or (not self._unsaved and await self._try_write("cache", self._cache_event, message))
             # A cluster node relays the channel even while the shard holding the replay list is down.
             if cached or isinstance(redis_manager.get_client(), RedisCluster):
                 if not cached:
-                    self._unsaved.append(message)
+                    self._save_later(message)
                 await self._try_write("publish", self._publish_event, message)
 
             # Even if Redis fails, mark finished for end events so aiter() can exit
@@ -271,7 +287,7 @@ class RedisRunBroker(BaseRunBroker):
         if isinstance(client, RedisCluster):
             # The counter may sit on another shard, whose outage must not fail this write.
             # allocate_event_id() already advances it for every event.
-            await self._cache_on_cluster(client, message)
+            await self._append_on_cluster(client, [message])
             return
         pipe = client.pipeline()
         pipe.rpush(self._cache_key, message)
@@ -281,22 +297,55 @@ class RedisRunBroker(BaseRunBroker):
         pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
         await pipe.execute()
 
-    async def _cache_on_cluster(self, client: RedisCluster, message: str) -> None:
-        """Store the new event after any that an outage kept out. A gap would shift the positions that
-        v2 clients resume from, and hide later events from them.
+    async def _append_on_cluster(self, client: aioredis.Redis | RedisCluster, messages: Sequence[str]) -> None:
+        await client.execute_command(
+            "EVAL",
+            _CLUSTER_APPEND_SCRIPT,
+            1,
+            self._cache_key,
+            -_REPLAY_MAX_EVENTS,
+            _REPLAY_TTL_SECONDS,
+            *messages,
+        )
+
+    def _save_later(self, message: str) -> None:
+        """Queue an event the replay buffer missed. A gap would shift the positions that v2 clients
+        resume from, and hide later events from them.
         """
-        for batch in batched([*self._unsaved, message], _CLUSTER_APPEND_BATCH):
-            await client.execute_command(
-                "EVAL",
-                _CLUSTER_APPEND_SCRIPT,
-                1,
-                self._cache_key,
-                -_REPLAY_MAX_EVENTS,
-                _REPLAY_TTL_SECONDS,
-                *batch,
-            )
-            for _ in range(min(len(batch), len(self._unsaved))):
+        self._unsaved.append(message)
+        self._save_deadline = asyncio.get_running_loop().time() + _REPLAY_TTL_SECONDS
+        if self._save_task is None or self._save_task.done():
+            self._save_task = asyncio.create_task(self._save_missed_events())
+            _save_tasks.add(self._save_task)
+            self._save_task.add_done_callback(_save_tasks.discard)
+
+    async def _save_missed_events(self) -> None:
+        """Retry the queued events, oldest first, until they are stored or would have expired anyway."""
+        logger.warning(f"Replay shard unavailable, saving events of run {self.run_id} in the background")
+        while self._unsaved:
+            batch = list(islice(self._unsaved, _CLUSTER_APPEND_BATCH))
+            try:
+                await self._save_batch(batch)
+            except _BROKER_ERRORS as e:
+                if asyncio.get_running_loop().time() > self._save_deadline:
+                    logger.error(f"Gave up saving {len(self._unsaved)} events of run {self.run_id}: {e}")
+                    self._unsaved.clear()
+                    return
+                await asyncio.sleep(_SAVE_RETRY_SECONDS)
+                continue
+            # Not a plain count: a full queue may have dropped some of these while they were being saved.
+            saved = set(batch)
+            while self._unsaved and self._unsaved[0] in saved:
                 self._unsaved.popleft()
+        logger.info(f"Saved the missed events of run {self.run_id}")
+
+    async def _save_batch(self, batch: Sequence[str]) -> None:
+        client = redis_manager.get_client()
+        newest = await client.lrange(self._cache_key, -1, -1)  # type: ignore[invalid-await]
+        # Another worker may have taken the run over and finished it. Subscribers look for the end
+        # event in last place, so nothing may follow it.
+        if not newest or not _is_end_message(newest[0]):
+            await self._append_on_cluster(client, batch)
 
     async def _publish_event(self, message: str) -> None:
         """Broadcast the event to live subscribers."""
@@ -394,12 +443,9 @@ class RedisRunBroker(BaseRunBroker):
         try:
             client = redis_manager.get_client()
             raw_messages = await client.lrange(self._cache_key, -1, -1)  # type: ignore[invalid-await]
-            if raw_messages:
-                data = json.loads(raw_messages[0])
-                payload = _deserialize_payload(data["payload"])
-                if isinstance(payload, tuple) and len(payload) >= 1 and payload[0] == "end":
-                    self._finished = True
-                    return True
+            if raw_messages and _is_end_message(raw_messages[0]):
+                self._finished = True
+                return True
         except _BROKER_ERRORS as e:
             logger.warning(f"Failed checking replay buffer for end event for run {self.run_id}: {e}")
         return False
@@ -512,13 +558,19 @@ class RedisBrokerManager(BaseBrokerManager):
         logger.info("Redis broker manager started", cancel_channel=self._cancel_channel)
 
     async def stop(self) -> None:
-        """Stop the cancel command listener."""
+        """Stop the cancel command listener and the saving of missed events."""
         self._running = False
         if self._listener_task and not self._listener_task.done():
             self._listener_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._listener_task
             self._listener_task = None
+        save_tasks = list(_save_tasks)
+        if save_tasks:
+            logger.warning(f"Stopping with unsaved replay events for {len(save_tasks)} runs")
+        for task in save_tasks:
+            task.cancel()
+        await asyncio.gather(*save_tasks, return_exceptions=True)
         logger.debug("Redis broker manager stopped")
 
     async def request_cancel(

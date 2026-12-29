@@ -41,6 +41,7 @@ async def connect(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ConnectManag
     monkeypatch.setattr(settings.redis, "REDIS_CLUSTER_SOCKET_TIMEOUT", _SOCKET_TIMEOUT)
     monkeypatch.setattr(settings.worker, "BLOCKING_SOCKET_TIMEOUT_SECONDS", _SOCKET_TIMEOUT)
     monkeypatch.setattr(redis_broker, "_backoff_delay", lambda _attempt: 0.01)
+    monkeypatch.setattr(redis_broker, "_SAVE_RETRY_SECONDS", 0.01)
 
     async def _connect(seeds: list[FakeNode]) -> RedisManager:
         hosts = ",".join(f"{HOST}:{node.port}" for node in seeds)
@@ -334,8 +335,15 @@ def _custom(value: str) -> tuple[str, dict[str, Any]]:
     return ("custom", {"params": {"data": value, "namespace": []}})
 
 
+async def _wait_until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(_DEADLINE):
+        while not condition():
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("ends_during_outage", [True, False])
 async def test_events_missed_by_the_replay_shard_are_stored_in_order_once_it_is_back(
-    cluster: FakeRedisCluster, connect: ConnectManager
+    cluster: FakeRedisCluster, connect: ConnectManager, ends_during_outage: bool
 ) -> None:
     await connect(cluster.layout)
     manager = RedisBrokerManager()
@@ -345,9 +353,15 @@ async def test_events_missed_by_the_replay_shard_are_stored_in_order_once_it_is_
     await _emit(manager, run_id, ("values", 1))
     await _emit(manager, run_id, ("values", 2))
 
-    await node.start()
-    await _emit(manager, run_id, ("end", {"status": "success"}))
+    if ends_during_outage:
+        await _emit(manager, run_id, ("end", {"status": "success"}))
+        manager.cleanup_broker(run_id)
+        await node.start()
+    else:
+        await node.start()
+        await _emit(manager, run_id, ("end", {"status": "success"}))
 
+    await _wait_until(lambda: len(cluster.lists[f"{manager._cache_prefix}{run_id}"]) >= 4)
     replayed = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
     assert [payload for _, payload in replayed] == [
         ("values", 0),
@@ -390,6 +404,7 @@ async def test_v2_cursor_issued_during_an_outage_does_not_hide_a_later_run(
     async with asyncio.timeout(_DEADLINE):
         received = await live
     assert len(received) == 3, "the live client must have been handed a cursor past the unsaved events"
+    await _wait_until(lambda: not manager.get_or_create_broker(run_id)._unsaved)
 
     runs.append(("later-run", "success", "agent"))
     await _emit(manager, "later-run", _custom("new"))
@@ -411,9 +426,11 @@ async def test_replay_write_that_loses_its_reply_keeps_its_expiry_and_is_read_on
     for value in (0, 1):
         node.dies_after_replay_write = True
         await _emit(manager, run_id, ("values", value))
+        await _wait_until(lambda: not node.dies_after_replay_write)
         assert cache_key in cluster.expiring, "the list would outlive its retention window"
         await node.start()
     await _emit(manager, run_id, ("values", 2))
+    await _wait_until(lambda: not manager.get_or_create_broker(run_id)._unsaved)
 
     replayed = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
 

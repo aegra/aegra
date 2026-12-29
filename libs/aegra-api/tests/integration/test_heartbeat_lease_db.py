@@ -34,6 +34,7 @@ Maker = async_sessionmaker[AsyncSession]
 async def maker(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Maker]:
     """Hand out a session factory on the test database, or skip without one."""
     engine = create_async_engine(settings.db.database_url)
+    runs_table: str | None = None
     try:
         try:
             async with engine.begin() as conn:

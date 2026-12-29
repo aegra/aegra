@@ -82,3 +82,12 @@ async def test_full_buffer_drops_its_oldest_events(client: aioredis.Redis, broke
 
     expected = [replay_message(number) for number in range(2, _REPLAY_MAX_EVENTS + 2)]
     assert await client.lrange(broker._cache_key, 0, -1) == expected
+
+
+async def test_counter_script_raises_and_allocates_with_expiry(client: aioredis.Redis, broker: RedisRunBroker) -> None:
+    key = broker._counter_key
+    high_water = 1_800_000_000_000
+    args = (redis_broker_module._CLUSTER_COUNTER_SCRIPT, 1, key)
+    assert await client.execute_command("EVAL", *args, high_water, 0, _REPLAY_TTL_SECONDS) == high_water
+    assert await client.execute_command("EVAL", *args, 0, 1, _REPLAY_TTL_SECONDS) == high_water + 1
+    assert 0 < await client.ttl(key) <= _REPLAY_TTL_SECONDS

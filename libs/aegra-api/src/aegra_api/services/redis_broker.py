@@ -79,6 +79,16 @@ while #later > 0 do redis.call('RPUSH', KEYS[1], table.remove(later)) end
 redis.call('LTRIM', KEYS[1], ARGV[1], -1)
 redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
+# Raise or increment a single counter and renew its TTL even if the reply is lost.
+_CLUSTER_COUNTER_SCRIPT = """
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+local next = math.max(current, tonumber(ARGV[1])) + tonumber(ARGV[2])
+if next > current then
+  redis.call('INCRBY', KEYS[1], string.format('%.0f', next - current))
+end
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return next
+"""
 # Keeps one catch-up write after a long outage small enough for the socket timeout.
 _CLUSTER_APPEND_BATCH = 100
 # Pause between attempts to store the events a cluster shard missed.
@@ -364,20 +374,15 @@ class RedisRunBroker(BaseRunBroker):
 
     async def _save_batch(self, batch: list[str]) -> None:
         client = redis_manager.get_client()
-        # First, so that a worker which took the run over is already numbering past these events.
-        await self._raise_counter(client, max(extract_event_sequence(json.loads(raw)["event_id"]) for raw in batch))
+        sequence = max(extract_event_sequence(json.loads(raw)["event_id"]) for raw in batch)
+        try:
+            await client.execute_command(
+                "EVAL", _CLUSTER_COUNTER_SCRIPT, 1, self._counter_key, sequence, 0, _REPLAY_TTL_SECONDS
+            )
+        except _BROKER_ERRORS as exc:
+            # Replay and the counter can be on different shards. Save on the one we can reach.
+            logger.debug("Could not raise the counter before replay recovery", run_id=self.run_id, error=str(exc))
         await self._write_on_cluster(client, _CLUSTER_MERGE_SCRIPT, *batch)
-
-    async def _raise_counter(self, client: aioredis.Redis | RedisCluster, sequence: int) -> None:
-        """Bring the shared counter up to a fallback id it never saw. A client that replayed that id
-        skips every later event with a lower one.
-        """
-        current = int(await client.get(self._counter_key) or 0)
-        if current < sequence:
-            # Added, not set: another worker may count on in between, and the counter must never go back.
-            await client.incrby(self._counter_key, sequence - current)
-        # Also when it was high enough: an earlier attempt may have raised it and failed before this line.
-        await client.expire(self._counter_key, _REPLAY_TTL_SECONDS)
 
     async def _write_on_cluster(self, client: aioredis.Redis | RedisCluster, script: str, *messages: str) -> None:
         await client.execute_command(
@@ -674,6 +679,12 @@ class RedisBrokerManager(BaseBrokerManager):
         """
         client = redis_manager.get_client()
         counter_key = f"{self._counter_prefix}{run_id}"
+        if isinstance(client, RedisCluster):
+            return int(
+                await client.execute_command(
+                    "EVAL", _CLUSTER_COUNTER_SCRIPT, 1, counter_key, last, 1, _REPLAY_TTL_SECONDS
+                )
+            )
         seq = int(await client.incr(counter_key))
         # Read again: a concurrent call may have handed out a fallback id in between.
         last = max(last, self._last_sequences.get(run_id, 0))

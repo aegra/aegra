@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 
 from redis.crc import key_slot
 
-from aegra_api.services.redis_broker import _CLUSTER_MERGE_SCRIPT, _is_end_message
+from aegra_api.services.redis_broker import _CLUSTER_COUNTER_SCRIPT, _CLUSTER_MERGE_SCRIPT, _is_end_message
 from aegra_api.utils import extract_event_sequence
 
 HOST = "127.0.0.1"
@@ -175,7 +175,9 @@ class FakeNode:
                 if self.frozen:
                     continue
                 reply = self._reply(command, args[1:], writer, asking=asking)
-                if self.dies_after_replay_write and command in ("RPUSH", "EVAL"):
+                if self.dies_after_replay_write and (
+                    command == "RPUSH" or command == "EVAL" and args[1] != _CLUSTER_COUNTER_SCRIPT
+                ):
                     self.dies_after_replay_write = False
                     await self.stop()
                     return
@@ -206,7 +208,7 @@ class FakeNode:
         if command == "PUBLISH":
             return self.cluster.publish(args[0], args[1])
         if command == "EVAL":
-            return self._redirect(args[2], asking=asking) or self.cluster.write_replay(args[0], args[2:])
+            return self._redirect(args[2], asking=asking) or self.cluster.eval(args[0], args[2:])
         if command in _KEYED_COMMANDS:
             return self._redirect(args[0], asking=asking) or self.cluster.execute(command, args)
         return b"+OK\r\n"
@@ -288,8 +290,13 @@ class FakeRedisCluster:
             writer.write(_array([_bulk("message"), _bulk(channel), _bulk(message)]))
         return b":%d\r\n" % len(writers)
 
-    def write_replay(self, script: str, args: list[str]) -> bytes:
-        """Stands in for the broker's two scripts, each applied as one step like on a real server."""
+    def eval(self, script: str, args: list[str]) -> bytes:
+        """Stand in for the broker's scripts, each applied as one step."""
+        if script == _CLUSTER_COUNTER_SCRIPT:
+            key, minimum, increment, _ttl = args
+            self.counters[key] = max(self.counters[key], int(minimum)) + int(increment)
+            self.expiring.add(key)
+            return b":%d\r\n" % self.counters[key]
         key, _start, _ttl, *messages = args
         stored = self.lists[key]
         self.lists[key] = merge_replay(stored, messages) if script == _CLUSTER_MERGE_SCRIPT else [*stored, *messages]

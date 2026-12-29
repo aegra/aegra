@@ -18,6 +18,7 @@ from redis.exceptions import RedisClusterException
 
 from aegra_api.services import redis_broker as redis_broker_module
 from aegra_api.services.redis_broker import (
+    _CLUSTER_COUNTER_SCRIPT,
     _CLUSTER_MERGE_SCRIPT,
     _PUT_MAX_ATTEMPTS,
     _REPLAY_MAX_EVENTS,
@@ -958,6 +959,7 @@ class _ReplayShard:
         self.down = True
         self.counter = 0
         self.counter_down = False
+        self.counter_expiring = False
         self.messages: list[str] = []
         self.writes: list[list[str]] = []
         self.published = 0
@@ -965,19 +967,7 @@ class _ReplayShard:
             spec=RedisCluster,
             execute_command=self._execute,
             lrange=self._lrange,
-            get=self._get,
-            incrby=self._incrby,
-            expire=AsyncMock(),
         )
-
-    async def _get(self, _key: str) -> str | None:
-        if self.counter_down:
-            raise RedisConnectionError("counter shard down")
-        return str(self.counter) if self.counter else None
-
-    async def _incrby(self, _key: str, amount: int) -> int:
-        self.counter += amount
-        return self.counter
 
     @property
     def event_ids(self) -> list[str]:
@@ -997,9 +987,17 @@ class _ReplayShard:
             self.published += 1
             return 1
         await asyncio.sleep(0)
+        script, _key_count, _key, *arguments = args
+        if script == _CLUSTER_COUNTER_SCRIPT:
+            if self.counter_down:
+                raise RedisConnectionError("counter shard down")
+            minimum, increment, _ttl = arguments
+            self.counter = max(self.counter, int(minimum)) + int(increment)
+            self.counter_expiring = True
+            return self.counter
         if self.down:
             raise RedisConnectionError("replay shard down")
-        script, _key_count, _key, _start, _ttl, *messages = args
+        _start, _ttl, *messages = arguments
         if script == _CLUSTER_MERGE_SCRIPT:
             self.messages = merge_replay(self.messages, messages)
         else:
@@ -1162,8 +1160,10 @@ class TestSavingMissedEvents:
 
         async def _apply_without_a_reply(command: str, *args: Any) -> int:
             await execute(command, *args)
-            shard.client.execute_command = execute
-            raise RedisConnectionError("connection lost before the reply")
+            if args[0] == _CLUSTER_MERGE_SCRIPT:
+                shard.client.execute_command = execute
+                raise RedisConnectionError("connection lost before the reply")
+            return 1
 
         shard.client.execute_command = _apply_without_a_reply
         shard.down = False
@@ -1183,37 +1183,19 @@ class TestSavingMissedEvents:
         await self._finish_saving(broker)
 
         assert shard.counter == expected
-        shard.client.expire.assert_awaited_once()
+        assert shard.counter_expiring
 
     @pytest.mark.asyncio
-    async def test_counter_still_expires_when_the_connection_is_lost_after_raising_it(
+    async def test_replay_recovers_while_the_counter_shard_is_down(
         self, shard: _ReplayShard, broker: RedisRunBroker
     ) -> None:
-        """The retry finds the counter high enough. A finished run has no later event to set its expiry."""
-        shard.client.expire.side_effect = [RedisConnectionError("connection lost"), True]
-        await self._put(broker, 7)
-
-        shard.down = False
-        await self._finish_saving(broker)
-
-        assert (shard.event_ids, shard.counter) == (["run-1_event_7"], 7)
-        assert shard.client.expire.await_count == 2
-
-    @pytest.mark.asyncio
-    async def test_events_wait_until_the_counter_can_be_raised(
-        self, shard: _ReplayShard, broker: RedisRunBroker
-    ) -> None:
-        """Stored any earlier, a client could replay an id that the counter is still behind."""
         shard.counter_down = True
         await self._put(broker, 1)
 
         shard.down = False
-        await asyncio.sleep(0.02)
-        assert shard.messages == []
-        shard.counter_down = False
         await self._finish_saving(broker)
 
-        assert (shard.event_ids, shard.counter) == (["run-1_event_1"], 1)
+        assert (shard.event_ids, shard.counter) == (["run-1_event_1"], 0)
 
     @pytest.mark.asyncio
     async def test_expired_events_are_not_saved_when_the_shard_comes_back(

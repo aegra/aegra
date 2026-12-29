@@ -406,6 +406,26 @@ async def test_events_missed_by_the_replay_shard_are_stored_in_order_once_it_is_
     ]
 
 
+async def test_replay_shard_recovers_independently_of_the_counter(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    manager = RedisBrokerManager()
+    run_id, replay_node = _run_id_on_shards(cluster, down=[manager._cache_prefix], up=manager._counter_prefix)
+    counter_node = cluster.owner_of_key(f"{manager._counter_prefix}{run_id}")
+    try:
+        await replay_node.stop()
+        await _emit(manager, run_id, ("end", {"status": "success"}))
+        await counter_node.stop()
+        await replay_node.start()
+
+        await _wait_until(lambda: bool(cluster.lists[f"{manager._cache_prefix}{run_id}"]))
+        replay = await manager.get_or_create_broker(run_id).replay(None)
+        assert [payload for _, payload in replay] == [("end", {"status": "success"})]
+    finally:
+        await manager.stop()
+
+
 async def test_replay_keeps_its_order_when_another_worker_takes_over_before_the_save(
     cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:

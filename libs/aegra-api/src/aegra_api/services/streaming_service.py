@@ -52,7 +52,7 @@ class StreamingService:
         self._next_event_counter(run_id, event_id)
         await broker.put(event_id, raw_event)
 
-    async def signal_run_cancelled(self, run_id: str) -> None:
+    async def signal_run_cancelled(self, run_id: str, *, user_id: str | None = None) -> None:
         """Signal that a run was cancelled.
 
         Uses get_or_create_broker so this works cross-instance: any instance
@@ -62,7 +62,7 @@ class StreamingService:
         if broker.is_finished():
             return
 
-        event_id = await broker_manager.allocate_event_id(run_id)
+        event_id = await broker_manager.allocate_event_id(run_id, user_id=user_id)
         await broker.put(event_id, ("end", {"status": "interrupted"}))
         broker_manager.cleanup_broker(run_id)
 

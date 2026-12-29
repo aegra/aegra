@@ -4,7 +4,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from redis.asyncio.cluster import RedisCluster
@@ -482,6 +482,44 @@ async def test_sequence_keeps_increasing_when_the_replay_shard_is_down_during_a_
     assert [payload[1] for _, payload in events] == ["fallback id", "taken over", "recovered"]
     sequences = [extract_event_sequence(event_id) for event_id, _ in events]
     assert sequences == sorted(set(sequences)), "a consumer drops events whose sequence goes backwards"
+
+
+async def test_takeover_sees_an_event_id_before_its_pending_replay_is_saved(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await connect(cluster.layout)
+    previous, successor = RedisBrokerManager(), RedisBrokerManager()
+    replay_can_resume = asyncio.Event()
+    reserve = AsyncMock(side_effect=lambda _run, _user, candidate: candidate)
+    read = AsyncMock(side_effect=lambda _run, _user: reserve.call_args.args[-1] if reserve.called else 0)
+
+    async def delay_save(_broker: RedisRunBroker, _batch: list[str]) -> None:
+        await replay_can_resume.wait()
+
+    monkeypatch.setattr(redis_broker, "reserve_event_sequence", reserve)
+    monkeypatch.setattr(redis_broker, "read_event_sequence", read)
+    monkeypatch.setattr(RedisRunBroker, "_save_batch", delay_save)
+    run_id, user_id = "run-1", "owner"
+    nodes = list(cluster.layout)
+    try:
+        for node in nodes:
+            await node.stop()
+        await previous.start_run_sequence(run_id, user_id)
+        fallback = await previous.allocate_event_id(run_id)
+        await previous.get_or_create_broker(run_id).put(fallback, ("values", {"step": "first"}))
+        for node in nodes:
+            await node.start()
+
+        assert not await successor.get_or_create_broker(run_id).replay(None)
+        # A broker can be reused by a returning worker that still has an older local floor.
+        successor._last_sequences[run_id] = 1
+        await successor.start_run_sequence(run_id, user_id)
+        recovered = await successor.allocate_event_id(run_id)
+        assert extract_event_sequence(recovered) > extract_event_sequence(fallback)
+        reserve.assert_awaited_once()
+        read.assert_awaited_with(run_id, user_id)
+    finally:
+        await previous.stop()
 
 
 async def test_late_client_gets_live_events_after_a_worker_that_was_cut_off_saves_its_own(

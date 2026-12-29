@@ -799,6 +799,44 @@ class TestRedisBrokerManager:
         assert [before, *outage, after] == sorted({before, *outage, after})
         assert counter["value"] == after
 
+    async def test_concurrent_allocations_wait_for_the_fallback_to_complete(self) -> None:
+        manager = self._make_manager()
+        fallback_started = asyncio.Event()
+        permit_fallback = asyncio.Event()
+
+        async def _fallback(_run_id: str, last: int, _owner: str | None) -> int:
+            fallback_started.set()
+            await permit_fallback.wait()
+            return last + 10
+
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager"),
+            patch.object(
+                manager,
+                "_last_sequence",
+                new_callable=AsyncMock,
+                side_effect=lambda run, _: manager._last_sequences.get(run, 1),
+            ),
+            patch.object(
+                manager,
+                "_next_sequence",
+                new_callable=AsyncMock,
+                side_effect=[RedisConnectionError("counter down"), 12],
+            ) as allocate,
+            patch.object(manager, "_fallback_sequence", side_effect=_fallback),
+        ):
+            first = asyncio.create_task(manager.allocate_event_id("run-123"))
+            await fallback_started.wait()
+            second = asyncio.create_task(manager.allocate_event_id("run-123"))
+            await asyncio.sleep(0)
+            try:
+                allocate.assert_awaited_once_with("run-123", 1)
+            finally:
+                permit_fallback.set()
+                ids = await asyncio.gather(first, second)
+
+        assert [extract_event_sequence(event_id) for event_id in ids] == [11, 12]
+
     @pytest.mark.parametrize("clock_lead_seconds", [0, 30])
     @pytest.mark.asyncio
     async def test_sequence_passes_a_fallback_id_the_replay_buffer_cannot_show(self, clock_lead_seconds: int) -> None:

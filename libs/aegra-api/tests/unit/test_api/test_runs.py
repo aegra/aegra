@@ -443,7 +443,7 @@ class TestRunsEndpoints:
             webhook_job=None,
         )
         mock_cancel.assert_awaited_once_with(run_orm.run_id, emit_end_event=False)
-        mock_signal.assert_awaited_once_with(run_orm.run_id)
+        mock_signal.assert_awaited_once_with(run_orm.run_id, user_id=run_orm.user_id)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("action", ["cancel", "interrupt"])
@@ -503,7 +503,7 @@ class TestRunsEndpoints:
 
         mock_interrupt.assert_awaited_once_with(run_orm.run_id, emit_end_event=False)
         mock_cancel.assert_not_awaited()
-        mock_signal.assert_awaited_once_with(run_orm.run_id)
+        mock_signal.assert_awaited_once_with(run_orm.run_id, user_id=run_orm.user_id)
 
     @pytest.mark.asyncio
     async def test_reconciled_interruption_survives_terminal_signal_outage(
@@ -536,7 +536,7 @@ class TestRunsEndpoints:
             await _request_run_interruption(mock_session, run_orm, "cancel")
 
         mock_cancel.assert_awaited_once_with(run_orm.run_id, emit_end_event=False)
-        mock_signal.assert_awaited_once_with(run_orm.run_id)
+        mock_signal.assert_awaited_once_with(run_orm.run_id, user_id=run_orm.user_id)
 
     @pytest.mark.asyncio
     async def test_update_run_not_found(self, mock_user: User, mock_session: AsyncMock) -> None:

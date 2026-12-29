@@ -18,18 +18,21 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from itertools import islice
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import redis.asyncio as aioredis
 import structlog
 from redis.asyncio.client import PubSub
 from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy.exc import SQLAlchemyError
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.redis_manager import REDIS_ERRORS, redis_manager
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS, BaseBrokerManager, BaseRunBroker
+from aegra_api.services.run_event_sequence import read_event_sequence, reserve_event_sequence
 from aegra_api.settings import settings
 from aegra_api.utils import extract_event_sequence, generate_event_id
 
@@ -557,6 +560,8 @@ class RedisBrokerManager(BaseBrokerManager):
         self._brokers: dict[str, RedisRunBroker] = {}
         # Highest sequence handed out per run, to keep ids increasing when the counter falls back.
         self._last_sequences: dict[str, int] = {}
+        self._sequence_users: dict[str, str] = {}
+        self._sequence_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._channel_prefix = settings.redis.REDIS_CHANNEL_PREFIX
         self._cache_prefix = f"{self._channel_prefix}cache:"
         self._counter_prefix = f"{self._channel_prefix}counter:"
@@ -585,6 +590,7 @@ class RedisBrokerManager(BaseBrokerManager):
 
     def cleanup_broker(self, run_id: str) -> None:
         self._last_sequences.pop(run_id, None)
+        self._sequence_users.pop(run_id, None)
         broker = self._brokers.pop(run_id, None)
         if broker:
             broker.mark_finished()
@@ -592,6 +598,7 @@ class RedisBrokerManager(BaseBrokerManager):
 
     def remove_broker(self, run_id: str) -> None:
         self._last_sequences.pop(run_id, None)
+        self._sequence_users.pop(run_id, None)
         broker = self._brokers.pop(run_id, None)
         if broker:
             broker.mark_finished()
@@ -655,23 +662,48 @@ class RedisBrokerManager(BaseBrokerManager):
             logger.warning(f"Failed to read event counter for run {run_id}: {e}")
         return 0
 
-    async def allocate_event_id(self, run_id: str) -> str:
-        """Atomically allocate the next event sequence number and return the event_id.
+    def _sequence_lock(self, run_id: str) -> asyncio.Lock:
+        lock = self._sequence_locks.get(run_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._sequence_locks[run_id] = lock
+        return lock
 
-        Uses Redis INCR which is atomic — two concurrent callers will always
-        get different sequence numbers. This prevents the race condition where
-        get_event_sequence + 1 could return the same value to two callers.
-        """
-        last = await self._last_sequence(run_id)
-        try:
-            seq = await self._next_sequence(run_id, last)
-        except _BROKER_ERRORS as e:
-            logger.warning(f"Failed to allocate event_id for run {run_id}: {e}")
-            # Fallback: use timestamp-based ID (unique but not sequential)
-            last = max(last, self._last_sequences.get(run_id, 0))
-            seq = max(int(time.time() * 1000), last + 1)
-        self._last_sequences[run_id] = max(seq, self._last_sequences.get(run_id, 0))
-        return generate_event_id(run_id, seq)
+    async def start_run_sequence(self, run_id: str, user_id: str) -> None:
+        if not isinstance(redis_manager.get_client(), RedisCluster):
+            return
+        async with self._sequence_lock(run_id):
+            # An interrupted run can be claimed again by this same process.
+            self._last_sequences.pop(run_id, None)
+            self._sequence_users[run_id] = user_id
+
+    async def allocate_event_id(self, run_id: str, *, user_id: str | None = None) -> str:
+        """Serialize Redis allocation and fallback for a run in this process."""
+        async with self._sequence_lock(run_id):
+            durable: str | None = None
+            if isinstance(redis_manager.get_client(), RedisCluster):
+                if user_id is not None:
+                    self._sequence_users[run_id] = user_id
+                durable = self._sequence_users.get(run_id)
+            last = await self._last_sequence(run_id, durable)
+            try:
+                seq = await self._next_sequence(run_id, last)
+            except _BROKER_ERRORS as exc:
+                logger.warning("Failed to allocate event ID in Redis", run_id=run_id, error=str(exc))
+                seq = await self._fallback_sequence(run_id, last, durable)
+            self._last_sequences[run_id] = seq
+            return generate_event_id(run_id, seq)
+
+    async def _fallback_sequence(self, run_id: str, last: int, owner: str | None) -> int:
+        candidate = max(int(time.time() * 1000), last + 1)
+        if owner is not None:
+            try:
+                durable = await reserve_event_sequence(run_id, owner, candidate)
+                if durable is not None:
+                    return durable
+            except (SQLAlchemyError, OSError) as exc:
+                logger.warning("Could not persist fallback event ID", run_id=run_id, error=str(exc))
+        return candidate
 
     async def _next_sequence(self, run_id: str, last: int) -> int:
         """INCR the shared counter. After a fallback id, or a failover that lost increments, lift it past
@@ -686,24 +718,30 @@ class RedisBrokerManager(BaseBrokerManager):
                 )
             )
         seq = int(await client.incr(counter_key))
-        # Read again: a concurrent call may have handed out a fallback id in between.
+        # A Redis call can yield while another local path raises the known floor.
         last = max(last, self._last_sequences.get(run_id, 0))
         if seq <= last:
             seq = int(await client.incrby(counter_key, last + 1 - seq))
         await client.expire(counter_key, _REPLAY_TTL_SECONDS)
         return seq
 
-    async def _last_sequence(self, run_id: str) -> int:
+    async def _last_sequence(self, run_id: str, owner: str | None) -> int:
         """The id that the next one must pass."""
         known = self._last_sequences.get(run_id)
         if known is not None:
             return known
+        durable = 0
+        if owner is not None:
+            try:
+                durable = await read_event_sequence(run_id, owner)
+            except (SQLAlchemyError, OSError) as exc:
+                logger.warning("Could not read durable event ID", run_id=run_id, error=str(exc))
         try:
-            return await self._last_replayed_sequence(run_id)
-        except _BROKER_ERRORS as e:
-            # Unknown, not zero: it may be a fallback id from a worker whose clock is ahead of this one.
-            logger.warning(f"Failed to read the last event of run {run_id}: {e}")
-            return int((time.time() + _CLOCK_SKEW_SECONDS) * 1000)
+            return max(durable, await self._last_replayed_sequence(run_id))
+        except _BROKER_ERRORS as exc:
+            logger.warning("Could not read the last replay event", run_id=run_id, error=str(exc))
+            # Redis can still hold healthy allocations above the durable fallback watermark.
+            return max(durable, int((time.time() + _CLOCK_SKEW_SECONDS) * 1000))
 
     async def _last_replayed_sequence(self, run_id: str) -> int:
         """Sequence of the newest buffered event. A run taken over from another worker may end on a

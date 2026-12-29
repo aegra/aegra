@@ -1,0 +1,223 @@
+"""Failover behavior of the Redis Cluster clients and broker, against real redis-py over real sockets."""
+
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
+
+import pytest
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
+from aegra_api.core import redis_manager as redis_manager_module
+from aegra_api.core.redis_manager import REDIS_ERRORS, RedisManager
+from aegra_api.services import redis_broker
+from aegra_api.services.redis_broker import RedisBrokerManager
+from aegra_api.utils import extract_event_sequence
+from tests.fixtures.fake_redis_cluster import HOST, FakeNode, FakeRedisCluster
+
+_SOCKET_TIMEOUT = 0.2
+# Far above what a bounded client needs, far below the "forever" these tests guard against.
+_DEADLINE = 15
+
+ConnectManager = Callable[[list[FakeNode]], Awaitable[RedisManager]]
+
+
+@pytest.fixture
+async def cluster() -> AsyncIterator[FakeRedisCluster]:
+    fake = FakeRedisCluster()
+    fake.layout = [await fake.add_node(), await fake.add_node()]
+    yield fake
+    await fake.aclose()
+
+
+@pytest.fixture
+async def connect(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ConnectManager]:
+    """Initialize a RedisManager seeded with the given nodes and make the broker use it."""
+    managers: list[RedisManager] = []
+    settings = redis_manager_module.settings
+    monkeypatch.setattr(settings.redis, "REDIS_CLUSTER_SOCKET_TIMEOUT", _SOCKET_TIMEOUT)
+    monkeypatch.setattr(settings.worker, "BLOCKING_SOCKET_TIMEOUT_SECONDS", _SOCKET_TIMEOUT)
+    monkeypatch.setattr(redis_broker, "_backoff_delay", lambda _attempt: 0.01)
+
+    async def _connect(seeds: list[FakeNode]) -> RedisManager:
+        hosts = ",".join(f"{HOST}:{node.port}" for node in seeds)
+        monkeypatch.setattr(settings.redis, "REDIS_URL", f"redis+cluster://{hosts}")
+        manager = RedisManager()
+        await manager.initialize()
+        managers.append(manager)
+        monkeypatch.setattr(redis_broker, "redis_manager", manager)
+        return manager
+
+    yield _connect
+    for manager in managers:
+        await manager.close()
+
+
+def _run_id_on_shards(cluster: FakeRedisCluster, *, down: list[str], up: str) -> tuple[str, FakeNode]:
+    """A run whose keys under the ``down`` prefixes share a shard the ``up`` key is not on."""
+    for index in range(1000):
+        run_id = f"run-{index}"
+        owners = [cluster.owner_of_key(f"{prefix}{run_id}") for prefix in down]
+        if len(set(map(id, owners))) == 1 and cluster.owner_of_key(f"{up}{run_id}") is not owners[0]:
+            return run_id, owners[0]
+    raise AssertionError("no run id has the requested shard layout")
+
+
+async def _collect(manager: RedisBrokerManager, run_id: str, received: list[tuple[str, Any]]) -> None:
+    async for event in manager.get_or_create_broker(run_id).aiter():
+        received.append(event)
+
+
+async def _wait_for_subscriber(cluster: FakeRedisCluster, channel: str) -> None:
+    async with asyncio.timeout(_DEADLINE):
+        while not cluster.subscribers[channel]:
+            await asyncio.sleep(0.01)
+
+
+async def _emit(manager: RedisBrokerManager, run_id: str, payload: tuple[str, Any]) -> None:
+    event_id = await manager.allocate_event_id(run_id)
+    await manager.get_or_create_broker(run_id).put(event_id, payload)
+
+
+async def test_command_reaches_promoted_node_when_the_old_one_stops_answering(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    client = (await connect(cluster.layout)).get_client()
+    # Opens the connection, so the freeze hits the command rather than the handshake.
+    await client.rpush("queue", "run-1")
+    dead, survivor = cluster.owner_of_key("queue"), await cluster.add_node()
+    dead.frozen = True
+    cluster.layout[cluster.layout.index(dead)] = survivor
+
+    async with asyncio.timeout(_DEADLINE):
+        await client.rpush("queue", "run-2")
+
+    assert dead.calls["RPUSH"] >= 2, "the frozen node was never asked, so no timeout was exercised"
+    assert cluster.lists["queue"] == ["run-1", "run-2"]
+
+
+async def test_command_fails_within_a_bound_when_no_node_answers(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    client = (await connect(cluster.layout)).get_client()
+    for node in cluster.layout:
+        node.frozen = True
+
+    async with asyncio.timeout(_DEADLINE):
+        with pytest.raises(REDIS_ERRORS):
+            await client.rpush("queue", "run-1")
+
+
+async def test_clients_recover_through_the_seed_after_every_node_is_replaced(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    service = await cluster.add_node()
+    manager = await connect([service])
+    for client in (manager.get_client(), manager.get_blocking_client()):
+        await client.rpush("queue", "before")
+    retired = cluster.layout
+    cluster.layout = [await cluster.add_node(), await cluster.add_node()]
+    for node in retired:
+        await node.stop()
+
+    for client in (manager.get_client(), manager.get_blocking_client()):
+        # The blocking client never retries, so its first command only triggers the refresh.
+        for _ in range(3):
+            try:
+                await client.rpush("queue", "after")
+                break
+            except REDIS_ERRORS:
+                continue
+        else:
+            pytest.fail("the client never found the new nodes")
+
+    assert cluster.lists["queue"].count("after") == 2
+
+
+async def test_timed_out_blpop_is_sent_once(cluster: FakeRedisCluster, connect: ConnectManager) -> None:
+    client = (await connect(cluster.layout)).get_blocking_client()
+    # Opens the connection, so the freeze hits the BLPOP rather than the handshake.
+    assert await client.blpop("queue", timeout=1) is None
+    for node in cluster.layout:
+        node.frozen = True
+        node.calls.clear()
+
+    async with asyncio.timeout(_DEADLINE):
+        with pytest.raises(RedisTimeoutError):
+            await client.blpop("queue", timeout=1)
+
+    assert sum(node.calls["BLPOP"] for node in cluster.layout) == 1
+
+
+async def test_ask_to_a_node_without_slots_is_followed(cluster: FakeRedisCluster, connect: ConnectManager) -> None:
+    manager = await connect(cluster.layout)
+    cluster.migrating_to = await cluster.add_node()
+
+    await manager.get_client().rpush("queue", "run-1")
+    popped = await manager.get_blocking_client().blpop("queue", timeout=1)
+
+    assert popped is not None
+    assert list(popped) == ["queue", "run-1"]
+    assert cluster.migrating_to.calls["RPUSH"] == 1
+    assert cluster.migrating_to.calls["BLPOP"] == 1
+
+
+async def test_subscriber_leaves_a_dead_default_node(cluster: FakeRedisCluster, connect: ConnectManager) -> None:
+    client = (await connect(cluster.layout)).get_client()
+    dead = cluster.layout[0]
+    client.set_default_node(client.get_node(host=HOST, port=dead.port))
+    await dead.stop()
+    consumer = RedisBrokerManager()
+    channel = f"{consumer._channel_prefix}run-1"
+    received: list[tuple[str, Any]] = []
+
+    task = asyncio.create_task(_collect(consumer, "run-1", received))
+    await _wait_for_subscriber(cluster, channel)
+    cluster.publish(channel, '{"event_id": "run-1_event_1", "payload": ["end", {"status": "success"}]}')
+    await asyncio.wait_for(task, _DEADLINE)
+
+    assert received == [("run-1_event_1", ("end", {"status": "success"}))]
+
+
+async def test_live_events_keep_flowing_and_increasing_while_the_counter_shard_is_down(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    producer, consumer = RedisBrokerManager(), RedisBrokerManager()
+    run_id, counter_node = _run_id_on_shards(
+        cluster, down=[producer._counter_prefix, producer._channel_prefix], up=producer._cache_prefix
+    )
+    received: list[tuple[str, Any]] = []
+    task = asyncio.create_task(_collect(consumer, run_id, received))
+    await _wait_for_subscriber(cluster, f"{consumer._channel_prefix}{run_id}")
+
+    await _emit(producer, run_id, ("values", {"step": "before"}))
+    await counter_node.stop()
+    await _wait_for_subscriber(cluster, f"{consumer._channel_prefix}{run_id}")
+    await _emit(producer, run_id, ("values", {"step": "outage"}))
+    await counter_node.start()
+    await _emit(producer, run_id, ("values", {"step": "after"}))
+    await _emit(producer, run_id, ("end", {"status": "success"}))
+    await asyncio.wait_for(task, _DEADLINE)
+
+    assert [payload[1].get("step") for _, payload in received] == ["before", "outage", "after", None]
+    sequences = [extract_event_sequence(event_id) for event_id, _ in received]
+    assert sequences == sorted(set(sequences)), "a consumer drops events whose sequence goes backwards"
+
+
+async def test_live_event_is_published_while_the_replay_shard_is_down(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    producer, consumer = RedisBrokerManager(), RedisBrokerManager()
+    run_id, replay_node = _run_id_on_shards(
+        cluster, down=[producer._cache_prefix, producer._channel_prefix], up=producer._counter_prefix
+    )
+    await replay_node.stop()
+    received: list[tuple[str, Any]] = []
+    task = asyncio.create_task(_collect(consumer, run_id, received))
+    await _wait_for_subscriber(cluster, f"{consumer._channel_prefix}{run_id}")
+
+    await _emit(producer, run_id, ("end", {"status": "success"}))
+    await asyncio.wait_for(task, _DEADLINE)
+
+    assert [payload for _, payload in received] == [("end", {"status": "success"})]

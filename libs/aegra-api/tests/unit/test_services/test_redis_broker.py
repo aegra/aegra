@@ -5,17 +5,24 @@ import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.asyncio.client import PubSub
 from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisClusterException
 
+from aegra_api.services import redis_broker as redis_broker_module
 from aegra_api.services.redis_broker import (
     _PUT_MAX_ATTEMPTS,
     RedisBrokerManager,
     RedisRunBroker,
+    _cluster_pubsub_pool,
     _deserialize_payload,
+    _publish,
     _serialize_payload,
+    _subscribed,
 )
+from aegra_api.settings import settings
+from aegra_api.utils import extract_event_sequence
 
 
 class TestSerializationHelpers:
@@ -735,6 +742,39 @@ class TestRedisBrokerManager:
             assert cancellations == {"run-123"}
 
     @pytest.mark.asyncio
+    async def test_allocated_sequence_stays_above_a_fallback_id(self) -> None:
+        """Once the counter is back it is lifted past the timestamp id, for every instance."""
+        manager = self._make_manager()
+        counter = {"value": 4}
+
+        async def _incrby(_key: str, amount: int = 1) -> int:
+            counter["value"] += amount
+            return counter["value"]
+
+        client = MagicMock(expire=AsyncMock(), incr=AsyncMock(side_effect=_incrby), incrby=_incrby)
+
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = client
+            before = extract_event_sequence(await manager.allocate_event_id("run-123"))
+            client.incr.side_effect = RedisConnectionError("counter shard down")
+            outage = [extract_event_sequence(await manager.allocate_event_id("run-123")) for _ in range(3)]
+            client.incr.side_effect = _incrby
+            after = extract_event_sequence(await manager.allocate_event_id("run-123"))
+
+        assert before == 5
+        assert [before, *outage, after] == sorted({before, *outage, after})
+        assert counter["value"] == after
+
+    def test_cleanup_forgets_the_last_sequence(self) -> None:
+        manager = self._make_manager()
+        manager._last_sequences.update({"run-1": 7, "run-2": 7})
+
+        manager.cleanup_broker("run-1")
+        manager.remove_broker("run-2")
+
+        assert manager._last_sequences == {}
+
+    @pytest.mark.asyncio
     async def test_execute_cancel_can_leave_terminal_signaling_to_api(self) -> None:
         manager = self._make_manager()
         mock_task = MagicMock()
@@ -800,12 +840,25 @@ class TestRedisClusterBroker:
 
         cluster_client.pipeline.assert_called_once_with(transaction=False)
         mock_pipe.rpush.assert_called_once()
-        mock_pipe.incr.assert_called_once_with("aegra:run:counter:run-cluster")
+        # The counter can live on another shard, whose outage must not fail this write.
+        mock_pipe.incr.assert_not_called()
         mock_pipe.execute.assert_awaited_once()
         cluster_client.execute_command.assert_awaited_once()
         args = cluster_client.execute_command.call_args.args
         assert args[0] == "PUBLISH"
         assert args[1] == "aegra:run:run-cluster"
+
+    @pytest.mark.asyncio
+    async def test_publish_moves_to_another_node_when_the_channel_shard_is_down(self) -> None:
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.execute_command = AsyncMock(side_effect=[RedisConnectionError("shard down"), 1])
+
+        await _publish(cluster_client, "aegra:run:run-1", "message")
+
+        first, second = cluster_client.execute_command.await_args_list
+        assert first.args == second.args == ("PUBLISH", "aegra:run:run-1", "message")
+        assert "target_nodes" not in first.kwargs
+        assert second.kwargs == {"target_nodes": RedisCluster.RANDOM}
 
     @pytest.mark.asyncio
     async def test_request_cancel_falls_back_to_execute_command_on_cluster(self) -> None:
@@ -845,13 +898,45 @@ class TestRedisClusterBroker:
             await broker.put("evt-end", ("end", {"status": "error"}))
 
         assert mock_pipe.execute.await_count == _PUT_MAX_ATTEMPTS
+        # Any live node relays the channel, so a lost replay write does not cost the live event.
+        cluster_client.execute_command.assert_awaited_once()
         assert broker.is_finished() is True
 
-    @pytest.mark.asyncio
-    async def test_subscribed_cluster_fallback_closes_owned_pool(self) -> None:
-        """On redis<8.0 RedisCluster without .pubsub(), _subscribed() tears down its owned pool."""
-        from aegra_api.services.redis_broker import _subscribed
+    def test_cluster_pubsub_pool_ignores_the_default_node(self) -> None:
+        """redis-py keeps a dead default node until a command fails on it; a subscriber must not."""
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.get_default_node.return_value = ClusterNode("127.0.0.1", 6379)
+        cluster_client.get_random_node.return_value = ClusterNode("127.0.0.1", 6380)
 
+        pool = _cluster_pubsub_pool(cluster_client)
+
+        assert pool.connection_kwargs["port"] == 6380
+
+    def test_cluster_pubsub_pool_reports_an_empty_topology_as_a_connection_error(self) -> None:
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.get_nodes.return_value = []
+
+        with pytest.raises(RedisConnectionError, match="No cluster nodes"):
+            _cluster_pubsub_pool(cluster_client)
+
+    @pytest.mark.asyncio
+    async def test_cluster_subscriptions_are_capped_and_free_their_slot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(settings.redis, "REDIS_MAX_CONNECTIONS", 1)
+        cluster_client = MagicMock(spec=RedisCluster)
+        cluster_client.get_random_node.return_value = ClusterNode("127.0.0.1", 6379)
+        monkeypatch.setattr(redis_broker_module, "redis_manager", MagicMock(get_client=lambda: cluster_client))
+        monkeypatch.setattr(PubSub, "subscribe", AsyncMock())
+
+        async with _subscribed("first"):
+            with pytest.raises(RedisConnectionError, match="Too many pub/sub connections"):
+                async with _subscribed("second"):
+                    pytest.fail("subscribed past REDIS_MAX_CONNECTIONS")
+
+        async with _subscribed("third"):
+            pass
+
+    @pytest.mark.asyncio
+    async def test_subscribed_on_cluster_closes_owned_pool(self) -> None:
         mock_pubsub = MagicMock()
         mock_pubsub.subscribe = AsyncMock()
         mock_pubsub.aclose = AsyncMock()
@@ -862,8 +947,6 @@ class TestRedisClusterBroker:
         mock_pool.disconnect = AsyncMock()
 
         cluster_client = MagicMock(spec=RedisCluster)
-        del cluster_client.pubsub
-        cluster_client.get_default_node.return_value = ClusterNode("127.0.0.1", 6379)
 
         with (
             patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,

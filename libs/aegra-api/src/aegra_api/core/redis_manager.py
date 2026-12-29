@@ -3,6 +3,7 @@
 from typing import Any
 from urllib.parse import urlparse
 
+import redis
 import redis.asyncio as aioredis
 import structlog
 from redis import RedisError
@@ -10,6 +11,7 @@ from redis.asyncio.cluster import ClusterNode, RedisCluster
 from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import Sentinel
 from redis.backoff import ExponentialBackoff, NoBackoff
+from redis.cluster import PRIMARY
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import RedisClusterException
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -21,6 +23,42 @@ logger = structlog.get_logger(__name__)
 # RedisClusterException inherits from Exception rather than RedisError in redis-py,
 # so transport/cluster error handlers across the codebase catch both.
 REDIS_ERRORS: tuple[type[Exception], ...] = (RedisError, RedisClusterException)
+
+# Older releases reissue BLPOP on their own (5.x), or drop a failed seed for good (before 7.2).
+_MIN_CLUSTER_REDIS_PY: tuple[int, int] = (7, 2)
+
+
+def _require_cluster_capable_redis_py() -> None:
+    major, minor = redis.__version__.split(".")[:2]
+    if (int(major), int(minor)) < _MIN_CLUSTER_REDIS_PY:
+        required = ".".join(str(part) for part in _MIN_CLUSTER_REDIS_PY)
+        raise RuntimeError(f"Redis Cluster mode needs redis-py {required} or newer, found {redis.__version__}")
+
+
+class AskSafeRedisCluster(RedisCluster):
+    """Follows ASK to a node that owns no slots yet, such as one just added by a scale-out.
+
+    CLUSTER SLOTS omits such a node, so redis-py finds no entry for it and raises AttributeError.
+    """
+
+    def get_node(
+        self,
+        host: str | None = None,
+        port: int | None = None,
+        node_name: str | None = None,
+    ) -> ClusterNode | None:
+        node = super().get_node(host, port, node_name)
+        if node is not None:
+            return node
+        if node_name:
+            host, _, port_str = node_name.rpartition(":")
+            port = int(port_str)
+        if not host or not port:
+            return None
+        # Registered like redis-py's own MOVED handling, so the next topology refresh owns its cleanup.
+        node = ClusterNode(host, port, PRIMARY, **self.nodes_manager.connection_kwargs)
+        self.nodes_manager.set_nodes(self.nodes_manager.nodes_cache, {node.name: node})
+        return node
 
 
 class RedisManager:
@@ -133,19 +171,27 @@ class RedisManager:
 
     def _connect_cluster(self, config: ClusterConfig) -> None:
         """Build RedisCluster clients for shared and blocking paths from seed endpoints."""
-        auth_tls: dict[str, Any] = {}
+        _require_cluster_capable_redis_py()
+
+        # Fixed seeds: by default redis-py swaps them for the discovered node IPs, which leaves no way
+        # back once every pod has been replaced.
+        common_kwargs: dict[str, Any] = {
+            "dynamic_startup_nodes": False,
+            "socket_connect_timeout": settings.redis.REDIS_CLUSTER_SOCKET_TIMEOUT,
+        }
         if config.username is not None:
-            auth_tls["username"] = config.username
+            common_kwargs["username"] = config.username
         if config.password is not None:
-            auth_tls["password"] = config.password
+            common_kwargs["password"] = config.password
         if config.ssl:
-            auth_tls["ssl"] = True
-            auth_tls.update(config.ssl_options)
+            common_kwargs["ssl"] = True
+            common_kwargs.update(config.ssl_options)
 
         shared_kwargs = self._connection_kwargs()
         shared_kwargs["max_connections"] = settings.redis.REDIS_MAX_CONNECTIONS
-        shared_kwargs.update(auth_tls)
-        self._client = RedisCluster(
+        shared_kwargs["socket_timeout"] = settings.redis.REDIS_CLUSTER_SOCKET_TIMEOUT
+        shared_kwargs.update(common_kwargs)
+        self._client = AskSafeRedisCluster(
             startup_nodes=[ClusterNode(host, port) for host, port in config.hosts],
             **shared_kwargs,
         )
@@ -160,8 +206,8 @@ class RedisManager:
             "retry": Retry(NoBackoff(), 0),
             "retry_on_error": [],
         }
-        blocking_kwargs.update(auth_tls)
-        self._blocking_client = RedisCluster(
+        blocking_kwargs.update(common_kwargs)
+        self._blocking_client = AskSafeRedisCluster(
             startup_nodes=[ClusterNode(host, port) for host, port in config.hosts],
             **blocking_kwargs,
         )

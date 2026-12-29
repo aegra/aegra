@@ -637,6 +637,7 @@ class TestRedisClusterManager:
         self._use_cluster_url(monkeypatch, "redis+cluster://u:pw@a.example:6379,b.example:6380/0")
         monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_HEALTH_CHECK_INTERVAL", 45)
         monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_RETRY_ATTEMPTS", 5)
+        monkeypatch.setattr(redis_manager_module.settings.redis, "REDIS_CLUSTER_SOCKET_TIMEOUT", 2.5)
         manager = RedisManager()
         config = redis_manager_module.settings.redis.cluster
         assert config is not None
@@ -658,16 +659,45 @@ class TestRedisClusterManager:
         assert shared_kw["password"] == "pw"
         assert shared_kw["decode_responses"] is True
         assert shared_kw["health_check_interval"] == 45
+        assert shared_kw["socket_timeout"] == 2.5
+        assert shared_kw["socket_connect_timeout"] == 2.5
         assert isinstance(client.retry, Retry)
         assert client.retry.get_retries() == 5
 
         blocking_kw = blocking.nodes_manager.connection_kwargs
+        assert blocking_kw["socket_connect_timeout"] == 2.5
         assert blocking_kw["socket_timeout"] == settings.worker.BLOCKING_SOCKET_TIMEOUT_SECONDS
         assert isinstance(blocking.retry, Retry)
         assert blocking.retry.get_retries() == 0
 
         manager._client = None
         manager._blocking_client = None
+
+    @pytest.mark.parametrize("version", ["5.0.1", "6.4.0", "7.1.1"])
+    def test_redis_py_without_safe_cluster_failover_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, version: str
+    ) -> None:
+        self._use_cluster_url(monkeypatch, "redis+cluster://a.example:6379")
+        monkeypatch.setattr(redis_manager_module.redis, "__version__", version)
+        config = redis_manager_module.settings.redis.cluster
+        assert config is not None
+
+        with pytest.raises(RuntimeError, match=rf"needs redis-py 7\.2 or newer, found {version}"):
+            RedisManager()._connect_cluster(config)
+
+    @pytest.mark.parametrize("version", ["7.2.0", "8.2.1b2", "10.0.0"])
+    def test_supported_redis_py_versions_are_accepted(self, monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+        monkeypatch.setattr(redis_manager_module.redis, "__version__", version)
+
+        redis_manager_module._require_cluster_capable_redis_py()
+
+    def test_old_redis_py_still_connects_outside_cluster_mode(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(redis_manager_module.redis, "__version__", "5.0.1")
+        manager = RedisManager()
+
+        manager._connect_direct()
+
+        assert manager.get_client() is not None
 
     def test_real_cluster_tls_options_reach_nodes_manager(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """rediss+cluster:// configures SSLConnection and forwards ssl_* kwargs."""
@@ -728,7 +758,7 @@ class TestRedisClusterManager:
         monkeypatch.setattr(redis_manager_module, "logger", mock_logger)
 
         with patch(
-            "aegra_api.core.redis_manager.RedisCluster",
+            "aegra_api.core.redis_manager.AskSafeRedisCluster",
             side_effect=[shared_mock, blocking_mock],
         ) as mock_cluster_cls:
             await manager.initialize()

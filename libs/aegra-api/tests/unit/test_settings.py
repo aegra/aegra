@@ -580,6 +580,16 @@ class TestRedisSettingsValidation:
         assert redis.REDIS_HEALTH_CHECK_INTERVAL == 0
         assert redis.REDIS_RETRY_ATTEMPTS == 0
 
+    def test_cluster_socket_timeout_defaults_to_a_bound(self) -> None:
+        assert RedisSettings(_env_file=None).REDIS_CLUSTER_SOCKET_TIMEOUT == 5.0
+
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_cluster_socket_timeout_must_be_positive(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+        monkeypatch.setenv("REDIS_CLUSTER_SOCKET_TIMEOUT", value)
+
+        with pytest.raises(ValidationError, match="REDIS_CLUSTER_SOCKET_TIMEOUT"):
+            RedisSettings(_env_file=None)
+
     def test_sentinel_socket_timeout_defaults_to_a_bound(self) -> None:
         assert RedisSettings(_env_file=None).REDIS_SENTINEL_SOCKET_TIMEOUT == 5.0
 

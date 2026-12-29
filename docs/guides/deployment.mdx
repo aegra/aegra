@@ -174,7 +174,7 @@ For Redis Cluster or Valkey Cluster deployments (for example, `valkey-io/valkey-
   value: redis+cluster://valkey-agent:6379/0
 ```
 
-See [Cluster](/reference/environment-variables#cluster) for seed host, database, and TLS options.
+Point it at a stable name such as the Service, not at pod IPs: the seeds are how Aegra finds the cluster again after its pods are replaced. See [Cluster](/reference/environment-variables#cluster) for seed host, failover, and TLS options.
 
 Set `terminationGracePeriodSeconds` a few seconds above `WORKER_DRAIN_TIMEOUT` (default 30). On SIGTERM the pod waits that long for in-flight runs to finish, then hands the rest back to the queue for other pods to resume from the last checkpoint. A pod killed mid-hand-off still recovers: before the database reset, the lease reaper reclaims the runs after lease expiry; after the reset but before the queue push, the stuck-pending scan re-enqueues them after `STUCK_PENDING_THRESHOLD_SECONDS`. See the [worker architecture guide](/guides/worker-architecture#graceful-shutdown).
 

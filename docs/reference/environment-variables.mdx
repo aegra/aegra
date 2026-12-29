@@ -208,6 +208,18 @@ redis+cluster://[username:password@]host[:port][,host[:port]...][/0]
 
 Cluster mode is opt-in and leaves `redis://`, `rediss://`, and `redis+sentinel://` unchanged. Malformed cluster URLs (including non-zero database indexes) are rejected at startup.
 
+Cluster mode needs redis-py 7.2 or newer, and the server refuses to start with an older one. The other connection modes keep supporting redis-py from 5.0.
+
+#### Cluster failover
+
+`REDIS_CLUSTER_SOCKET_TIMEOUT` (default `5` seconds) bounds the connect and the read of each command on a cluster node. When a node stops answering, the command fails after that long and its retry refreshes the topology and reaches the promoted replica. The worker's blocking `BLPOP` keeps its own `BLOCKING_SOCKET_TIMEOUT_SECONDS`. The timeout applies per attempt, and `REDIS_RETRY_ATTEMPTS` applies on top.
+
+The seed endpoints in `REDIS_URL` are kept for the life of the process and asked again on every topology refresh. Use a stable DNS name, such as a Kubernetes Service, and Aegra finds the cluster again even after every pod has come back with a new IP.
+
+While a shard is down, live SSE events are published through another node. Events written during the outage can be missing from the replay buffer of runs stored on that shard, so a client that reconnects may not see them again.
+
+`REDIS_MAX_CONNECTIONS` limits the command connections to each node. SSE subscribers and the cancel listener open their own connections, spread across the nodes, and the same number limits their total per Aegra instance.
+
 #### Cluster TLS
 
 Use the `rediss+cluster://` scheme with the `ssl_*` options supported by `redis.asyncio.cluster.RedisCluster`:

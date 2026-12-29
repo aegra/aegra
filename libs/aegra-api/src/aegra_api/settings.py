@@ -618,6 +618,9 @@ class RedisSettings(EnvBase):
     # Connect and read timeout (seconds) for sentinel queries and master commands in sentinel mode,
     # so an unresponsive node fails fast and the next attempt rediscovers the master.
     REDIS_SENTINEL_SOCKET_TIMEOUT: float = Field(default=5.0, gt=0)
+    # Same bound in cluster mode: a node that stops answering fails fast, and the retry refreshes the
+    # topology and reaches the promoted replica.
+    REDIS_CLUSTER_SOCKET_TIMEOUT: float = Field(default=5.0, gt=0)
 
     @property
     def sentinel(self) -> SentinelConfig | None:

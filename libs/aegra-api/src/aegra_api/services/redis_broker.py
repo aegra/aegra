@@ -80,19 +80,31 @@ _BROKER_ERRORS = REDIS_ERRORS
 
 
 async def _publish(client: aioredis.Redis | RedisCluster, channel: str, message: str) -> None:
-    """Publish a message on both standalone/Sentinel clients and RedisCluster (redis 5.x-8.x)."""
-    publish_fn = getattr(client, "publish", None)
-    if callable(publish_fn):
-        await publish_fn(channel, message)
-    else:
+    """Publish on standalone/Sentinel clients and on RedisCluster, which has no publish() before redis-py 8."""
+    if not isinstance(client, RedisCluster):
+        await client.publish(channel, message)
+        return
+    try:
+        # Routed by the channel's slot: one node per channel keeps a run's events in order.
         await client.execute_command("PUBLISH", channel, message)
+    except _BROKER_ERRORS as e:
+        logger.warning(f"Publish to {channel} failed on its own shard, trying another node: {e}")
+        await client.execute_command("PUBLISH", channel, message, target_nodes=RedisCluster.RANDOM)
+
+
+# Open cluster subscriptions. They live outside the client's pools, so the cap is enforced here.
+_cluster_pubsub_pools: set[aioredis.ConnectionPool] = set()
 
 
 def _cluster_pubsub_pool(client: RedisCluster) -> aioredis.ConnectionPool:
-    """Build a single-connection pool against a live cluster node for redis<8.0 RedisCluster."""
-    node = client.get_default_node() or client.get_random_node()
-    if node is None:
+    """Build a single-connection pool against a random node: any node relays every channel, and a new
+    pick per attempt spreads subscribers and moves a reconnect off a dead node.
+    """
+    if len(_cluster_pubsub_pools) >= settings.redis.REDIS_MAX_CONNECTIONS:
+        raise RedisConnectionError("Too many pub/sub connections")
+    if not client.get_nodes():
         raise RedisConnectionError("No cluster nodes available for pub/sub")
+    node = client.get_random_node()
     pool_kwargs = dict(node.connection_kwargs)
     pool_kwargs.pop("host", None)
     pool_kwargs.pop("port", None)
@@ -112,18 +124,19 @@ async def _subscribed(channel: str) -> AsyncIterator[PubSub]:
     """Subscribe to a channel, returning the pooled connection on every exit path."""
     client = redis_manager.get_client()
     owned_pool: aioredis.ConnectionPool | None = None
-    pubsub_fn = getattr(client, "pubsub", None)
-    if callable(pubsub_fn):
-        pubsub: Any = pubsub_fn()
-    elif isinstance(client, RedisCluster):
+    pubsub: PubSub
+    if isinstance(client, RedisCluster):
         owned_pool = _cluster_pubsub_pool(client)
+        _cluster_pubsub_pools.add(owned_pool)
         pubsub = aioredis.Redis(connection_pool=owned_pool).pubsub()
     else:
-        raise RuntimeError(f"Unsupported Redis client type for pub/sub: {type(client).__name__}")
+        pubsub = client.pubsub()
     try:
         await pubsub.subscribe(channel)
         yield pubsub
     finally:
+        if owned_pool is not None:
+            _cluster_pubsub_pools.discard(owned_pool)
         # aclose() waits for the socket to close before it releases, so a cancel there loses the
         # pool slot. Closing with nowait first leaves it nothing to wait for.
         conn = getattr(pubsub, "connection", None)
@@ -179,35 +192,41 @@ class RedisRunBroker(BaseRunBroker):
             # Cache and publish are retried independently so a publish failure
             # never re-runs the cache pipeline (which would double-write the
             # replay buffer and double-increment the sequence counter).
-            operation = "cache"
-            try:
-                if resumable:
-                    await self._write_with_retry(self._cache_event, message)
+            cached = not resumable or await self._try_write("cache", self._cache_event, message)
+            # A cluster node relays the channel even while the shard holding the replay list is down.
+            if cached or isinstance(redis_manager.get_client(), RedisCluster):
+                await self._try_write("publish", self._publish_event, message)
 
-                operation = "publish"
-                await self._write_with_retry(self._publish_event, message)
+            # Even if Redis fails, mark finished for end events so aiter() can exit
+            # rather than looping forever waiting for an end event that won't arrive.
+            if is_end:
+                self._finished = True
 
-                if is_end:
-                    self._finished = True
-            except _BROKER_ERRORS as e:
-                logger.error(
-                    f"Redis {operation} write failed for run {self.run_id} after {_PUT_MAX_ATTEMPTS} attempts: {e}"
-                )
-                # Even if Redis fails, mark finished for end events so aiter() can exit
-                # rather than looping forever waiting for an end event that won't arrive.
-                if is_end:
-                    self._finished = True
+    async def _try_write(self, operation: str, op: Callable[[str], Awaitable[None]], message: str) -> bool:
+        """Run a write with retries; log a final failure and report it as False."""
+        try:
+            await self._write_with_retry(op, message)
+        except _BROKER_ERRORS as e:
+            logger.error(
+                f"Redis {operation} write failed for run {self.run_id} after {_PUT_MAX_ATTEMPTS} attempts: {e}"
+            )
+            return False
+        return True
 
     async def _cache_event(self, message: str) -> None:
         """Append the event to the replay buffer and bump the sequence counter."""
         client = redis_manager.get_client()
         # Cluster mode rejects MULTI/EXEC across different slots (cache vs counter keys).
-        pipe = client.pipeline(transaction=False) if isinstance(client, RedisCluster) else client.pipeline()
+        is_cluster = isinstance(client, RedisCluster)
+        pipe = client.pipeline(transaction=False) if is_cluster else client.pipeline()
         pipe.rpush(self._cache_key, message)
         pipe.ltrim(self._cache_key, -_REPLAY_MAX_EVENTS, -1)
         pipe.expire(self._cache_key, _REPLAY_TTL_SECONDS)
-        pipe.incr(self._counter_key)
-        pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
+        # On a cluster the counter may sit on another shard, whose outage must not fail this write.
+        # allocate_event_id() already advances it for every event.
+        if not is_cluster:
+            pipe.incr(self._counter_key)
+            pipe.expire(self._counter_key, _REPLAY_TTL_SECONDS)
         await pipe.execute()
 
     async def _publish_event(self, message: str) -> None:
@@ -221,7 +240,7 @@ class RedisRunBroker(BaseRunBroker):
         Mirrors the retry/backoff the read path (aiter) already applies, so a
         transient client-side blip (e.g. socket timeout) is retried instead of
         dropping the event. Bounded by ``_PUT_MAX_ATTEMPTS`` so a producer never
-        blocks indefinitely; the final ``RedisError`` propagates to ``put()``.
+        blocks indefinitely; the final ``RedisError`` propagates to ``_try_write()``.
         """
         attempt = 0
         while True:
@@ -378,6 +397,8 @@ class RedisBrokerManager(BaseBrokerManager):
 
     def __init__(self) -> None:
         self._brokers: dict[str, RedisRunBroker] = {}
+        # Highest sequence handed out per run, to keep ids increasing when the counter falls back.
+        self._last_sequences: dict[str, int] = {}
         self._channel_prefix = settings.redis.REDIS_CHANNEL_PREFIX
         self._cache_prefix = f"{self._channel_prefix}cache:"
         self._counter_prefix = f"{self._channel_prefix}counter:"
@@ -403,12 +424,14 @@ class RedisBrokerManager(BaseBrokerManager):
         return self._brokers.get(run_id)
 
     def cleanup_broker(self, run_id: str) -> None:
+        self._last_sequences.pop(run_id, None)
         broker = self._brokers.pop(run_id, None)
         if broker:
             broker.mark_finished()
             logger.debug(f"Cleaned up Redis broker for run {run_id}")
 
     def remove_broker(self, run_id: str) -> None:
+        self._last_sequences.pop(run_id, None)
         broker = self._brokers.pop(run_id, None)
         if broker:
             broker.mark_finished()
@@ -475,14 +498,25 @@ class RedisBrokerManager(BaseBrokerManager):
         """
         counter_key = f"{self._counter_prefix}{run_id}"
         try:
-            client = redis_manager.get_client()
-            seq = await client.incr(counter_key)
-            await client.expire(counter_key, _REPLAY_TTL_SECONDS)
-            return generate_event_id(run_id, int(seq))
+            seq = await self._next_sequence(run_id, counter_key)
         except _BROKER_ERRORS as e:
             logger.warning(f"Failed to allocate event_id for run {run_id}: {e}")
             # Fallback: use timestamp-based ID (unique but not sequential)
-            return generate_event_id(run_id, int(time.time() * 1000))
+            seq = max(int(time.time() * 1000), self._last_sequences.get(run_id, 0) + 1)
+        self._last_sequences[run_id] = max(seq, self._last_sequences.get(run_id, 0))
+        return generate_event_id(run_id, seq)
+
+    async def _next_sequence(self, run_id: str, counter_key: str) -> int:
+        """INCR the shared counter. After a fallback id, or a failover that lost increments, lift it past
+        the last id: consumers drop any event whose sequence goes backwards.
+        """
+        client = redis_manager.get_client()
+        seq = int(await client.incr(counter_key))
+        last = self._last_sequences.get(run_id, 0)
+        if seq <= last:
+            seq = int(await client.incrby(counter_key, last + 1 - seq))
+        await client.expire(counter_key, _REPLAY_TTL_SECONDS)
+        return seq
 
     async def _listen_for_cancel_commands(self) -> None:
         """Background task: subscribe to cancel channel with reconnect backoff."""

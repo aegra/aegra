@@ -20,7 +20,7 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from aegra_api.core import redis_manager as redis_manager_module
-from aegra_api.core.redis_manager import RedisManager
+from aegra_api.core.redis_manager import AskSafeRedisCluster, RedisManager
 from aegra_api.settings import RedisSettings, settings
 
 
@@ -672,6 +672,13 @@ class TestRedisClusterManager:
 
         manager._client = None
         manager._blocking_client = None
+
+    def test_redirect_without_a_host_registers_no_node(self) -> None:
+        """Redis leaves the host out ("ASK 1234 :6379") when the target has no known endpoint."""
+        client = AskSafeRedisCluster(host="a.example", port=6379)
+
+        assert client.get_node(node_name=":6379") is None
+        assert client.nodes_manager.nodes_cache == {}
 
     @pytest.mark.parametrize("version", ["5.0.1", "6.4.0", "7.1.1"])
     def test_redis_py_without_safe_cluster_failover_is_rejected(

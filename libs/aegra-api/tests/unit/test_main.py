@@ -7,6 +7,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from redis.exceptions import RedisClusterException
 
 import aegra_api.main as main_module
 from aegra_api.config import ConfigError
@@ -549,8 +550,6 @@ async def test_redis_cluster_exception_logs_redacted_url(
     monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str]
 ) -> None:
     """RedisClusterException on startup logs the redacted cluster URL without credentials."""
-    from redis.exceptions import RedisClusterException
-
     monkeypatch.setattr(
         main_module.settings.redis,
         "REDIS_URL",

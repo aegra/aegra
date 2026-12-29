@@ -13,6 +13,7 @@ from aegra_api.settings import (
     RedisSettings,
     ThreadTTLSettings,
     WorkerSettings,
+    _split_hosts,
 )
 
 
@@ -1059,6 +1060,24 @@ class TestRedisClusterURL:
 
         with pytest.raises(ValidationError, match=match):
             RedisSettings(_env_file=None)
+
+    def test_rejects_an_endpoint_without_a_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("REDIS_URL", "redis+cluster://a.example:6379,:6380")
+
+        with pytest.raises(ValidationError, match="Cluster endpoint in REDIS_URL is missing a host: `:6380`"):
+            RedisSettings(_env_file=None)
+
+    @pytest.mark.parametrize(
+        ("hosts", "match"),
+        [
+            ("[::1", "Malformed IPv6 cluster endpoint in REDIS_URL: `\\[::1` -- missing closing bracket"),
+            ("[::1]6379", "Malformed cluster endpoint in REDIS_URL: `\\[::1]6379`"),
+        ],
+    )
+    def test_split_hosts_rejects_malformed_ipv6(self, hosts: str, match: str) -> None:
+        """urlsplit rejects these before the helper sees them, so only a direct call reaches the guard."""
+        with pytest.raises(ValueError, match=match):
+            _split_hosts(hosts, default_port=6379, kind="cluster")
 
     def test_validation_error_does_not_echo_password(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """hide_input_in_errors keeps cluster passwords out of validation errors."""

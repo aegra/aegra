@@ -1421,6 +1421,57 @@ class TestStopRequeuesDrainedRuns:
         assert seen == [("requeue",)]
 
     @pytest.mark.asyncio
+    async def test_stop_names_requeue_to_a_timed_out_execution_still_unwinding(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A drain deadline that lands while a timed-out execution is still unwinding
+        names "requeue" to it, because the drain requeues the run and nothing ends it here."""
+        run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+        executor = WorkerExecutor()
+        unwinding = asyncio.Event()
+        seen: list[tuple[object, ...]] = []
+
+        async def slow_unwind(rid: str, worker_name: str) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError as exc:
+                seen.append(exc.args)
+                unwinding.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError as later:
+                    seen.append(later.args)
+                    raise
+
+        monkeypatch.setattr(executor, "_execute_with_lease", AsyncMock(side_effect=slow_unwind))
+
+        with (
+            patch(f"{MODULE}._requeue_drained_runs", new_callable=AsyncMock) as mock_requeue,
+            patch(
+                f"{MODULE}._get_run_identity",
+                new_callable=AsyncMock,
+                return_value=("tttttttt-tttt-tttt-tttt-tttttttttttt", "user-1"),
+            ),
+            patch(f"{MODULE}._load_webhook_job", new_callable=AsyncMock, return_value=None),
+            patch(f"{MODULE}.finalize_run", new_callable=AsyncMock) as mock_finalize,
+            patch(f"{MODULE}._release_lease", new_callable=AsyncMock),
+            patch(f"{MODULE}.settings") as mock_settings,
+        ):
+            mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
+            mock_settings.worker.WORKER_DRAIN_TIMEOUT = 0.05
+            job_task = asyncio.create_task(executor._execute_and_release(run_id, "worker-0", semaphore))
+            executor._job_tasks[job_task] = run_id
+            await asyncio.wait_for(unwinding.wait(), timeout=1)
+            await executor.stop()
+
+        mock_requeue.assert_awaited_once_with([run_id])
+        mock_finalize.assert_not_awaited()
+        assert job_task.cancelled()
+        assert seen == [("timeout",), ("requeue",)]
+
+    @pytest.mark.asyncio
     async def test_stop_excludes_explicitly_cancelled_runs_from_requeue(self) -> None:
         """A user cancel that races the shutdown stays a cancel: the run must
         not be resurrected by the drain requeue."""

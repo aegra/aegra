@@ -310,7 +310,9 @@ class WorkerExecutor(BaseExecutor):
                 )
                 _timeout_cancellations.add(run_id)
                 execution_task.cancel(msg="timeout")
-                await asyncio.gather(execution_task, return_exceptions=True)
+                # Shielded: a drain that cancels this wrapper mid-unwind must reach the
+                # execution through the cleanup below, which names "requeue".
+                await asyncio.shield(asyncio.gather(execution_task, return_exceptions=True))
 
                 identity = await _get_run_identity(run_id)
                 if identity is not None:

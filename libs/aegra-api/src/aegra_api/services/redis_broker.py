@@ -83,9 +83,14 @@ redis.call('LTRIM', KEYS[1], ARGV[1], -1)
 redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
 # Raise or increment a single counter and renew its TTL even if the reply is lost.
+# Clock-scale allocations (>= 1e12) stay even so they never collide with odd fallback IDs.
 _CLUSTER_COUNTER_SCRIPT = """
 local current = tonumber(redis.call('GET', KEYS[1]) or '0')
-local next = math.max(current, tonumber(ARGV[1])) + tonumber(ARGV[2])
+local inc = tonumber(ARGV[2])
+local next = math.max(current, tonumber(ARGV[1])) + inc
+if inc > 0 and next >= 1000000000000 and (next % 2) == 1 then
+  next = next + 1
+end
 if next > current then
   redis.call('INCRBY', KEYS[1], string.format('%.0f', next - current))
 end
@@ -794,7 +799,8 @@ class RedisBrokerManager(BaseBrokerManager):
             return generate_event_id(run_id, seq)
 
     async def _fallback_sequence(self, run_id: str, last: int, owner: str | None) -> int:
-        candidate = max(int(time.time() * 1000), last + 1)
+        # Fallback IDs are odd so they stay disjoint from clock-scale Redis counter allocations (even).
+        candidate = max(int(time.time() * 1000), last + 1) | 1
         if owner is not None:
             try:
                 durable = await reserve_event_sequence(run_id, owner, candidate)

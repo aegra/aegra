@@ -980,6 +980,49 @@ class TestRedisBrokerManager:
             await manager._record_unreplayed_sequence("run-123", 10)
 
     @pytest.mark.asyncio
+    async def test_two_workers_counter_and_fallback_never_collide_same_millisecond(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Clock-scale Redis counter allocations (even) and Postgres fallbacks (odd) stay disjoint."""
+        now_ms = 1_800_000_000_000
+        monkeypatch.setattr("aegra_api.services.redis_broker.time.time", lambda: now_ms / 1000.0)
+        worker_a, worker_b = self._make_manager(), self._make_manager()
+        shared_counter = _ReplayShard()
+        shared_counter.down = False
+        shared_counter.counter = now_ms - 1
+        broken_counter = _ReplayShard()
+        broken_counter.down = False
+        broken_counter.counter_down = True
+
+        durable = {"high_water": 0}
+
+        async def _read(_run_id: str, _user_id: str) -> int:
+            return durable["high_water"]
+
+        async def _reserve(_run_id: str, _user_id: str, minimum: int) -> int:
+            nxt = max(durable["high_water"] + 1, minimum)
+            if nxt % 2 == 0:
+                nxt += 1
+            durable["high_water"] = nxt
+            return nxt
+
+        with (
+            patch("aegra_api.services.redis_broker.read_event_sequence", side_effect=_read),
+            patch("aegra_api.services.redis_broker.reserve_event_sequence", side_effect=_reserve),
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+        ):
+            mock_rm.get_client.return_value = shared_counter.client
+            id_a = await worker_a.allocate_event_id("run-123", user_id="user-1")
+            mock_rm.get_client.return_value = broken_counter.client
+            id_b = await worker_b.allocate_event_id("run-123", user_id="user-1")
+
+        seq_a = extract_event_sequence(id_a)
+        seq_b = extract_event_sequence(id_b)
+        assert id_a != id_b
+        assert seq_a % 2 == 0
+        assert seq_b % 2 == 1
+
+    @pytest.mark.asyncio
     async def test_request_cancel_publishes_to_redis(self) -> None:
         """Test that request_cancel publishes cancel command to Redis"""
         manager = self._make_manager()
@@ -1299,7 +1342,11 @@ class _ReplayShard:
             if self.counter_down:
                 raise RedisConnectionError("counter shard down")
             minimum, increment, _ttl = arguments
-            self.counter = max(self.counter, int(minimum)) + int(increment)
+            inc = int(increment)
+            nxt = max(self.counter, int(minimum)) + inc
+            if inc > 0 and nxt >= 1_000_000_000_000 and nxt % 2 == 1:
+                nxt += 1
+            self.counter = nxt
             self.counter_expiring = True
             return self.counter
         if self.down:

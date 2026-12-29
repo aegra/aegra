@@ -294,7 +294,11 @@ class FakeRedisCluster:
         """Stand in for the broker's scripts, each applied as one step."""
         if script == _CLUSTER_COUNTER_SCRIPT:
             key, minimum, increment, _ttl = args
-            self.counters[key] = max(self.counters[key], int(minimum)) + int(increment)
+            inc = int(increment)
+            nxt = max(self.counters[key], int(minimum)) + inc
+            if inc > 0 and nxt >= 1_000_000_000_000 and nxt % 2 == 1:
+                nxt += 1
+            self.counters[key] = nxt
             self.expiring.add(key)
             return b":%d\r\n" % self.counters[key]
         key, _start, _ttl, *messages = args

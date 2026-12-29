@@ -13,10 +13,13 @@ async def read_event_sequence(run_id: str, user_id: str) -> int:
 
 async def reserve_event_sequence(run_id: str, user_id: str, minimum: int) -> int | None:
     async with _get_session_maker()() as session:
+        # Keep fallback reservations odd so they never collide with clock-scale Redis counter IDs (even).
+        next_seq = func.greatest(Run.event_sequence_high_water + 1, minimum)
+        next_odd = next_seq + ((next_seq + 1) % 2)
         query = (
             update(Run)
             .where(Run.run_id == run_id, Run.user_id == user_id)
-            .values(event_sequence_high_water=func.greatest(Run.event_sequence_high_water + 1, minimum))
+            .values(event_sequence_high_water=next_odd)
             .returning(Run.event_sequence_high_water)
         )
         sequence = await session.scalar(query)

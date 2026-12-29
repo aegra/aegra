@@ -32,6 +32,7 @@ from aegra_api.services import injected_input
 from aegra_api.services.injected_input import (
     INJECTED_INPUT_KEY,
     InjectedInput,
+    holds_message,
     mark_delivered,
     pin_injected_input,
     store_message,
@@ -98,9 +99,22 @@ def _message(message_id: str, content: str = "hi") -> dict[str, Any]:
     return {"role": "user", "content": content, "id": message_id, "additional_kwargs": {"injected_by": _USER_ID}}
 
 
-async def _store(sessions: SessionFactory, thread_id: str, message_id: str, content: str = "hi") -> bool:
+async def _store(
+    sessions: SessionFactory, thread_id: str, message_id: str, content: str = "hi", *, user_id: str = _USER_ID
+) -> bool:
     async with sessions() as session:
         return await store_message(
+            session,
+            thread_id=thread_id,
+            user_id=user_id,
+            message_id=message_id,
+            message=_message(message_id, content),
+        )
+
+
+async def _holds(sessions: SessionFactory, thread_id: str, message_id: str, content: str = "hi") -> bool:
+    async with sessions() as session:
+        return await holds_message(
             session,
             thread_id=thread_id,
             user_id=_USER_ID,
@@ -238,6 +252,78 @@ class TestStorage:
             await session.commit()
 
         assert await _ids_in_table(sessions, thread_id) == []
+
+
+class TestHeldMessage:
+    async def test_the_same_message_under_its_id_is_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "m1")
+
+        assert await _holds(sessions, thread_id, "m1")
+
+    async def test_a_message_with_a_nul_character_is_held_as_stored(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "m1", "a\x00b")
+
+        assert await _holds(sessions, thread_id, "m1", "a\x00b")
+
+    async def test_a_different_message_under_the_id_is_not_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "m1", "first")
+
+        assert await _holds(sessions, thread_id, "m1", "second") is False
+
+    async def test_an_id_the_thread_does_not_hold_is_not_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "m1")
+
+        assert await _holds(sessions, thread_id, "m2") is False
+
+    async def test_another_users_message_in_the_thread_is_not_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "m1", user_id=_OTHER_USER_ID)
+
+        assert await _holds(sessions, thread_id, "m1") is False
+
+    async def test_a_message_another_thread_holds_is_not_held(self, sessions: SessionFactory) -> None:
+        first, second = await _thread(sessions), await _thread(sessions)
+        await _store(sessions, first, "m1")
+
+        assert await _holds(sessions, second, "m1") is False
+
+    async def test_an_expired_message_is_not_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "m1")
+        await _age(sessions, thread_id, "m1")
+
+        assert await _holds(sessions, thread_id, "m1") is False
+
+    async def test_an_aged_message_a_run_took_is_still_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        run_id = await _run(sessions, thread_id)
+        await _store(sessions, thread_id, "m1")
+        await _reader(thread_id, run_id).take(["m1"])
+        await _age(sessions, thread_id, "m1")
+
+        assert await _holds(sessions, thread_id, "m1")
+
+    async def test_an_aged_delivered_message_is_not_held(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        run_id = await _run(sessions, thread_id)
+        await _store(sessions, thread_id, "m1")
+        await _reader(thread_id, run_id).take(["m1"])
+        await mark_delivered(run_id=run_id, thread_id=thread_id, user_id=_USER_ID)
+        await _age(sessions, thread_id, "m1")
+
+        assert await _holds(sessions, thread_id, "m1") is False
+
+    async def test_the_lookup_changes_nothing(self, sessions: SessionFactory) -> None:
+        thread_id = await _thread(sessions)
+        await _store(sessions, thread_id, "old")
+        await _age(sessions, thread_id, "old")
+
+        assert await _holds(sessions, thread_id, "old") is False
+        assert await _ids_in_table(sessions, thread_id) == ["old"]
 
 
 class TestClaims:

@@ -1,4 +1,4 @@
-"""Durable handoff for event IDs issued while the Redis counter is unavailable."""
+"""Durable handoff for event IDs that Redis cannot retain."""
 
 from sqlalchemy import func, select, update
 
@@ -22,3 +22,18 @@ async def reserve_event_sequence(run_id: str, user_id: str, minimum: int) -> int
         sequence = await session.scalar(query)
         await session.commit()
         return sequence
+
+
+async def record_event_sequence(run_id: str, user_id: str, sequence: int) -> None:
+    async with _get_session_maker()() as session:
+        query = (
+            update(Run)
+            .where(
+                Run.run_id == run_id,
+                Run.user_id == user_id,
+                Run.event_sequence_high_water < sequence,
+            )
+            .values(event_sequence_high_water=sequence)
+        )
+        await session.execute(query)
+        await session.commit()

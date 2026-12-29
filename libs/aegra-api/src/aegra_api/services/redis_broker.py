@@ -32,7 +32,7 @@ from aegra_api.core.redis_manager import REDIS_ERRORS, redis_manager
 from aegra_api.core.serializers import GeneralSerializer
 from aegra_api.models.enums import RunCancellationAction
 from aegra_api.services.base_broker import REPLAY_RETENTION_SECONDS, BaseBrokerManager, BaseRunBroker
-from aegra_api.services.run_event_sequence import read_event_sequence, reserve_event_sequence
+from aegra_api.services.run_event_sequence import read_event_sequence, record_event_sequence, reserve_event_sequence
 from aegra_api.settings import settings
 from aegra_api.utils import extract_event_sequence, generate_event_id
 
@@ -261,11 +261,20 @@ class RedisRunBroker(BaseRunBroker):
     Consumer: LRANGE for replay, then SUBSCRIBE for live events.
     """
 
-    def __init__(self, run_id: str, channel: str, cache_key: str, counter_key: str) -> None:
+    def __init__(
+        self,
+        run_id: str,
+        channel: str,
+        cache_key: str,
+        counter_key: str,
+        *,
+        record_unreplayed: Callable[[str, int], Awaitable[None]] | None = None,
+    ) -> None:
         self.run_id = run_id
         self._channel = channel
         self._cache_key = cache_key
         self._counter_key = counter_key
+        self._record_unreplayed = record_unreplayed
         self._finished = False
         # Cluster only: events already sent live that the replay buffer still lacks, oldest first.
         self._unsaved: deque[str] = deque(maxlen=_REPLAY_MAX_EVENTS)
@@ -307,6 +316,9 @@ class RedisRunBroker(BaseRunBroker):
             cached = not resumable or (not self._unsaved and await self._try_write("cache", self._cache_event, message))
             # A cluster node relays the channel even while the shard holding the replay list is down.
             if cached or isinstance(redis_manager.get_client(), RedisCluster):
+                if self._record_unreplayed is not None and (not cached or not resumable):
+                    # The next owner must see this ID before any client can receive it live.
+                    await self._record_unreplayed(self.run_id, extract_event_sequence(event_id))
                 if not cached:
                     self._save_later(message)
                 await self._try_write("publish", self._publish_event, message)
@@ -591,7 +603,18 @@ class RedisBrokerManager(BaseBrokerManager):
         channel = f"{self._channel_prefix}{run_id}"
         cache_key = f"{self._cache_prefix}{run_id}"
         counter_key = f"{self._counter_prefix}{run_id}"
-        return RedisRunBroker(run_id, channel, cache_key, counter_key)
+        return RedisRunBroker(
+            run_id, channel, cache_key, counter_key, record_unreplayed=self._record_unreplayed_sequence
+        )
+
+    async def _record_unreplayed_sequence(self, run_id: str, sequence: int) -> None:
+        owner = self._sequence_users.get(run_id)
+        if owner is None:
+            return
+        try:
+            await record_event_sequence(run_id, owner, sequence)
+        except (SQLAlchemyError, OSError) as exc:
+            logger.warning("Could not persist an unreplayed event ID", run_id=run_id, error=str(exc))
 
     def get_or_create_broker(self, run_id: str) -> RedisRunBroker:
         if run_id not in self._brokers:

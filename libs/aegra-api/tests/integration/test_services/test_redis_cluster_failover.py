@@ -524,6 +524,7 @@ async def test_takeover_sees_an_event_id_before_its_pending_replay_is_saved(
 
     monkeypatch.setattr(redis_broker, "reserve_event_sequence", reserve)
     monkeypatch.setattr(redis_broker, "read_event_sequence", read)
+    monkeypatch.setattr(redis_broker, "record_event_sequence", AsyncMock())
     monkeypatch.setattr(RedisRunBroker, "_save_batch", delay_save)
     run_id, user_id = "run-1", "owner"
     nodes = list(cluster.layout)
@@ -544,6 +545,66 @@ async def test_takeover_sees_an_event_id_before_its_pending_replay_is_saved(
         assert extract_event_sequence(recovered) > extract_event_sequence(fallback)
         reserve.assert_awaited_once()
         read.assert_awaited_with(run_id, user_id)
+    finally:
+        await previous.stop()
+
+
+async def test_takeover_skips_successful_ids_published_before_replay_recovers(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = (await connect(cluster.layout)).get_client()
+    previous, successor = RedisBrokerManager(), RedisBrokerManager()
+    run_id, counter = _run_id_on_shards(
+        cluster, down=[previous._counter_prefix, previous._channel_prefix], up=previous._cache_prefix
+    )
+    cache = cluster.owner_of_key(f"{previous._cache_prefix}{run_id}")
+    watermark = 0
+
+    async def reserve(_run_id: str, _user_id: str, minimum: int) -> int:
+        nonlocal watermark
+        watermark = max(watermark + 1, minimum)
+        return watermark
+
+    async def record(_run_id: str, _user_id: str, sequence: int) -> None:
+        nonlocal watermark
+        watermark = max(watermark, sequence)
+
+    async def pause_replay(_broker: RedisRunBroker, _batch: list[str]) -> None:
+        await asyncio.Future()
+
+    reserve_id = AsyncMock(side_effect=reserve)
+    monkeypatch.setattr(redis_broker, "read_event_sequence", AsyncMock(side_effect=lambda *_: watermark))
+    monkeypatch.setattr(redis_broker, "reserve_event_sequence", reserve_id)
+    monkeypatch.setattr(redis_broker, "record_event_sequence", record)
+    monkeypatch.setattr(RedisRunBroker, "_save_batch", pause_replay)
+    await previous.start_run_sequence(run_id, "owner")
+    try:
+        await cache.stop()
+        await counter.stop()
+        fallback = await previous.allocate_event_id(run_id)
+        await previous.get_or_create_broker(run_id).put(fallback, ("values", 1))
+
+        await counter.start()
+        async with asyncio.timeout(_DEADLINE):
+            while True:
+                try:
+                    await client.get(f"{previous._counter_prefix}{run_id}")
+                except REDIS_ERRORS:
+                    await asyncio.sleep(0.01)
+                else:
+                    break
+        redis_id = await previous.allocate_event_id(run_id)
+        await previous.get_or_create_broker(run_id).put(redis_id, ("values", 2))
+        reserve_id.assert_awaited_once()
+        assert counter.calls["PUBLISH"] == 1
+
+        await cache.start()
+        await counter.stop()
+        await successor.start_run_sequence(run_id, "owner")
+        assert not await successor.get_or_create_broker(run_id).replay(None)
+        successor_id = await successor.allocate_event_id(run_id)
+
+        assert extract_event_sequence(successor_id) > extract_event_sequence(redis_id)
     finally:
         await previous.stop()
 

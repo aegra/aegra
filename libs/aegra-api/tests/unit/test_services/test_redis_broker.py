@@ -850,6 +850,39 @@ class TestRedisClusterBroker:
         assert publish == ("PUBLISH", "aegra:run:run-cluster", message)
 
     @pytest.mark.asyncio
+    async def test_unsaved_events_are_stored_in_batches_and_only_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A batch that was stored is not sent again when a later one fails."""
+        monkeypatch.setattr(redis_broker_module, "_CLUSTER_APPEND_BATCH", 2)
+        monkeypatch.setattr(redis_broker_module, "_PUT_MAX_ATTEMPTS", 1)
+        broker = RedisRunBroker("run-1", "channel", "cache", "counter")
+        attempts: list[list[str]] = []
+        failing = {1, 2, 3, 5}
+
+        async def _execute(command: str, *args: Any) -> None:
+            if command != "EVAL":
+                return
+            attempts.append([json.loads(message)["event_id"] for message in args[5:]])
+            if len(attempts) in failing:
+                raise RedisConnectionError("replay shard down")
+
+        cluster_client = MagicMock(spec=RedisCluster, execute_command=_execute)
+        monkeypatch.setattr(redis_broker_module, "redis_manager", MagicMock(get_client=lambda: cluster_client))
+
+        for index in range(1, 6):
+            await broker.put(f"evt-{index}", ("values", index))
+
+        assert attempts == [
+            ["evt-1"],
+            ["evt-1", "evt-2"],
+            ["evt-1", "evt-2"],
+            ["evt-1", "evt-2"],
+            ["evt-3", "evt-4"],
+            ["evt-3", "evt-4"],
+            ["evt-5"],
+        ]
+        assert not broker._unsaved
+
+    @pytest.mark.asyncio
     async def test_publish_moves_to_another_node_when_the_channel_shard_is_down(self) -> None:
         cluster_client = MagicMock(spec=RedisCluster)
         cluster_client.execute_command = AsyncMock(side_effect=[RedisConnectionError("shard down"), 1])

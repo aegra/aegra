@@ -11,6 +11,8 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from aegra_api.core import redis_manager as redis_manager_module
 from aegra_api.core.redis_manager import REDIS_ERRORS, RedisManager
 from aegra_api.services import redis_broker
+from aegra_api.services.event_streaming import session as session_module
+from aegra_api.services.event_streaming.session import ThreadEventSession
 from aegra_api.services.redis_broker import RedisBrokerManager
 from aegra_api.utils import extract_event_sequence
 from tests.fixtures.fake_redis_cluster import HOST, FakeNode, FakeRedisCluster
@@ -327,16 +329,92 @@ async def test_close_leaves_no_connection_open_after_a_timed_out_command(
             await asyncio.sleep(0.01)
 
 
-async def test_replay_write_that_loses_its_reply_keeps_its_expiry(
+def _custom(value: str) -> tuple[str, dict[str, Any]]:
+    return ("custom", {"params": {"data": value, "namespace": []}})
+
+
+async def test_events_missed_by_the_replay_shard_are_stored_in_order_once_it_is_back(
     cluster: FakeRedisCluster, connect: ConnectManager
 ) -> None:
     await connect(cluster.layout)
     manager = RedisBrokerManager()
     run_id, node = _run_id_on_shards(cluster, down=[manager._cache_prefix], up=manager._counter_prefix)
-    node.dies_after_replay_write = True
-
     await _emit(manager, run_id, ("values", 0))
+    await node.stop()
+    await _emit(manager, run_id, ("values", 1))
+    await _emit(manager, run_id, ("values", 2))
 
+    await node.start()
+    await _emit(manager, run_id, ("end", {"status": "success"}))
+
+    replayed = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
+    assert [payload for _, payload in replayed] == [
+        ("values", 0),
+        ("values", 1),
+        ("values", 2),
+        ("end", {"status": "success"}),
+    ]
+
+
+async def test_v2_cursor_issued_during_an_outage_does_not_hide_a_later_run(
+    cluster: FakeRedisCluster, connect: ConnectManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A v2 cursor counts events, so one the replay buffer never stored shifts every later position."""
+    await connect(cluster.layout)
+    manager = RedisBrokerManager()
+    run_id, node = _run_id_on_shards(cluster, down=[manager._cache_prefix], up=manager._counter_prefix)
+    channel = f"{manager._channel_prefix}{run_id}"
+    runs: list[tuple[str, str | None, str | None]] = [(run_id, "running", "agent")]
+
+    async def _list_runs() -> list[tuple[str, str | None, str | None]]:
+        return list(runs)
+
+    async def _read_stream(since: int | None) -> list[dict[str, Any]]:
+        # Each connection may land on another instance, so it never shares the producer's brokers.
+        monkeypatch.setattr(session_module, "broker_manager", RedisBrokerManager())
+        session = ThreadEventSession(
+            "thread", channels={"custom"}, list_run_ids=_list_runs, since=since, idle_grace_seconds=0.5
+        )
+        return [envelope async for envelope in session.stream()]
+
+    live = asyncio.create_task(_read_stream(None))
+    await _wait_for_subscriber(cluster, channel)
+    await node.stop()
+    await _wait_for_subscriber(cluster, channel)
+    for value in ("a", "b", "c"):
+        await _emit(manager, run_id, _custom(value))
+    await node.start()
+    await _emit(manager, run_id, ("end", {"status": "success"}))
+    runs[0] = (run_id, "success", "agent")
+    async with asyncio.timeout(_DEADLINE):
+        received = await live
+    assert len(received) == 3, "the live client must have been handed a cursor past the unsaved events"
+
+    runs.append(("later-run", "success", "agent"))
+    await _emit(manager, "later-run", _custom("new"))
+    await _emit(manager, "later-run", ("end", {"status": "success"}))
+    async with asyncio.timeout(_DEADLINE):
+        resumed = await _read_stream(received[-1]["seq"])
+
+    assert [envelope["params"]["data"] for envelope in resumed] == [{"payload": "new"}]
+
+
+async def test_replay_write_that_loses_its_reply_keeps_its_expiry_and_is_read_once(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    await connect(cluster.layout)
+    manager = RedisBrokerManager()
+    run_id, node = _run_id_on_shards(cluster, down=[manager._cache_prefix], up=manager._counter_prefix)
     cache_key = f"{manager._cache_prefix}{run_id}"
-    assert cluster.lists[cache_key]
-    assert cache_key in cluster.expiring, "the list would outlive its retention window"
+    # Two applied writes whose replies are lost make the retries repeat events that are not adjacent.
+    for value in (0, 1):
+        node.dies_after_replay_write = True
+        await _emit(manager, run_id, ("values", value))
+        assert cache_key in cluster.expiring, "the list would outlive its retention window"
+        await node.start()
+    await _emit(manager, run_id, ("values", 2))
+
+    replayed = await RedisBrokerManager().get_or_create_broker(run_id).replay(None)
+
+    assert len(cluster.lists[cache_key]) > 3, "no write was repeated, so nothing was de-duplicated"
+    assert [payload for _, payload in replayed] == [("values", 0), ("values", 1), ("values", 2)]

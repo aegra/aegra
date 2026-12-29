@@ -218,7 +218,9 @@ The seed endpoints in `REDIS_URL` are kept for the life of the process and asked
 
 SSE subscribers and the cancel listener leave a node that has gone away or stopped answering, and connect to another one. A node that hangs without closing the connection is noticed by the health-check `PING`: after `REDIS_HEALTH_CHECK_INTERVAL` seconds without traffic plus `REDIS_CLUSTER_SOCKET_TIMEOUT`, or about 35 seconds with the defaults. Setting `REDIS_HEALTH_CHECK_INTERVAL=0` turns this check off.
 
-While a shard is down, live SSE events are published through another node. Events written during the outage can be missing from the replay buffer of runs stored on that shard, so a client that reconnects may not see them again.
+While a shard is down, live SSE events are published through another node. The instance running the run keeps the events that the replay buffer missed and stores them, in order, with the first event it writes after the shard is back. If the run ends or its instance stops before that, those events are lost from the buffer, and a client that reconnects does not see them again.
+
+A v2 stream resumes from a `since` position in the stored history, so gaps affect it more. A client that reconnects with `since` during the outage may receive nothing on that connection, and gets the events by reconnecting once the shard is back. If events were lost for good, resuming with a cursor from the outage can also skip the first events of the next run on the thread. Opening the stream without `since` returns everything that was stored.
 
 `REDIS_MAX_CONNECTIONS` limits the command connections to each node. SSE subscribers and the cancel listener open their own connections, spread across the nodes, and the same number limits their total per Aegra instance.
 

@@ -13,7 +13,9 @@ import contextlib
 import json
 import random
 import time
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
+from itertools import batched
 from typing import Any
 
 import redis.asyncio as aioredis
@@ -47,6 +49,8 @@ for i = 3, #ARGV do redis.call('RPUSH', KEYS[1], ARGV[i]) end
 redis.call('LTRIM', KEYS[1], ARGV[1], -1)
 redis.call('EXPIRE', KEYS[1], ARGV[2])
 """
+# Keeps one catch-up write after a long outage small enough for the socket timeout.
+_CLUSTER_APPEND_BATCH = 100
 
 # Reconnect backoff for Redis pub/sub listeners
 _BACKOFF_BASE = 0.5
@@ -202,6 +206,8 @@ class RedisRunBroker(BaseRunBroker):
         self._cache_key = cache_key
         self._counter_key = counter_key
         self._finished = False
+        # Cluster only: events already sent live that the replay buffer still lacks, oldest first.
+        self._unsaved: deque[str] = deque(maxlen=_REPLAY_MAX_EVENTS)
         # Serializes writes for this run so concurrent put() calls (e.g. a
         # cancel/error signal racing a stream write) keep cache-then-publish
         # ordering — without it, a backoff sleep on one put could let a later
@@ -237,6 +243,8 @@ class RedisRunBroker(BaseRunBroker):
             cached = not resumable or await self._try_write("cache", self._cache_event, message)
             # A cluster node relays the channel even while the shard holding the replay list is down.
             if cached or isinstance(redis_manager.get_client(), RedisCluster):
+                if not cached:
+                    self._unsaved.append(message)
                 await self._try_write("publish", self._publish_event, message)
 
             # Even if Redis fails, mark finished for end events so aiter() can exit
@@ -272,15 +280,21 @@ class RedisRunBroker(BaseRunBroker):
         await pipe.execute()
 
     async def _cache_on_cluster(self, client: RedisCluster, message: str) -> None:
-        await client.execute_command(
-            "EVAL",
-            _CLUSTER_APPEND_SCRIPT,
-            1,
-            self._cache_key,
-            -_REPLAY_MAX_EVENTS,
-            _REPLAY_TTL_SECONDS,
-            message,
-        )
+        """Store the new event after any that an outage kept out. A gap would shift the positions that
+        v2 clients resume from, and hide later events from them.
+        """
+        for batch in batched([*self._unsaved, message], _CLUSTER_APPEND_BATCH):
+            await client.execute_command(
+                "EVAL",
+                _CLUSTER_APPEND_SCRIPT,
+                1,
+                self._cache_key,
+                -_REPLAY_MAX_EVENTS,
+                _REPLAY_TTL_SECONDS,
+                *batch,
+            )
+            for _ in range(min(len(batch), len(self._unsaved))):
+                self._unsaved.popleft()
 
     async def _publish_event(self, message: str) -> None:
         """Broadcast the event to live subscribers."""
@@ -402,19 +416,16 @@ class RedisRunBroker(BaseRunBroker):
         all_events: list[tuple[str, Any]] = []
         events_after: list[tuple[str, Any]] = []
         found_last = last_event_id is None
-        prev_event_id: str | None = None
+        seen: set[str] = set()
         for raw in raw_messages:
             data = json.loads(raw)
             event_id: str = data["event_id"]
 
-            # Skip an adjacent duplicate: put() retries are at-least-once, so a
-            # write that timed out *after* Redis applied it can RPUSH the same
-            # event twice. The per-run write lock keeps the copies adjacent, and
-            # event_ids are unique per event, so dropping a run of equal ids is
-            # safe and removes the duplicate from replay.
-            if event_id == prev_event_id:
+            # Retries are at-least-once: a write that timed out after Redis applied it is sent again,
+            # on a cluster as a whole batch. event_ids are unique per event, so a repeat is a duplicate.
+            if event_id in seen:
                 continue
-            prev_event_id = event_id
+            seen.add(event_id)
 
             payload = _deserialize_payload(data["payload"])
             all_events.append((event_id, payload))

@@ -83,6 +83,8 @@ redis.call('EXPIRE', KEYS[1], ARGV[2])
 _CLUSTER_APPEND_BATCH = 100
 # Pause between attempts to store the events a cluster shard missed.
 _SAVE_RETRY_SECONDS = 2.0
+# Bound how long an idle subscriber waits to discover a terminal event it missed.
+_END_CHECK_INTERVAL = 5.0
 # How far another worker's clock may run ahead before its time-based ids beat the ones issued here.
 _CLOCK_SKEW_SECONDS = 60
 
@@ -432,18 +434,25 @@ class RedisRunBroker(BaseRunBroker):
     async def _subscribe_and_listen(self) -> AsyncIterator[tuple[str, Any]]:
         """Subscribe to the channel and yield events until end or disconnect."""
         async with _subscribed(self._channel) as pubsub:
-            # After subscribing, check if the run already ended (closes the race where
-            # the end event was published before we subscribed on this instance).
-            end_already_in_buffer = await self._check_end_in_buffer()
-
+            loop = asyncio.get_running_loop()
+            next_end_check = loop.time()
             last_yielded_event_id: str | None = None
             while True:
+                if loop.time() >= next_end_check:
+                    if await self._check_end_in_buffer():
+                        for event_id, payload in await self.replay(last_yielded_event_id):
+                            yield event_id, payload
+                            if isinstance(payload, tuple) and payload[0] == "end":
+                                self._finished = True
+                                return
+                    next_end_check = loop.time() + _END_CHECK_INTERVAL
+
                 message = await pubsub.get_message(
                     ignore_subscribe_messages=True,
                     timeout=0.5,
                 )
                 if message is None:
-                    if self._finished or end_already_in_buffer:
+                    if self._finished:
                         break
                     continue
 
@@ -472,15 +481,12 @@ class RedisRunBroker(BaseRunBroker):
     async def _check_end_in_buffer(self) -> bool:
         """Check if an 'end' event is already in the replay buffer.
 
-        Used after subscribing to detect runs that finished before we subscribed,
-        preventing infinite loops in cross-instance consumer scenarios.
+        Poll while subscribed because the replay shard can recover after the live end was missed.
         """
         try:
             client = redis_manager.get_client()
             raw_messages = await client.lrange(self._cache_key, -1, -1)  # type: ignore[invalid-await]
-            if raw_messages and _is_end_message(raw_messages[0]):
-                self._finished = True
-                return True
+            return bool(raw_messages and _is_end_message(raw_messages[0]))
         except _BROKER_ERRORS as e:
             logger.warning(f"Failed checking replay buffer for end event for run {self.run_id}: {e}")
         return False

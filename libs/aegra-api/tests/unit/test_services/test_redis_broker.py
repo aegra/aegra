@@ -545,8 +545,8 @@ class TestRedisRunBroker:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_aiter_exits_when_end_already_in_buffer(self) -> None:
-        """Test that aiter() exits immediately when end event is already in replay buffer"""
+    async def test_aiter_replays_end_already_in_buffer(self) -> None:
+        """A run that ends between replay and subscribe still delivers its end."""
         broker = self._make_broker()
 
         mock_pubsub = AsyncMock()
@@ -570,8 +570,23 @@ class TestRedisRunBroker:
             async for event_id, payload in broker.aiter():
                 events.append((event_id, payload))
 
-        # Should exit with no live events since end was already in buffer
-        assert len(events) == 0
+        assert events == [("evt-end", ("end", {"status": "success"}))]
+
+    async def test_aiter_recovers_events_saved_after_subscribe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        broker = self._make_broker()
+        missed = json.dumps({"event_id": "evt-1", "payload": ["values", {"value": 1}]})
+        end = json.dumps({"event_id": "evt-2", "payload": ["end", {"status": "success"}]})
+        mock_pubsub = AsyncMock(get_message=AsyncMock(return_value=None))
+        mock_client = MagicMock(
+            pubsub=MagicMock(return_value=mock_pubsub),
+            lrange=AsyncMock(side_effect=[RedisConnectionError("replay unavailable"), [end], [missed, end]]),
+        )
+        monkeypatch.setattr("aegra_api.services.redis_broker._END_CHECK_INTERVAL", 0)
+        with patch("aegra_api.services.redis_broker.redis_manager") as mock_rm:
+            mock_rm.get_client.return_value = mock_client
+            events = [event async for event in broker.aiter()]
+
+        assert events == [("evt-1", ("values", {"value": 1})), ("evt-2", ("end", {"status": "success"}))]
 
     def test_mark_finished(self) -> None:
         broker = self._make_broker()

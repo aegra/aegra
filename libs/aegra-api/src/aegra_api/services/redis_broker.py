@@ -343,10 +343,8 @@ class RedisRunBroker(BaseRunBroker):
         is_end = _is_end_payload(payload)
 
         async with self._write_lock:
-            # Cache and publish are retried independently so a publish failure
-            # never re-runs the cache pipeline (which would double-write the
-            # replay buffer and double-increment the sequence counter).
-            # While earlier events wait to be saved, this one queues behind them and is sent live at once.
+            # Retry cache and publish independently so publish retries never double-write replay.
+            # If earlier events are queued to save, queue this one behind them and still publish live.
             cached = not resumable or (not self._unsaved and await self._try_write("cache", self._cache_event, message))
             # A cluster node relays the channel even while the shard holding the replay list is down.
             if cached or isinstance(redis_manager.get_client(), RedisCluster):

@@ -6,6 +6,7 @@ using Starlette's AuthenticationMiddleware.
 """
 
 import functools
+import hashlib
 import importlib
 import importlib.util
 import sys
@@ -104,10 +105,17 @@ def _module_file(module_name: str) -> Path | None:
 
 
 def _import_file(file_path: Path) -> ModuleType:
-    """Import ``file_path`` once per process under a name derived from its stem."""
+    """Import ``file_path`` once per process under a name derived from its stem.
+
+    The first file loaded takes ``auth_module_<stem>``. Another file with the
+    same stem takes that name plus a digest of its path, so both stay registered.
+    """
     module_name = f"auth_module_{file_path.stem}"
     loaded = sys.modules.get(module_name)
-    if loaded is not None and getattr(loaded, "__file__", None) == str(file_path):
+    if loaded is not None and getattr(loaded, "__file__", None) != str(file_path):
+        module_name = f"{module_name}_{hashlib.sha256(str(file_path).encode()).hexdigest()[:12]}"
+        loaded = sys.modules.get(module_name)
+    if loaded is not None:
         return loaded
 
     spec = importlib.util.spec_from_file_location(module_name, str(file_path))

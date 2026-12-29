@@ -8,7 +8,7 @@ from types import FunctionType
 
 import pytest
 
-from aegra_api.core.auth_middleware import LangGraphAuthBackend
+from aegra_api.core.auth_middleware import LangGraphAuthBackend, import_auth_target, split_import_path
 from aegra_api.core.cron_user import load_cron_user_resolver
 from aegra_api.settings import settings
 
@@ -159,6 +159,28 @@ async def test_imports_a_second_file_with_the_same_stem_on_its_own(
 
     assert resolver is not None
     assert await resolver("alice") == {"identity": "alice", "tenant_id": "globex"}
+
+
+@pytest.mark.parametrize("resolver_first", [True, False], ids=["resolver-first", "handler-first"])
+def test_two_files_with_the_same_stem_each_stay_registered(
+    resolver_first: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_config(tmp_path, {"path": "./deploy_auth.py:auth", "cron_user": "./crons/deploy_auth.py:cron_user"})
+    (tmp_path / "crons").mkdir()
+    (tmp_path / "crons" / "deploy_auth.py").write_text(AUTH_FILE)
+    monkeypatch.chdir(tmp_path)
+
+    if resolver_first:
+        resolver = load_cron_user_resolver()
+        backend = LangGraphAuthBackend()
+    else:
+        backend = LangGraphAuthBackend()
+        resolver = load_cron_user_resolver()
+
+    handler_file = split_import_path("./deploy_auth.py:auth")[0]
+    resolver_file = split_import_path("./crons/deploy_auth.py:cron_user")[0]
+    assert import_auth_target(handler_file).auth is backend.auth_instance
+    assert import_auth_target(resolver_file).cron_user is resolver
 
 
 def test_the_auth_handler_shares_the_module_the_resolver_loaded(

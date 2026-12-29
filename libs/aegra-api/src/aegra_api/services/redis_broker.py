@@ -461,6 +461,11 @@ class RedisRunBroker(BaseRunBroker):
             last_yielded_event_id: str | None = None
             try:
                 while True:
+                    if end_check is None and loop.time() >= next_end_check:
+                        end_check = asyncio.create_task(self._recover_terminal_replay())
+
+                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
+
                     if end_check is not None and end_check.done():
                         recovered = end_check.result()
                         end_check = None
@@ -477,11 +482,6 @@ class RedisRunBroker(BaseRunBroker):
                                 yield event_id, payload
                                 if is_end:
                                     return
-
-                    if end_check is None and loop.time() >= next_end_check:
-                        end_check = asyncio.create_task(self._recover_terminal_replay())
-
-                    message = await pubsub.get_message(ignore_subscribe_messages=True, timeout=0.5)
                     if message is None:
                         if self._finished:
                             break

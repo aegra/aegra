@@ -636,13 +636,40 @@ class TestRedisRunBroker:
                     read = asyncio.create_task(anext(stream))
                     await check_started.wait()
                     messages.put_nowait({"type": "message", "data": '{"event_id":"evt-1","payload":["values",1]}'})
-                    assert await read == ("evt-1", ("values", 1))
+                    first = await read
                     messages.put_nowait({"type": "message", "data": '{"event_id":"evt-2","payload":["end",{}]}'})
-                    assert await anext(stream) == ("evt-2", ("end", {}))
+                    second = await anext(stream)
+                    assert [first, second] == [("evt-1", ("values", 1)), ("evt-2", ("end", {}))]
             finally:
                 await stream.aclose()
 
         assert check_stopped.is_set()
+
+    async def test_finished_replay_is_drained_before_a_live_end(self) -> None:
+        broker = self._make_broker()
+        polling, recovered = asyncio.Event(), asyncio.Event()
+        end = ("evt-2", ("end", {"status": "success"}))
+
+        async def recover() -> list[tuple[str, Any]]:
+            await polling.wait()
+            recovered.set()
+            return [("evt-1", ("values", 1)), end]
+
+        async def poll(**_kwargs: Any) -> dict[str, str]:
+            polling.set()
+            await recovered.wait()
+            return {"type": "message", "data": json.dumps({"event_id": end[0], "payload": end[1]})}
+
+        client = MagicMock(pubsub=MagicMock(return_value=AsyncMock(get_message=AsyncMock(side_effect=poll))))
+        with (
+            patch("aegra_api.services.redis_broker.redis_manager") as mock_rm,
+            patch.object(broker, "_recover_terminal_replay", side_effect=recover),
+        ):
+            mock_rm.get_client.return_value = client
+            async with asyncio.timeout(1):
+                events = [event async for event in broker.aiter()]
+
+        assert events == [("evt-1", ("values", 1)), end]
 
     def test_mark_finished(self) -> None:
         broker = self._make_broker()

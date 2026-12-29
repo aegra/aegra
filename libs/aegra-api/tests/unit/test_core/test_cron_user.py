@@ -159,8 +159,8 @@ def test_rejects_an_async_function_that_cannot_take_the_identity(
     [
         "async def cron_user(identity: str, db: str | None = None) -> dict:\n    return {'identity': identity}\n",
         (
-            "import functools\n\n\n"
-            "def with_db(fn):\n"
+            "import functools\nfrom collections.abc import Awaitable, Callable\n\n\n"
+            "def with_db(fn: Callable[[str, str], Awaitable[dict]]) -> Callable[[str], Awaitable[dict]]:\n"
             "    @functools.wraps(fn)\n"
             "    async def wrapper(identity: str) -> dict:\n"
             "        return await fn(identity, 'db')\n"

@@ -1,6 +1,7 @@
 """Streaming service for orchestrating SSE streaming."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
@@ -16,6 +17,7 @@ from aegra_api.utils import extract_event_sequence
 logger = structlog.getLogger(__name__)
 
 _FINISHED_RUN_EVENT_GRACE_SECS = 5.0
+_LIVE_DEDUP_WINDOW = 1000
 
 
 class StreamingService:
@@ -154,6 +156,8 @@ class StreamingService:
             broker = broker_manager.get_or_create_broker(run_id)
 
         events = aiter(broker.aiter())
+        sent_ids: set[str] = set()
+        sent_order: deque[str] = deque()
         while True:
             try:
                 # A finished run's last events can still be in flight right after its commit, but the
@@ -171,15 +175,22 @@ class StreamingService:
                 yield create_end_event(status=run.status)
                 return
 
-            # Skip duplicates that were already replayed
+            # Skip events already replayed (<= last_sent_sequence) or already sent live.
+            # Keep last_sent_sequence at the replayed/evicted high-water mark so an earlier
+            # event recovered from terminal replay after a later live event is not dropped.
             current_sequence = extract_event_sequence(event_id)
-            if current_sequence <= last_sent_sequence:
+            if current_sequence <= last_sent_sequence or event_id in sent_ids:
                 continue
 
             sse_event = await self._convert_raw_to_sse(event_id, raw_event)
             if sse_event:
                 yield sse_event
-                last_sent_sequence = current_sequence
+                sent_ids.add(event_id)
+                sent_order.append(event_id)
+                if len(sent_order) > _LIVE_DEDUP_WINDOW:
+                    evicted = sent_order.popleft()
+                    sent_ids.discard(evicted)
+                    last_sent_sequence = max(last_sent_sequence, extract_event_sequence(evicted))
 
     async def interrupt_run(self, run_id: str, *, emit_end_event: bool = True) -> bool:
         """Interrupt a running execution.

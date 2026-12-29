@@ -872,3 +872,69 @@ class TestValidateChannels:
     def test_non_list_is_error(self) -> None:
         valid, invalid = validate_channels("messages")
         assert invalid
+
+
+class TestResumeEdgeCases:
+    async def test_resume_buffer_overflow_restarts_full_replay_on_mismatch(
+        self, manager: BrokerManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aegra_api.services.event_streaming.session as session_module
+
+        monkeypatch.setattr(session_module, "_MAX_RESUME_BUFFER", 1)
+        await _seed(
+            manager,
+            "run-1",
+            [
+                ("values", _protocol_event("values", {"step": 1})),
+                ("values", _protocol_event("values", {"step": 2})),
+                ("end", {"status": "success"}),
+            ],
+        )
+        # Stale cursor at position 3 (mismatched fingerprint) after buffer overflows at 1 item.
+        stale_since = session_module._CURSOR_VERSION + 3 * session_module._CURSOR_POSITION_UNIT
+        events = await _collect(_make_session("t1", channels={"values"}, run_ids=("run-1",), since=stale_since))
+        assert [e["params"]["data"]["step"] for e in events] == [1, 2]
+
+    async def test_cursor_position_past_limit_stays_monotonic(
+        self, manager: BrokerManager, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aegra_api.services.event_streaming.session as session_module
+
+        monkeypatch.setattr(session_module, "_CURSOR_POSITION_LIMIT", 2)
+        await _seed(
+            manager,
+            "run-1",
+            [
+                ("values", _protocol_event("values", {"step": 1})),
+                ("values", _protocol_event("values", {"step": 2})),
+                ("end", {"status": "success"}),
+            ],
+        )
+        events = await _collect(_make_session("t1", channels={"values", "lifecycle"}, run_ids=("run-1",)))
+        seqs = [e["seq"] for e in events]
+        assert seqs == sorted(set(seqs))
+        assert seqs[-1] >= 2 * session_module._CURSOR_VERSION
+
+    async def test_active_run_flushes_unmatched_resume_buffer_before_live_tail(self, manager: BrokerManager) -> None:
+        import aegra_api.services.event_streaming.session as session_module
+
+        broker = manager.get_or_create_broker("run-1")
+        await broker.put("run-1_event_1", ("values", _protocol_event("values", {"step": 1})))
+
+        async def _finish_live() -> None:
+            await asyncio.sleep(0.02)
+            await broker.put("run-1_event_2", ("end", {"status": "success"}))
+
+        producer = asyncio.create_task(_finish_live())
+        try:
+            # Anchor at position 99 won't be reached in replay, so _finish_resume flushes buffered replay before live tail.
+            stale_since = session_module._CURSOR_VERSION + 99 * session_module._CURSOR_POSITION_UNIT
+            events = await _collect(
+                _make_session(
+                    "t1", channels={"values"}, run_ids=("run-1",), statuses={"run-1": "running"}, since=stale_since
+                )
+            )
+        finally:
+            await producer
+
+        assert [e["params"]["data"]["step"] for e in events] == [1]

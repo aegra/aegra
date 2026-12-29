@@ -784,3 +784,46 @@ class TestRedisClusterManager:
             blocking_mock.aclose.assert_awaited_once()
             assert manager._client is None
             assert manager._blocking_client is None
+
+    @pytest.mark.asyncio
+    async def test_legacy_ask_target_reraises_response_error_and_disconnects_on_io_error(self) -> None:
+        from redis.exceptions import ResponseError
+
+        from aegra_api.core.redis_manager import _LegacyAskTarget
+
+        conn = MagicMock()
+        conn.pack_command = MagicMock(side_effect=lambda *a: [a])
+        conn.send_packed_command = AsyncMock()
+        conn.disconnect = AsyncMock()
+
+        node = MagicMock()
+        node.acquire_connection.return_value = conn
+        node.disconnect_if_needed = AsyncMock()
+        node.parse_response = AsyncMock(side_effect=["OK", ResponseError("ERR boom")])
+        node.release = MagicMock()
+
+        target = _LegacyAskTarget(node)
+        with pytest.raises(ResponseError, match="ERR boom"):
+            await target.execute_command("GET", "k")
+        conn.disconnect.assert_not_awaited()
+        node.release.assert_called_once_with(conn)
+
+        node.release.reset_mock()
+        node.parse_response = AsyncMock(side_effect=RedisConnectionError("broken pipe"))
+        with pytest.raises(RedisConnectionError, match="broken pipe"):
+            await target.execute_command("GET", "k")
+        conn.disconnect.assert_awaited_once_with(nowait=True)
+        node.release.assert_called_once_with(conn)
+
+    @pytest.mark.asyncio
+    async def test_ask_safe_cluster_delegates_directly_when_native_asking_enabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aegra_api.core.redis_manager import AskSafeRedisCluster
+
+        monkeypatch.setattr(redis_manager_module, "_NATIVE_ASKING", True)
+        cluster = AskSafeRedisCluster.__new__(AskSafeRedisCluster)
+        node = MagicMock()
+        with patch.object(RedisCluster, "_execute_command", new_callable=AsyncMock, return_value="OK") as mock_super:
+            assert await cluster._execute_command(node, "PING") == "OK"
+            mock_super.assert_awaited_once_with(node, "PING")

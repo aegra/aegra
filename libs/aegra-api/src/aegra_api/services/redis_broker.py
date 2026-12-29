@@ -541,7 +541,11 @@ class RedisRunBroker(BaseRunBroker):
         deadline = asyncio.get_running_loop().time() + _TERMINAL_REPLAY_WAIT_SECONDS
         try:
             if self._save_task is not None and not self._save_task.done():
-                await asyncio.wait_for(asyncio.shield(self._save_task), _TERMINAL_REPLAY_WAIT_SECONDS)
+                try:
+                    await asyncio.wait_for(asyncio.shield(self._save_task), _TERMINAL_REPLAY_WAIT_SECONDS)
+                except TimeoutError:
+                    logger.debug("Timed out waiting for background replay save before live end", run_id=self.run_id)
+                    return end_check.result() if end_check is not None and end_check.done() else []
 
             if end_check is not None:
                 recovered = (

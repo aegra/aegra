@@ -800,7 +800,12 @@ class TestRedisRunBroker:
 
         broker2._save_task = asyncio.create_task(slow_save())
         in_flight = asyncio.create_task(slow_check())
+        completed_check: asyncio.Task[list[tuple[str, Any]]] = asyncio.create_task(
+            asyncio.sleep(0, result=[missed, end])
+        )
+        await completed_check
         try:
+            assert await broker2._reconcile_on_live_end(completed_check) == [missed, end]
             assert await broker2._reconcile_on_live_end(in_flight) == []
             assert end_check_cancelled.is_set()
             assert not broker2._save_task.done()

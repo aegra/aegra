@@ -246,16 +246,25 @@ class RedisManager:
             parsed = urlparse(settings.redis.REDIS_URL)
             logger.info("Redis broker initialized", host=parsed.hostname, port=parsed.port)
 
+    @staticmethod
+    async def _close_client(client: aioredis.Redis | RedisCluster) -> None:
+        await client.aclose()
+        if isinstance(client, RedisCluster):
+            # Before 8.2, aclose() leaves every connection open while a topology refresh is pending,
+            # as it is after a timed-out command.
+            for cache in ("nodes_cache", "startup_nodes"):
+                await client.nodes_manager.aclose(cache)
+
     async def close(self) -> None:
         """Close Redis connection pool."""
         if self._blocking_client:
-            await self._blocking_client.aclose()
+            await self._close_client(self._blocking_client)
             self._blocking_client = None
         if self._blocking_pool:
             await self._blocking_pool.disconnect()
             self._blocking_pool = None
         if self._client:
-            await self._client.aclose()
+            await self._close_client(self._client)
             self._client = None
         if self._pool:
             await self._pool.disconnect()

@@ -307,3 +307,21 @@ async def test_sequence_keeps_increasing_when_another_worker_takes_over_after_an
     sequences = [extract_event_sequence(event_id) for event_id, _ in events]
     assert len(sequences) == 3
     assert sequences == sorted(set(sequences)), "a consumer drops events whose sequence goes backwards"
+
+
+async def test_close_leaves_no_connection_open_after_a_timed_out_command(
+    cluster: FakeRedisCluster, connect: ConnectManager
+) -> None:
+    manager = await connect([await cluster.add_node()])
+    for client in (manager.get_client(), manager.get_blocking_client()):
+        await client.rpush("queue", "run-1")
+        cluster.owner_of_key("queue").frozen = True
+        with pytest.raises(REDIS_ERRORS):
+            await client.blpop("queue", timeout=1)
+        cluster.owner_of_key("queue").frozen = False
+
+    await manager.close()
+
+    async with asyncio.timeout(_DEADLINE):
+        while cluster.open_connections():
+            await asyncio.sleep(0.01)

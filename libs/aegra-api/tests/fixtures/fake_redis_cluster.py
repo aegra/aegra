@@ -139,6 +139,9 @@ class FakeRedisCluster:
         for node in self._started:
             await node.stop()
 
+    def open_connections(self) -> int:
+        return sum(len(node._writers) for node in self._started)
+
     def node_serving(self, channel: str) -> FakeNode:
         """The node the only subscriber of ``channel`` is connected to."""
         (writer,) = self.subscribers[channel]

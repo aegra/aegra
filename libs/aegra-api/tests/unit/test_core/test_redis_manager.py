@@ -752,8 +752,10 @@ class TestRedisClusterManager:
         shared_mock = MagicMock(spec=RedisCluster)
         shared_mock.ping = AsyncMock()
         shared_mock.aclose = AsyncMock()
+        shared_mock.nodes_manager = MagicMock(aclose=AsyncMock())
         blocking_mock = MagicMock(spec=RedisCluster)
         blocking_mock.aclose = AsyncMock()
+        blocking_mock.nodes_manager = MagicMock(aclose=AsyncMock())
         mock_logger = MagicMock()
         monkeypatch.setattr(redis_manager_module, "logger", mock_logger)
 

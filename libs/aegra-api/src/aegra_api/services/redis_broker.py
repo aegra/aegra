@@ -14,7 +14,7 @@ import json
 import random
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from itertools import islice
 from typing import Any
 from uuid import uuid4
@@ -440,7 +440,7 @@ class RedisRunBroker(BaseRunBroker):
                 )
                 await asyncio.sleep(delay)
 
-    async def _subscribe_and_listen(self) -> AsyncIterator[tuple[str, Any]]:
+    async def _subscribe_and_listen(self) -> AsyncGenerator[tuple[str, Any]]:
         """Subscribe to the channel and yield events until end or disconnect."""
         async with _subscribed(self._channel) as pubsub:
             loop = asyncio.get_running_loop()

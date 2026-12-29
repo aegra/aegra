@@ -49,8 +49,8 @@ class _LegacyAskTarget:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._node, name)
 
-    async def execute_command(self, *args: EncodableT, **kwargs: Any) -> Any:
-        if args == ("ASKING",):
+    async def execute_command(self, command: str, *args: EncodableT, **kwargs: Any) -> Any:
+        if command == "ASKING":
             # Send the real ASKING when the redirected command can use the same socket.
             return True
         connection = self._node.acquire_connection()
@@ -58,8 +58,8 @@ class _LegacyAskTarget:
             await self._node.disconnect_if_needed(connection)
             await connection.send_packed_command(connection.pack_command("ASKING"), False)
             await self._node.parse_response(connection, "ASKING")
-            await connection.send_packed_command(connection.pack_command(*args), False)
-            return await self._node.parse_response(connection, args[0], **kwargs)
+            await connection.send_packed_command(connection.pack_command(command, *args), False)
+            return await self._node.parse_response(connection, command, **kwargs)
         except ResponseError:
             raise
         except BaseException:

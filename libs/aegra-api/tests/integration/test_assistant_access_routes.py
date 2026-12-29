@@ -314,7 +314,7 @@ def test_mcp_tools_list_and_call_drop_the_owner_only_in_handler_mode(
 ) -> None:
     seen: list[Any] = []
     maker = _mcp_session_maker(seen)
-    monkeypatch.setattr(auth_handlers, "get_auth_instance", lambda: _admit_everyone())
+    monkeypatch.setattr(auth_handlers, "get_auth_instance", _admit_everyone)
     monkeypatch.setattr(mcp_adapter, "_authenticate_scope", AsyncMock(return_value=User(identity="alice")))
     monkeypatch.setattr(mcp_adapter, "_get_session_maker", lambda: maker)
     monkeypatch.setattr(runs, "_get_session_maker", lambda: maker)

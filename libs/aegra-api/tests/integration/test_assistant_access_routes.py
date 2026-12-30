@@ -20,13 +20,14 @@ from sqlalchemy.dialects import postgresql
 
 from aegra_api import config as config_module
 from aegra_api.adapters import mcp_adapter
-from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
+from aegra_api.adapters.mcp_adapter import mount_mcp
 from aegra_api.api import assistants, crons, runs, stateless_runs
 from aegra_api.core import auth_handlers, auth_scope
 from aegra_api.core.auth_enforcement import apply_auth_enforcement, reset_dispatch_state
 from aegra_api.core.auth_scope import get_assistant_access
 from aegra_api.core.orm import Assistant as AssistantORM
 from aegra_api.core.orm import get_session
+from aegra_api.core.route_merger import mcp_lifespan
 from aegra_api.models.auth import User
 from aegra_api.services.cron_service import CronService
 from tests.fixtures.clients import create_test_app, make_client
@@ -288,12 +289,6 @@ def _mcp_session_maker(seen: list[Any]) -> MagicMock:
     return MagicMock(return_value=session_cm)
 
 
-@asynccontextmanager
-async def _mcp_app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    async with mcp_lifespan():
-        yield
-
-
 def _mcp_call(client: Any, *, method: str, params: dict[str, Any], req_id: int) -> dict[str, Any]:
     response = client.post(
         "/mcp",
@@ -323,7 +318,7 @@ def test_mcp_tools_list_and_call_drop_the_owner_only_in_handler_mode(
     langgraph_service = MagicMock(get_graph_for_validation=AsyncMock(return_value=MagicMock()))
     monkeypatch.setattr(mcp_adapter, "get_langgraph_service", lambda: langgraph_service)
     app = create_test_app(include_runs=False, include_threads=False)
-    app.router.lifespan_context = _mcp_app_lifespan
+    app.router.lifespan_context = mcp_lifespan
     mount_mcp(app, cors_config={"allow_origins": ["*"]})
 
     with make_client(app) as client:

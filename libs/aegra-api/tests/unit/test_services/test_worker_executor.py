@@ -1,7 +1,9 @@
 """Unit tests for worker_executor service."""
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import asynccontextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1470,6 +1472,84 @@ class TestStopRequeuesDrainedRuns:
         mock_finalize.assert_not_awaited()
         assert job_task.cancelled()
         assert seen == [("timeout",), ("requeue",)]
+
+    @pytest.mark.asyncio
+    async def test_stop_during_the_thread_state_read_of_a_timed_out_run_names_requeue_to_the_factory_exit(
+        self,
+    ) -> None:
+        """A run whose timeout cancel is still unwinding through the thread-state read when the
+        drain deadline lands is requeued, and the graph factory's exit sees "requeue"."""
+        run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        semaphore = asyncio.Semaphore(1)
+        await semaphore.acquire()
+        executor = WorkerExecutor()
+        reading = asyncio.Event()
+        seen: list[tuple[object, ...]] = []
+
+        class _HangingStateGraph:
+            async def aget_state(self, config: dict[str, Any]) -> None:
+                reading.set()
+                await asyncio.Event().wait()
+
+        @asynccontextmanager
+        async def fake_get_graph(*args: object, **kwargs: object) -> AsyncGenerator[_HangingStateGraph, None]:
+            try:
+                yield _HangingStateGraph()
+            except asyncio.CancelledError as exc:
+                seen.append(exc.args)
+                raise
+
+        async def hang_forever(**_kwargs: object) -> AsyncIterator[tuple[str, dict[str, object]]]:
+            await asyncio.Event().wait()
+            yield ("values", {})
+
+        async def hold_heartbeat(*_args: object, **_kwargs: object) -> None:
+            await asyncio.Event().wait()
+
+        mock_service = MagicMock()
+        mock_service.get_graph = fake_get_graph
+        mock_auth_ctx = AsyncMock()
+        mock_auth_ctx.__aenter__ = AsyncMock(return_value=None)
+        mock_auth_ctx.__aexit__ = AsyncMock(return_value=False)
+        loaded = _LoadedRun(job=_make_run_job(run_id=run_id), trace={})
+        run_executor = "aegra_api.services.run_executor"
+
+        with (
+            patch(f"{run_executor}.get_langgraph_service", return_value=mock_service),
+            patch(f"{run_executor}.start_run", new_callable=AsyncMock, return_value=True),
+            patch(f"{run_executor}.finalize_run", new_callable=AsyncMock) as mock_run_finalize,
+            patch(f"{run_executor}.streaming_service") as mock_streaming,
+            patch(f"{run_executor}.stream_graph_events", side_effect=hang_forever),
+            patch(f"{run_executor}._signal_run_done", new_callable=AsyncMock),
+            patch(f"{run_executor}.with_auth_ctx", return_value=mock_auth_ctx),
+            patch(f"{MODULE}._acquire_and_load", new_callable=AsyncMock, return_value=loaded),
+            patch(f"{MODULE}._restore_trace_context"),
+            patch(f"{MODULE}._heartbeat_loop", side_effect=hold_heartbeat),
+            patch(f"{MODULE}._release_lease", new_callable=AsyncMock),
+            patch(
+                f"{MODULE}._get_run_identity",
+                new_callable=AsyncMock,
+                return_value=("11111111-2222-3333-4444-555555555555", "test-user"),
+            ),
+            patch(f"{MODULE}._load_webhook_job", new_callable=AsyncMock, return_value=None),
+            patch(f"{MODULE}.finalize_run", new_callable=AsyncMock) as mock_finalize,
+            patch(f"{MODULE}._requeue_drained_runs", new_callable=AsyncMock) as mock_requeue,
+            patch(f"{MODULE}.settings") as mock_settings,
+        ):
+            mock_streaming.cleanup_run = AsyncMock()
+            mock_settings.worker.BG_JOB_TIMEOUT_SECS = 0.01
+            mock_settings.worker.WORKER_DRAIN_TIMEOUT = 0.05
+            job_task = asyncio.create_task(executor._execute_and_release(run_id, "worker-0", semaphore))
+            executor._job_tasks[job_task] = run_id
+            await asyncio.wait_for(reading.wait(), timeout=1)
+            await executor.stop()
+
+        mock_requeue.assert_awaited_once_with([run_id])
+        mock_finalize.assert_not_awaited()
+        mock_run_finalize.assert_not_awaited()
+        mock_streaming.cleanup_run.assert_not_awaited()
+        assert job_task.cancelled()
+        assert seen == [("requeue",)]
 
     @pytest.mark.asyncio
     async def test_stop_excludes_explicitly_cancelled_runs_from_requeue(self) -> None:

@@ -35,6 +35,7 @@ import structlog
 from sqlalchemy.exc import SQLAlchemyError
 
 from aegra_api.core.sse import format_sse_message
+from aegra_api.models.enums import TERMINAL_RUN_STATUSES
 from aegra_api.services.base_broker import BaseRunBroker
 from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_converter import EventConverter
@@ -67,7 +68,6 @@ class ThreadStreamRun(NamedTuple):
 # (all runs for None) plus the runs with the given ids, oldest first.
 ThreadStreamRunLister = Callable[[datetime | None, Collection[str]], Awaitable[list[ThreadStreamRun]]]
 
-_TERMINAL_RUN_STATUSES = frozenset({"success", "error", "timeout", "interrupted"})
 _POLL_INTERVAL_SECONDS = 0.25
 _POLL_RETRY_MAX_SECONDS = 5.0
 # How long a finished run's last events may still arrive: the executor saves the final status
@@ -221,7 +221,7 @@ class ThreadStream:
         if run.created_at is not None and (self._newest_created_at is None or run.created_at > self._newest_created_at):
             self._newest_created_at = run.created_at
         joined_live = initial and self._cursor is None
-        if run.status in _TERMINAL_RUN_STATUSES:
+        if run.status in TERMINAL_RUN_STATUSES:
             if joined_live:
                 return None  # finished before the client joined; the thread state has it
             if self._ended_before_cursor(run):
@@ -289,7 +289,7 @@ class ThreadStream:
                 continue
             delay = self._poll_interval
             # A run deleted before a worker took it is gone from the list and never publishes an end.
-            active = {run.run_id for run in runs if run.status not in _TERMINAL_RUN_STATUSES}
+            active = {run.run_id for run in runs if run.status not in TERMINAL_RUN_STATUSES}
             for run_id in followed:
                 deadline = None if run_id in active else self._tail_deadlines.pop(run_id, None)
                 if deadline is not None:
@@ -302,7 +302,7 @@ class ThreadStream:
     async def _send_history(self, run: ThreadStreamRun, *, initial: bool, joined_live: bool) -> _Tail | None:
         """Send a run's stored events, or only note them when joined live. Returns None after its end."""
         run_id = run.run_id
-        terminal = run.status in _TERMINAL_RUN_STATUSES
+        terminal = run.status in TERMINAL_RUN_STATUSES
         # A finished run's broker made here only to read its replay buffer is
         # dropped afterwards, so following old runs doesn't pile up brokers.
         made_here = broker_manager.get_broker(run_id) is None
@@ -335,7 +335,7 @@ class ThreadStream:
         """Send a run's live events until its end, or until a finished run had time to publish one."""
         run, sent, state = tail
         run_id = run.run_id
-        terminal = run.status in _TERMINAL_RUN_STATUSES
+        terminal = run.status in TERMINAL_RUN_STATUSES
         made_here = broker_manager.get_broker(run_id) is None
         broker = broker_manager.get_or_create_broker(run_id)
         try:

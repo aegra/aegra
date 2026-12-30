@@ -63,7 +63,8 @@ def test_clean_tool_name_falls_back_when_empty() -> None:
 
 
 def test_inline_json_schema_drops_header_annotations_only_from_schemas() -> None:
-    literals = {"enum": [{"x-mcp-header": "a"}], "default": {"x-mcp-header": "a"}}
+    literals = {"enum": [{"x-mcp-header": "a"}], "default": {"x-mcp-header": "a"}, "example": {"x-mcp-header": "a"}}
+    dependencies = {"dependentRequired": {"x-mcp-header": ["region"]}, "dependencies": {"x-mcp-header": ["region"]}}
     schema = {
         "type": "object",
         "properties": {
@@ -71,9 +72,11 @@ def test_inline_json_schema_drops_header_annotations_only_from_schemas() -> None
             "flag": {"type": "string", "x-mcp-header": True},
             "either": {"anyOf": [{"type": "string", "x-mcp-header": "E"}, {"type": "null"}]},
             "x-mcp-header": {"type": "string"},
+            "rows": {"type": "array", "items": {"type": "string", "x-mcp-header": "Row"}},
             "literal": literals,
         },
         "required": ["region", "x-mcp-header"],
+        **dependencies,
         "$defs": {"Region": {"type": "string", "x-mcp-header": "Region"}},
     }
     assert mcp_adapter.inline_json_schema(schema) == {
@@ -83,9 +86,11 @@ def test_inline_json_schema_drops_header_annotations_only_from_schemas() -> None
             "flag": {"type": "string"},
             "either": {"anyOf": [{"type": "string"}, {"type": "null"}]},
             "x-mcp-header": {"type": "string"},
+            "rows": {"type": "array", "items": {"type": "string"}},
             "literal": literals,
         },
         "required": ["region", "x-mcp-header"],
+        **dependencies,
     }
 
 

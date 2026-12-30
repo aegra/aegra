@@ -41,8 +41,7 @@ from aegra_api.services.langgraph_service import get_langgraph_service
 from aegra_api.services.run_cleanup import _CLEANUP_ERRORS, delete_thread_by_id
 from aegra_api.services.run_waiters import ERROR_KEY
 
-# SDK 2.x renamed the exception and takes lowlevel handlers in the ``Server`` constructor.
-# The lock holds 1.x, so the type checker cannot see the 2.x names.
+# SDK 2.x renamed these APIs, and the 1.x lock hides the new names from the type checker.
 # Result types need no branch: both majors accept and emit the camelCase wire names.
 try:
     from mcp.shared.exceptions import MCPError  # ty: ignore[unresolved-import]
@@ -54,6 +53,30 @@ else:
     _SDK_V2 = True
 
 logger = structlog.get_logger(__name__)
+
+# JSON Schema keywords whose value is a schema or a list of schemas.
+_SCHEMA_KEYWORDS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "allOf",
+        "anyOf",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "oneOf",
+        "prefixItems",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+# JSON Schema keywords whose value maps names to schemas.
+_SCHEMA_MAP_KEYWORDS = frozenset({"dependencies", "dependentSchemas", "patternProperties", "properties"})
 
 _current_user: contextvars.ContextVar[User | None] = contextvars.ContextVar("_mcp_current_user", default=None)
 
@@ -139,7 +162,7 @@ def parse_tools_cursor(cursor: str | None) -> int:
 def _drop_header_annotations(schema: Any) -> Any:
     """Remove ``x-mcp-header`` from a schema; it asks clients to send a header ``/mcp`` does not check.
 
-    A property with that name, and literal data that contains it, stay as they are.
+    Only subschemas are searched, so a property with that name and literal data that contains it stay.
     """
     if isinstance(schema, list):
         return [_drop_header_annotations(item) for item in schema]
@@ -149,12 +172,12 @@ def _drop_header_annotations(schema: Any) -> Any:
     for key, value in schema.items():
         if key == "x-mcp-header":
             continue
-        if key in ("const", "enum", "default", "examples"):
-            cleaned[key] = value
-        elif key in ("properties", "patternProperties", "dependentSchemas") and isinstance(value, dict):
+        if key in _SCHEMA_KEYWORDS:
+            cleaned[key] = _drop_header_annotations(value)
+        elif key in _SCHEMA_MAP_KEYWORDS and isinstance(value, dict):
             cleaned[key] = {name: _drop_header_annotations(child) for name, child in value.items()}
         else:
-            cleaned[key] = _drop_header_annotations(value)
+            cleaned[key] = value
     return cleaned
 
 

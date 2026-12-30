@@ -295,13 +295,15 @@ The exit of the factory's context manager sees the message every time, so read i
 
 ```python
 import asyncio
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from langgraph_sdk.runtime import ServerRuntime
 
 
 @asynccontextmanager
-async def graph(runtime: ServerRuntime):
+async def graph(runtime: ServerRuntime) -> AsyncIterator[Any]:
     try:
         yield build_graph()
     except asyncio.CancelledError as exc:

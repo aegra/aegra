@@ -1,0 +1,56 @@
+# Published to ghcr.io/aegra/aegra-base on each release. For local development, use ./Dockerfile.
+ARG PY_VERSION=3.12
+FROM ghcr.io/astral-sh/uv:0.10.0 AS uv
+
+# -----------------------------
+# Builder stage
+# -----------------------------
+FROM python:${PY_VERSION}-slim-bookworm AS builder
+
+COPY --from=uv /uv /bin/uv
+
+WORKDIR /build
+
+COPY pyproject.toml uv.lock ./
+COPY libs/ ./libs/
+
+RUN uv export --frozen --no-dev --no-emit-workspace --package aegra-cli \
+        --format=requirements-txt --output-file /dist/requirements.txt && \
+    uv build --wheel --package aegra-api --out-dir /dist && \
+    uv build --wheel --package aegra-cli --out-dir /dist
+
+# -----------------------------
+# Runtime stage
+# -----------------------------
+FROM python:${PY_VERSION}-slim-bookworm AS final
+
+LABEL org.opencontainers.image.title="aegra-base" \
+      org.opencontainers.image.description="Aegra server runtime: add aegra.json and your graphs" \
+      org.opencontainers.image.source="https://github.com/aegra/aegra" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+WORKDIR /app
+
+# Fixed numeric IDs let Kubernetes verify runAsNonRoot and set fsGroup.
+RUN addgroup --system --gid 10001 app && \
+    adduser --system --uid 10001 --ingroup app app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Mounts keep uv and the wheels out of the published layers.
+RUN --mount=type=bind,from=uv,source=/uv,target=/bin/uv \
+    --mount=type=bind,from=builder,source=/dist,target=/dist \
+    uv pip install --system --no-cache --compile-bytecode --require-hashes -r /dist/requirements.txt && \
+    uv pip install --system --no-cache --compile-bytecode --no-deps /dist/*.whl
+
+EXPOSE 2026
+
+USER 10001:10001
+
+CMD ["aegra", "serve"]

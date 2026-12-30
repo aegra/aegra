@@ -122,6 +122,55 @@ This runs uvicorn directly without starting PostgreSQL. You provide a running da
 | `--config` / `-c` | Auto-detected | Path to `aegra.json` |
 </Accordion>
 
+## Prebuilt base image
+
+Each release publishes `ghcr.io/aegra/aegra-base` with `aegra-api` and `aegra-cli` already installed, so your build only adds your own code. `aegra init` still generates a standalone `Dockerfile`; the base image is an alternative to it.
+
+| | |
+|---|---|
+| Tags | The release version without the `v`, and `latest` |
+| Platforms | `linux/amd64`, `linux/arm64` |
+| Python | 3.12 on Debian bookworm. The release notes give the exact version |
+| Packages | Installed into the system Python from Aegra's lockfile, without optional extras |
+| Working directory | `/app`, where `aegra.json` is read from |
+| User | `10001:10001` (non-root) |
+| Command | `aegra serve`, on port `2026` |
+
+The image contains no `aegra.json` and no graphs. If your graphs need no extra packages, mount them and run it as published:
+
+```bash
+docker run --env-file .env -p 2026:2026 \
+  -v ./aegra.json:/app/aegra.json:ro \
+  -v ./src:/app/src:ro \
+  ghcr.io/aegra/aegra-base:<version>
+```
+
+Otherwise, build on top of it. Switch to `root` to install packages, then back:
+
+```dockerfile
+FROM ghcr.io/aegra/aegra-base:<version>@sha256:<digest>
+
+USER root
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+USER 10001:10001
+
+COPY aegra.json ./
+COPY src/ ./src/
+```
+
+For production, pin the digest from the [release notes](https://github.com/aegra/aegra/releases). A tag can move; a digest cannot.
+
+Images are signed with [cosign](https://docs.sigstore.dev/) by the release workflow and carry SBOM and provenance attestations:
+
+```bash
+cosign verify ghcr.io/aegra/aegra-base@sha256:<digest> \
+  --certificate-identity https://github.com/aegra/aegra/.github/workflows/release.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+
+docker buildx imagetools inspect ghcr.io/aegra/aegra-base@sha256:<digest> --format '{{ json .SBOM }}'
+```
+
 ## Kubernetes
 
 Use `aegra serve` as the container command in your pod spec:

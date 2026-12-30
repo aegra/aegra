@@ -127,3 +127,45 @@ jobs:
           flags: aegra-cli
           name: aegra-cli
           fail_ci_if_error: false
+
+  # The release workflow publishes this image, so a broken build has to fail here first.
+  base-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: user
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: aegra
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -f deployments/docker/Dockerfile.base -t aegra-base:ci .
+
+      - name: Start server with a mounted config
+        run: |
+          echo '{"graphs": {}}' > "$RUNNER_TEMP/aegra.json"
+          docker run -d --name aegra --network host \
+            -e DATABASE_URL=postgresql://user:password@localhost:5432/aegra \
+            -e REDIS_BROKER_ENABLED=false \
+            -v "$RUNNER_TEMP/aegra.json:/app/aegra.json:ro" \
+            aegra-base:ci
+          curl -sSf --retry 30 --retry-delay 2 --retry-all-errors http://localhost:2026/ready
+
+      - name: Show server logs on failure
+        if: failure()
+        run: docker logs aegra

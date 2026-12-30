@@ -18,6 +18,7 @@ permissions:
 
 env:
   PYTHON_VERSION: "3.12"
+  IMAGE: ghcr.io/aegra/aegra-base
 
 jobs:
   # ---------------------------------------------------------------
@@ -204,6 +205,103 @@ jobs:
           name: ${{ steps.release-info.outputs.name }}
           generateReleaseNotes: true
           commit: ${{ github.sha }}
+
+  # ---------------------------------------------------------------
+  # Container image — only when both packages ship, since it holds both.
+  # Runs after the release so a registry failure cannot block it, and
+  # "Re-run failed jobs" can retry the image alone.
+  # ---------------------------------------------------------------
+  publish-image:
+    needs: [build-api, publish-api, publish-cli, create-release]
+    if: |
+      always() &&
+      inputs.package == 'both' &&
+      needs.publish-api.result == 'success' &&
+      needs.publish-cli.result == 'success' &&
+      needs.create-release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write  # Required to push to GHCR
+      id-token: write  # Required for cosign keyless signing
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      python: ${{ steps.python.outputs.version }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: sigstore/cosign-installer@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deployments/docker/Dockerfile.base
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.build-api.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.version=${{ needs.build-api.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Sign image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Read Python version
+        id: python
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          VERSION=$(docker run --rm "${IMAGE}@${DIGEST}" python -c 'import platform; print(platform.python_version())')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+  add-image-to-release-notes:
+    needs: [create-release, publish-image]
+    if: always() && needs.publish-image.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Required for editing the release
+
+    steps:
+      - name: Append image digest to release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+          DIGEST: ${{ needs.publish-image.outputs.digest }}
+          IMAGE_PYTHON: ${{ needs.publish-image.outputs.python }}
+        run: |
+          gh release view "$TAG" --json body --jq .body > notes.md
+          {
+            echo
+            echo "## Container image"
+            echo
+            echo "Python ${IMAGE_PYTHON}, \`linux/amd64\` and \`linux/arm64\`:"
+            echo
+            echo '```text'
+            echo "${IMAGE}:${TAG#v}@${DIGEST}"
+            echo '```'
+          } >> notes.md
+          gh release edit "$TAG" --notes-file notes.md
 
   # ---------------------------------------------------------------
   # Discord — a release made with GITHUB_TOKEN does not trigger

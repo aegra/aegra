@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from importlib.metadata import version
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,8 +25,9 @@ try:
     import httpx2
     from mcp import Client
     from mcp.client.streamable_http import streamable_http_client
-except ImportError:  # MCP SDK 1.x
-    Client = None
+except ImportError:
+    if not version("mcp").startswith("1."):
+        raise
 
 MCP_HEADERS: dict[str, str] = {
     "Content-Type": "application/json",
@@ -346,7 +348,7 @@ def test_tools_list_and_call_over_10000_same_named_assistants_return_quickly(
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(Client is None, reason="needs the MCP SDK 2.x client")
+@pytest.mark.skipif(version("mcp").startswith("1."), reason="needs the MCP SDK 2.x client")
 @pytest.mark.parametrize(("mode", "protocol"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])
 async def test_sdk_v2_client_lists_and_calls_tools(monkeypatch: pytest.MonkeyPatch, mode: str, protocol: str) -> None:
     """The stateless 2026-07-28 protocol and the older handshake both reach the caller's tools."""

@@ -320,6 +320,8 @@ class ThreadStream:
 
         # A run joined mid-way already sent its start event to whoever was watching then.
         tail = _Tail(run, set(), _RunState(_micros(run.created_at), started=joined_live and bool(stored)))
+        if initial and stored and self._lost_before(stored[0][0], tail.state):
+            self._report_gap()
         for event_id, raw in stored:
             if joined_live:
                 if _unwrap(raw)[0] == "end":
@@ -417,8 +419,15 @@ class ThreadStream:
     def _put_run_done(self, run_id: str, seq: int | None) -> None:
         self._put("metadata", {"status": "run_done", "run_id": run_id}, None if seq is None else seq + _RUN_DONE_SLOT)
 
+    def _lost_before(self, first_event_id: str, state: _RunState) -> bool:
+        """Whether Redis trimmed events past the cursor from the front of a long run's buffer."""
+        ordinal = extract_event_sequence(first_event_id)
+        if self._cursor is None or state.base is None or not _MAX_ORDINAL_STEP < ordinal < _FALLBACK_ORDINAL_FLOOR:
+            return False
+        return self._cursor < state.base + (ordinal - _MAX_ORDINAL_STEP) * _SEQ_SLOTS_PER_EVENT
+
     def _report_gap(self) -> None:
-        """A run that ended after the cursor has no events left: tell the client, once, to reload."""
+        """Events after the cursor are no longer stored: tell the client, once, to reload."""
         if not self._gap_sent:
             self._gap_sent = True
             self._queue.put_nowait(format_sse_message("gap", {"reason": "expired"}))

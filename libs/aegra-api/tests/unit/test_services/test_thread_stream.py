@@ -290,6 +290,28 @@ class TestJoining:
 
         assert frames == [{"event": "gap", "data": {"reason": "expired"}}]
 
+    @pytest.mark.parametrize("status", ["running", "success"])
+    @pytest.mark.parametrize(
+        ("read_to", "events"),
+        [
+            (3, ["gap", "values", "values", "metadata"]),
+            (99, ["values", "values", "metadata"]),
+            (101, ["values", "metadata"]),
+        ],
+    )
+    async def test_trimmed_buffer_is_a_gap_only_when_the_cursor_is_before_it(
+        self, manager: BrokerManager, status: str, read_to: int, events: list[str]
+    ) -> None:
+        """Redis keeps a run's latest events and numbers them in steps of two: here 101 and later are left."""
+        broker = manager.get_or_create_broker("run-1")
+        for ordinal, raw in ((101, ("values", {"n": 1})), (103, ("values", {"n": 2})), (105, ("end", {}))):
+            await broker.put(f"run-1_event_{ordinal}", raw)
+        runs = _Runs(("run-1", status, _T0, _T0 + timedelta(minutes=1)))
+        frames = await _take(_stream(runs, ["run_modes"], cursor=_BASE0 + read_to * 16), len(events))
+
+        assert [frame["event"] for frame in frames] == events
+        assert frames[-1]["data"] == {"status": "run_done", "run_id": "run-1"}
+
     async def test_expired_run_before_cursor_is_not_a_gap(self, manager: BrokerManager) -> None:
         reader = _Reader(_stream(_Runs(("run-1", "success", _T0)), ["lifecycle"], cursor=_BASE0 + 1))
         try:

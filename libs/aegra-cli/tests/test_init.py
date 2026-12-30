@@ -7,11 +7,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import pytest
 from click.testing import CliRunner
+from dotenv import dotenv_values
 
 import aegra_cli.commands.init  # noqa: F401 — ensure module is loaded
 from aegra_cli.cli import cli
 from aegra_cli.templates import (
+    fill_env_secrets,
     get_docker_compose,
     get_dockerfile,
     get_template_choices,
@@ -25,6 +28,36 @@ from aegra_cli.templates import (
 
 if TYPE_CHECKING:
     from pytest import MonkeyPatch
+
+
+def _service_block(compose: str, service: str) -> str:
+    """Lines of one top-level compose service, up to the next line at its indent or less."""
+    lines = compose.splitlines()
+    start = lines.index(f"  {service}:")
+    block: list[str] = []
+    for line in lines[start + 1 :]:
+        if line.strip() and len(line) - len(line.lstrip()) <= 2:
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+def _published_ports(service_block: str) -> list[str]:
+    mappings: list[str] = []
+    in_ports = False
+    for line in service_block.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        if stripped.startswith("ports:"):
+            in_ports = True
+            continue
+        if in_ports and stripped.startswith("- "):
+            mappings.append(stripped[2:].strip().strip('"'))
+            continue
+        if stripped:
+            in_ports = False
+    return mappings
 
 
 # ---------------------------------------------------------------------------
@@ -118,10 +151,51 @@ class TestTemplateRegistry:
         assert "test_app" in content
         assert "POSTGRES_USER" in content
 
+    def test_render_env_example_leaves_passwords_blank(self: TestTemplateRegistry) -> None:
+        content = render_env_example({"slug": "test_app"})
+        assert "_secret" not in content
+        assert "\nPOSTGRES_PASSWORD=\n" in content
+        assert "\nREDIS_PASSWORD=\n" in content
+
     def test_load_shared_gitignore(self: TestTemplateRegistry) -> None:
         content = load_shared_file("gitignore")
         assert "__pycache__" in content
         assert ".env" in content
+
+
+# ---------------------------------------------------------------------------
+# Generated secrets
+# ---------------------------------------------------------------------------
+
+
+class TestFillEnvSecrets:
+    def test_fills_blank_passwords_with_distinct_random_values(
+        self: TestFillEnvSecrets,
+    ) -> None:
+        filled = fill_env_secrets("POSTGRES_PASSWORD=\nREDIS_PASSWORD=\n")
+        values = dict(line.split("=", 1) for line in filled.splitlines())
+        assert len(values["POSTGRES_PASSWORD"]) >= 32
+        assert len(values["REDIS_PASSWORD"]) >= 32
+        assert values["POSTGRES_PASSWORD"] != values["REDIS_PASSWORD"]
+
+    def test_each_call_generates_new_values(self: TestFillEnvSecrets) -> None:
+        assert fill_env_secrets("POSTGRES_PASSWORD=\n") != fill_env_secrets("POSTGRES_PASSWORD=\n")
+
+    def test_values_are_safe_in_urls_and_compose(self: TestFillEnvSecrets) -> None:
+        value = fill_env_secrets("REDIS_PASSWORD=").split("=", 1)[1]
+        assert value.isalnum()
+
+    def test_keeps_existing_values_and_other_keys(self: TestFillEnvSecrets) -> None:
+        text = "POSTGRES_PASSWORD=mine\nREDIS_PASSWORD=theirs\nOPENAI_API_KEY=\n"
+        assert fill_env_secrets(text) == text
+
+    def test_ignores_commented_and_prefixed_keys(self: TestFillEnvSecrets) -> None:
+        text = "# POSTGRES_PASSWORD=\nMY_POSTGRES_PASSWORD=\n"
+        assert fill_env_secrets(text) == text
+
+    def test_fills_blank_line_with_trailing_whitespace(self: TestFillEnvSecrets) -> None:
+        filled = fill_env_secrets("POSTGRES_PASSWORD=  \n")
+        assert len(filled.strip().split("=", 1)[1]) >= 32
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +213,7 @@ class TestDockerGenerators:
 
     def test_docker_compose_keeps_container_db_port_fixed(self: TestDockerGenerators) -> None:
         compose = get_docker_compose("myapp")
-        assert '"${POSTGRES_PORT:-5432}:5432"' in compose
+        assert '"127.0.0.1:${POSTGRES_PORT:-5432}:5432"' in compose
         assert "- POSTGRES_PORT=5432" in compose
 
     def test_repository_compose_uses_host_port_only_for_publishing(
@@ -147,8 +221,48 @@ class TestDockerGenerators:
     ) -> None:
         root = Path(__file__).parents[3]
         compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
-        assert '"${POSTGRES_PORT:-5432}:5432"' in compose
+        assert '"127.0.0.1:${POSTGRES_PORT:-5432}:5432"' in compose
         assert "- POSTGRES_PORT=5432" in compose
+
+    def test_repository_compose_publishes_db_and_redis_on_loopback_only(
+        self: TestDockerGenerators,
+    ) -> None:
+        root = Path(__file__).parents[3]
+        compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+        for service in ("postgres", "redis"):
+            mappings = _published_ports(_service_block(compose, service))
+            assert mappings
+            for mapping in mappings:
+                assert mapping.startswith("127.0.0.1:"), f"{service}: {mapping}"
+
+    def test_docker_compose_has_no_default_or_slug_password(
+        self: TestDockerGenerators,
+    ) -> None:
+        compose = get_docker_compose("myapp")
+        assert "_secret" not in compose
+        assert "POSTGRES_PASSWORD:-" not in compose
+        assert "REDIS_PASSWORD:-" not in compose
+        assert compose.count("${POSTGRES_PASSWORD:?") == 2  # postgres + api
+
+    def test_docker_compose_binds_postgres_to_loopback(self: TestDockerGenerators) -> None:
+        postgres = _service_block(get_docker_compose("myapp"), "postgres")
+        mappings = _published_ports(postgres)
+        assert mappings == ["127.0.0.1:${POSTGRES_PORT:-5432}:5432"]
+
+    def test_docker_compose_does_not_publish_redis(self: TestDockerGenerators) -> None:
+        redis = _service_block(get_docker_compose("myapp"), "redis")
+        assert "ports:" not in redis
+
+    def test_docker_compose_redis_requires_password(self: TestDockerGenerators) -> None:
+        compose = get_docker_compose("myapp")
+        redis = _service_block(compose, "redis")
+        assert '"--requirepass", "${REDIS_PASSWORD:?' in redis
+        # Without REDISCLI_AUTH the healthcheck gets NOAUTH and Redis never turns healthy.
+        assert "REDISCLI_AUTH: ${REDIS_PASSWORD:?" in redis
+        assert "grep -q PONG" in redis
+        api = _service_block(compose, "myapp")
+        assert "- REDIS_URL=redis://:${REDIS_PASSWORD:?" in api
+        assert "@redis:6379/0" in api
 
     def test_docker_compose_has_api_service(self: TestDockerGenerators) -> None:
         compose = get_docker_compose("myapp")
@@ -174,7 +288,7 @@ class TestDockerGenerators:
         assert "myapp-redis" in compose
         assert "redis:7-alpine" in compose
         assert "REDIS_BROKER_ENABLED=true" in compose
-        assert "REDIS_URL=redis://redis:6379/0" in compose
+        assert "@redis:6379/0" in compose
 
     def test_docker_compose_api_depends_on_postgres_and_redis(self: TestDockerGenerators) -> None:
         compose = get_docker_compose("myapp")
@@ -414,15 +528,16 @@ class TestInitFileContents:
         slug = slugify("test-graph")
         assert config["graphs"][slug] == f"./src/{slug}/graph.py:graph"
 
+    @pytest.mark.parametrize("template", ["1", "2"])
     def test_pyproject_toml_has_aegra_dep(
-        self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path
+        self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path, template: str
     ) -> None:
         project_dir = tmp_path / "test-pyproject"
-        result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", "1"])
+        result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", template])
         assert result.exit_code == 0
 
         content = (project_dir / "pyproject.toml").read_text()
-        assert "aegra-cli" in content
+        assert "aegra-cli[mcp]>=" in content
         assert "langgraph" in content
         assert "langchain-openai" in content
         assert "langchain-anthropic" in content
@@ -484,6 +599,36 @@ class TestInitFileContents:
 
         content = (project_dir / ".env.example").read_text()
         assert "my_app" in content
+
+    def test_init_writes_env_with_random_passwords(
+        self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        project_dir = tmp_path / "support-bot"
+        result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", "1"])
+        assert result.exit_code == 0
+
+        env = dotenv_values(project_dir / ".env")
+        postgres_password = env["POSTGRES_PASSWORD"] or ""
+        redis_password = env["REDIS_PASSWORD"] or ""
+        assert len(postgres_password) >= 32
+        assert len(redis_password) >= 32
+        assert "support_bot" not in postgres_password
+        assert postgres_password != redis_password
+        example = dotenv_values(project_dir / ".env.example")
+        assert example["POSTGRES_PASSWORD"] == ""
+        assert example["REDIS_PASSWORD"] == ""
+
+    def test_two_projects_get_different_passwords(
+        self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        for name in ("a", "b"):
+            result = cli_runner.invoke(cli, ["init", str(tmp_path / name), "-t", "1", "-n", "x"])
+            assert result.exit_code == 0
+
+        env_a = dotenv_values(tmp_path / "a" / ".env")
+        env_b = dotenv_values(tmp_path / "b" / ".env")
+        assert env_a["POSTGRES_PASSWORD"] != env_b["POSTGRES_PASSWORD"]
+        assert env_a["REDIS_PASSWORD"] != env_b["REDIS_PASSWORD"]
 
     def test_gitignore_has_standard_entries(
         self: TestInitFileContents, cli_runner: CliRunner, tmp_path: Path
@@ -675,6 +820,25 @@ class TestInitEdgeCases:
         result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", "1", "--force"])
         assert result.exit_code == 0
         assert "CREATE" in result.output
+
+    def test_force_keeps_existing_env(
+        self: TestInitEdgeCases, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        project_dir = tmp_path / "keep-env"
+        cli_runner.invoke(cli, ["init", str(project_dir), "-t", "1"])
+        original = (project_dir / ".env").read_text(encoding="utf-8")
+
+        result = cli_runner.invoke(cli, ["init", str(project_dir), "-t", "1", "--force"])
+
+        assert result.exit_code == 0
+        assert (project_dir / ".env").read_text(encoding="utf-8") == original
+
+    def test_next_steps_do_not_copy_env_example_over_env(
+        self: TestInitEdgeCases, cli_runner: CliRunner, tmp_path: Path
+    ) -> None:
+        result = cli_runner.invoke(cli, ["init", str(tmp_path / "steps"), "-t", "1"])
+        assert result.exit_code == 0
+        assert "cp .env.example .env" not in result.output
 
     def test_shows_next_steps(
         self: TestInitEdgeCases, cli_runner: CliRunner, tmp_path: Path

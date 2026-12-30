@@ -267,7 +267,7 @@ Aegra is a drop-in replacement for LangSmith Deployments, so every request field
 ### Protocol Adapters
 The `adapters/` directory contains protocol bridge implementations that expose Aegra agents via additional protocols:
 
-- **MCP adapter** — Implements [Model Context Protocol](https://modelcontextprotocol.io/) at `POST /mcp` using the official `mcp` SDK (streamable HTTP, stateless JSON). Exposes each assistant the caller can see as an MCP tool (via assistant search + the same run path as `POST /runs/wait`). Enabled by default; disable via `aegra.json` (`http.disable_mcp`). Uses the same auth stack as the Agent Protocol endpoints.
+- **MCP adapter** — Implements [Model Context Protocol](https://modelcontextprotocol.io/) at `POST /mcp` using the official `mcp` SDK (streamable HTTP, stateless JSON). Exposes each assistant the caller can see as an MCP tool (via assistant search + the same run path as `POST /runs/wait`). Served when a compatible MCP SDK is installed, for example through the `mcp` extra. Disable it via `aegra.json` (`http.disable_mcp`). Uses the same auth stack as the Agent Protocol endpoints.
 
 ### Database Architecture
 The system uses two connection pools:
@@ -277,7 +277,7 @@ The system uses two connection pools:
 **URL format:** LangGraph requires `postgresql://` while SQLAlchemy uses `postgresql+asyncpg://`
 
 ### Configuration
-**aegra.json** defines graphs, auth, HTTP config, and store settings. See `docs/configuration.md` for full reference.
+**aegra.json** defines graphs, auth, HTTP config, and store settings. The reserved `extensions` key holds application-owned settings Aegra never interprets (read via `aegra_api.config.get_extensions()`). See `docs/configuration.md` for full reference.
 
 ### Graph Loading
 Agents are Python modules exporting a `graph` variable. This can be:

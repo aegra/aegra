@@ -96,6 +96,21 @@ async def test_delayed_start_is_rejected_and_starts_no_run() -> None:
 
 @pytest.mark.e2e
 @pytest.mark.asyncio
+async def test_strict_resume_is_rejected_and_starts_no_run() -> None:
+    client = get_e2e_client()
+    assistant_id = await _assistant_id(client)
+    thread = await client.threads.create()
+
+    with pytest.raises(httpx.HTTPStatusError) as exc_info:
+        await _start(client, "create", thread["thread_id"], assistant_id, strict_resume=True)
+
+    assert exc_info.value.response.status_code == 422
+    assert "strict_resume is not supported" in exc_info.value.response.text
+    assert await client.runs.list(thread["thread_id"]) == []
+
+
+@pytest.mark.e2e
+@pytest.mark.asyncio
 async def test_list_input_is_stored_and_returned_unchanged() -> None:
     """The run row keeps a non-object input as sent; this graph itself only takes an object."""
     client = get_e2e_client()

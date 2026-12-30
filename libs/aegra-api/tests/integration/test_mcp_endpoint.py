@@ -1,8 +1,8 @@
 """Integration tests for the MCP endpoint."""
 
 import json
-from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager
+import time
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,8 +12,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langgraph_sdk import Auth
 
-from aegra_api.adapters.mcp_adapter import mcp_lifespan, mount_mcp
+from aegra_api.adapters.mcp_adapter import mount_mcp
 from aegra_api.core import auth_handlers
+from aegra_api.core.route_merger import mcp_lifespan
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
 from aegra_api.services.assistant_service import AssistantService
@@ -30,14 +31,8 @@ _INIT_PARAMS: dict[str, Any] = {
 }
 
 
-@asynccontextmanager
-async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-    async with mcp_lifespan():
-        yield
-
-
 def _make_mcp_app(*, cors_config: dict[str, Any] | None = None) -> FastAPI:
-    app = FastAPI(lifespan=_lifespan)
+    app = FastAPI(lifespan=mcp_lifespan)
     mount_mcp(app, cors_config=cors_config or {"allow_origins": ["*"]})
     return app
 
@@ -136,7 +131,7 @@ def test_mcp_without_cors_config_accepts_only_loopback_origins(
     monkeypatch: pytest.MonkeyPatch, origin: str, expected: int
 ) -> None:
     monkeypatch.setattr("aegra_api.adapters.mcp_adapter.load_http_config", lambda: None)
-    app = FastAPI(lifespan=_lifespan)
+    app = FastAPI(lifespan=mcp_lifespan)
     mount_mcp(app)
     with (
         TestClient(app) as client,
@@ -300,3 +295,43 @@ def test_tools_call_create_run_handler_denies_via_http(monkeypatch: pytest.Monke
     # MCP INVALID_PARAMS
     assert data["error"].get("code") == -32602
     assert "Forbidden" in str(data["error"].get("message", ""))
+
+
+def test_tools_list_and_call_over_10000_same_named_assistants_return_quickly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assistants = [_assistant(assistant_id=f"aaaaaaaa-{i:06d}", name="x") for i in range(10_000)]
+
+    async def search_assistants(
+        self: AssistantService,
+        request: Any,
+        *,
+        sort_column: Any | None = None,
+        sort_asc: bool = False,
+    ) -> list[Assistant]:
+        return assistants[request.offset : request.offset + request.limit]
+
+    monkeypatch.setattr(AssistantService, "search_assistants", search_assistants)
+
+    app = _make_mcp_app()
+    with (
+        TestClient(app) as client,
+        patch(
+            "aegra_api.adapters.mcp_adapter._authenticate_scope",
+            new_callable=AsyncMock,
+            return_value=_auth_user(),
+        ),
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=_session_maker_mock()),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+    ):
+        _post_mcp(client, method="initialize", params=_INIT_PARAMS, req_id=1)
+        start = time.perf_counter()
+        list_resp = _post_mcp(client, method="tools/list", params={"cursor": "10100"}, req_id=2)
+        call_resp = _post_mcp(client, method="tools/call", params={"name": "missing", "arguments": {}}, req_id=3)
+        elapsed = time.perf_counter() - start
+
+    assert list_resp.status_code == 200, list_resp.text
+    assert _parse_mcp_response(list_resp)["result"]["tools"] == []
+    assert call_resp.status_code == 200, call_resp.text
+    assert _parse_mcp_response(call_resp)["error"]["code"] == -32602
+    assert elapsed < 5.0

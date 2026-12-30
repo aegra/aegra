@@ -45,7 +45,7 @@ aegra init
 
 # Follow the printed next steps:
 cd <your-project>
-cp .env.example .env     # Add your OPENAI_API_KEY to .env
+# Add your OPENAI_API_KEY to .env (init wrote it with random DB and Redis passwords)
 uv sync                  # Install dependencies
 uv run aegra dev         # Start PostgreSQL + dev server
 ```

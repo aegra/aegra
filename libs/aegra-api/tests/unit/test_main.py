@@ -2,14 +2,18 @@
 
 import importlib
 import json
+import re
+import sys
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
+from fastapi import FastAPI
 
 import aegra_api.main as main_module
-from aegra_api.config import ConfigError
+from aegra_api.config import ConfigError, HttpConfig
 from aegra_api.core import auth_middleware
 from aegra_api.observability.base import get_observability_manager
 from aegra_api.services import run_preparation, webhook_policy
@@ -541,3 +545,124 @@ async def test_redis_connect_failure_logs_url_without_credentials(
     assert logged_url == "redis+sentinel://a.example:26379,b.example:26379"
     assert "datapw" not in str(mock_logger.error.call_args)
     assert "sentpw" not in str(mock_logger.error.call_args)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("sdk_version", [None, "1.29.0", "2.3.0"])
+def test_mcp_unavailable(monkeypatch: pytest.MonkeyPatch, sdk_version: str | None) -> None:
+    def sdk_metadata(name: str) -> str:
+        if sdk_version is None:
+            raise main_module.PackageNotFoundError(name)
+        return sdk_version
+
+    monkeypatch.setattr(main_module, "version", sdk_metadata)
+    with patch.object(main_module, "logger") as mock_logger:
+        assert not main_module._mcp_enabled(None)
+    mock_logger.warning.assert_called_once()
+    assert "aegra-api[mcp]" in mock_logger.warning.call_args.args[0]
+    with pytest.raises(ConfigError, match="aegra-api"):
+        main_module._mcp_enabled({"disable_mcp": False})
+
+
+@pytest.mark.unit
+def test_mcp_disabled_skips_sdk_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "version", lambda name: pytest.fail("unexpected SDK lookup"))
+    with patch.object(main_module, "logger") as mock_logger:
+        assert not main_module._mcp_enabled({"disable_mcp": True})
+    mock_logger.warning.assert_not_called()
+
+
+@pytest.mark.unit
+def test_mcp_installed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+    assert main_module._mcp_enabled(None)
+    assert main_module._mcp_enabled({"disable_mcp": False})
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lifespan_events")
+async def test_mcp_session_starts_only_for_the_app_that_mounted_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+    config: HttpConfig = {"disable_mcp": False}
+    monkeypatch.setattr(main_module, "load_http_config", lambda: config)
+    with patch("aegra_api.adapters.mcp_adapter.StreamableHTTPSessionManager") as manager:
+        enabled = main_module.create_app()
+        config["disable_mcp"] = True
+        disabled = main_module.create_app()
+        manager.assert_called_once()
+        assert any(getattr(route, "path", None) == "/mcp" for route in enabled.routes)
+        assert all(getattr(route, "path", None) != "/mcp" for route in disabled.routes)
+
+        session = manager.return_value.run.return_value
+        async with main_module.lifespan(disabled):
+            session.__aenter__.assert_not_awaited()
+        async with main_module.lifespan(enabled):
+            session.__aenter__.assert_awaited_once()
+            session.__aexit__.assert_not_awaited()
+        session.__aexit__.assert_awaited_once()
+
+
+@pytest.fixture
+def broken_mcp_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report a compatible SDK while making the adapter module fail to import."""
+    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+    monkeypatch.setitem(sys.modules, "aegra_api.adapters.mcp_adapter", None)
+
+
+@pytest.mark.unit
+@pytest.mark.usefixtures("broken_mcp_adapter")
+def test_create_app_gives_install_hint_when_mcp_adapter_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(main_module, "load_http_config", lambda: None)
+
+    with pytest.raises(ConfigError, match=re.escape("aegra-api[mcp]")) as exc_info:
+        main_module.create_app()
+
+    assert isinstance(exc_info.value.__cause__, ImportError)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("lifespan_events")
+@pytest.mark.parametrize("layout", ["root-mount", "multiple-mounts", "host"])
+async def test_mcp_responds_when_lifespan_runs_on_an_embedding_app(
+    monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    monkeypatch.setattr(main_module, "load_http_config", lambda: None)
+    outer = FastAPI()
+    first = main_module.create_app()
+    if layout == "multiple-mounts":
+        nested = FastAPI()
+        nested.mount("/first", first)
+        nested.mount("/second", main_module.create_app())
+        outer.mount("/apps", nested)
+        outer.mount("/alias", first)
+        paths = ["/apps/first/mcp", "/apps/second/mcp", "/alias/mcp"]
+    elif layout == "host":
+        outer.router.host("localhost", first)
+        paths = ["/mcp"]
+    else:
+        outer.mount("/", first)
+        paths = ["/mcp"]
+    transport = httpx.ASGITransport(app=outer, raise_app_exceptions=False)
+
+    async with (
+        main_module.lifespan(outer),
+        httpx.AsyncClient(transport=transport, base_url="http://localhost") as client,
+    ):
+        for path in paths:
+            response = await client.post(
+                path,
+                headers={"Accept": "application/json, text/event-stream"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"},
+                    },
+                },
+            )
+            assert response.status_code == 200, response.text

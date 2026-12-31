@@ -22,4 +22,6 @@ async def test_sdk_reads_default_assistant_description(graph_id: str, expected: 
     assert assistant["description"] == expected
     active_version = next(version for version in versions if version["version"] == assistant["version"])
     assert active_version["description"] == expected
+    assert assistant["user_id"] == "system"
+    assert active_version["user_id"] == "system"
     elog("Default assistant description", assistant)

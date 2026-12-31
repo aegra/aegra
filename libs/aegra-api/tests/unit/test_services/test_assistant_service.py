@@ -1006,6 +1006,29 @@ class TestAssistantServiceVersionManagement:
         assert exc_info.value.status_code == 404
         assert "Version '999' for Assistant 'test-id' not found" in str(exc_info.value.detail)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", ["alice", "system"])
+    async def test_list_versions_reports_the_assistant_owner_not_the_caller(
+        self, assistant_service: AssistantService, owner: str
+    ) -> None:
+        stored = Mock()
+        stored.user_id = owner
+        version = Mock()
+        version.name = "Shared"
+        version.description = None
+        version.config = {}
+        version.context = {}
+        version.graph_id = "test-graph"
+        version.version = 1
+        version.created_at = datetime.now(UTC)
+        version.metadata_dict = {}
+        assistant_service.session.scalar.return_value = stored
+        assistant_service.session.scalars.return_value = DummyScalarResult([version])
+
+        versions = await assistant_service.list_assistant_versions("asst-1")
+
+        assert [v.user_id for v in versions] == [owner]
+
 
 class TestAssistantServiceSearch:
     """Test assistant search business logic"""

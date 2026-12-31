@@ -192,6 +192,8 @@ updated = await client.crons.update(
 
 Supported update fields: `schedule`, `enabled`, `input`, `config`, `metadata`, `timezone`, `durability`, `end_time`, `webhook`.
 
+On create and update, an `end_time` without a UTC offset is interpreted as UTC. Include an offset to specify a different instant. The cron's `timezone` applies to the schedule expression.
+
 The scheduler checks `end_time` after each firing and disables the cron once that time has passed, so a cron can still fire once after its `end_time`. Pass `end_time=None` to remove it, so the cron runs until you disable or delete it; leaving the argument out keeps the current end time. A cron already disabled by its end time stays disabled, so pass `enabled=True` as well to resume it:
 
 ```python

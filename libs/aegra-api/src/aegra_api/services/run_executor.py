@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from langchain_core.runnables.config import var_child_runnable_config
 
 from aegra_api.core.active_runs import active_runs, executing_runs
 from aegra_api.core.auth_ctx import with_auth_ctx
@@ -219,6 +220,15 @@ async def _stream_graph(job: RunJob, result: _GraphResult | None = None) -> _Gra
 
     Pass *result* to keep the values streamed so far when the run fails midway.
     """
+    # An in-process submission can copy the parent graph's metadata and tags into this task.
+    parent_config_token = var_child_runnable_config.set(None)
+    try:
+        return await _stream_graph_in_context(job, result)
+    finally:
+        var_child_runnable_config.reset(parent_config_token)
+
+
+async def _stream_graph_in_context(job: RunJob, result: _GraphResult | None) -> _GraphResult:
     run_config = _build_run_config(job)
     execution_input = _resolve_input(job)
     stream_modes = _resolve_stream_modes(job.execution.stream_mode)

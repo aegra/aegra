@@ -1,8 +1,14 @@
 """Unit tests for the OpenTelemetry provider."""
 
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from opentelemetry.sdk.environment_variables import (
+    OTEL_ATTRIBUTE_COUNT_LIMIT,
+    OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT,
+)
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from aegra_api.observability.otel import OpenTelemetryProvider, flush_otel_spans
 from aegra_api.observability.span_enrichment import RunIdAwareIdGenerator
@@ -249,6 +255,79 @@ class TestOpenTelemetryProviderSetup:
         mock_deps["trace"].set_tracer_provider.assert_called_with(mock_deps["tp"].return_value)
 
         mock_deps["lci"].return_value.instrument.assert_called_with(tracer_provider=mock_deps["tp"].return_value)
+
+    @pytest.mark.parametrize("unset_value", [None, "", "  "])
+    def test_setup_raises_span_attribute_limit_when_no_limit_variable_is_set(
+        self, mock_deps: dict[str, Any], monkeypatch: pytest.MonkeyPatch, unset_value: str | None
+    ) -> None:
+        for variable in (OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, OTEL_ATTRIBUTE_COUNT_LIMIT):
+            if unset_value is None:
+                monkeypatch.delenv(variable, raising=False)
+            else:
+                monkeypatch.setenv(variable, unset_value)
+        mock_deps["settings"].observability.OTEL_CONSOLE_EXPORT = True
+        provider = OpenTelemetryProvider()
+
+        provider.setup()
+
+        span_limits = mock_deps["tp"].call_args.kwargs["span_limits"]
+        assert span_limits.max_span_attributes == 10_000
+
+    @pytest.mark.parametrize("variable", [OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, OTEL_ATTRIBUTE_COUNT_LIMIT])
+    def test_setup_takes_span_attribute_limit_from_environment(
+        self, mock_deps: dict[str, Any], monkeypatch: pytest.MonkeyPatch, variable: str
+    ) -> None:
+        monkeypatch.delenv(OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, raising=False)
+        monkeypatch.delenv(OTEL_ATTRIBUTE_COUNT_LIMIT, raising=False)
+        monkeypatch.setenv(variable, "256")
+        mock_deps["settings"].observability.OTEL_CONSOLE_EXPORT = True
+        provider = OpenTelemetryProvider()
+
+        provider.setup()
+
+        span_limits = mock_deps["tp"].call_args.kwargs["span_limits"]
+        assert span_limits.max_span_attributes == 256
+
+
+class TestOpenTelemetryProviderSpanLimits:
+    """Tests that spans from the real tracer provider keep attributes past the SDK default of 128."""
+
+    def test_span_keeps_attribute_set_after_more_than_128_earlier_ones(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, raising=False)
+        monkeypatch.delenv(OTEL_ATTRIBUTE_COUNT_LIMIT, raising=False)
+        exporter = InMemorySpanExporter()
+        target = MagicMock(spec=BaseOtelTarget)
+        target.name = "Memory"
+        target.get_exporter.return_value = exporter
+        with (
+            patch("aegra_api.observability.otel.settings") as mock_settings,
+            patch("aegra_api.observability.otel.trace"),
+            patch("aegra_api.observability.otel.LangChainInstrumentor"),
+        ):
+            mock_settings.observability.OTEL_TARGETS = ""
+            mock_settings.observability.OTEL_CONSOLE_EXPORT = False
+            mock_settings.observability.OTEL_SERVICE_NAME = "test-service"
+            mock_settings.app.VERSION = "1.0.0"
+            mock_settings.app.ENV_MODE = "TEST"
+            provider = OpenTelemetryProvider()
+            provider.add_custom_target(target)
+            provider.setup()
+        tracer_provider = provider._tracer_provider
+        assert tracer_provider is not None
+
+        with tracer_provider.get_tracer("test").start_as_current_span("llm") as span:
+            for index in range(200):
+                span.set_attribute(f"llm.input_messages.{index}.message.content", "message")
+            span.set_attribute("llm.token_count.total", 18)
+        tracer_provider.force_flush()
+        tracer_provider.shutdown()
+
+        [finished] = exporter.get_finished_spans()
+        attributes = dict(finished.attributes or {})
+        assert len(attributes) == 201
+        assert attributes["llm.input_messages.0.message.content"] == "message"
+        assert attributes["llm.token_count.total"] == 18
+        assert finished.dropped_attributes == 0
 
 
 class TestOpenTelemetryProviderRuntime:

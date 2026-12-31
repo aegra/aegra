@@ -40,6 +40,10 @@ class LangGraphSerializer(Serializer):
                 if hasattr(task, "interrupts") and task.interrupts:
                     task_dict["interrupts"] = self.serialize(task.interrupts)
 
+                path = getattr(task, "path", None)
+                if path is not None:
+                    task_dict["path"] = self.serialize(path)
+
                 return task_dict
             else:
                 # Raw task data - serialize as-is but safely

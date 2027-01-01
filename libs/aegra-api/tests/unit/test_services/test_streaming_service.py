@@ -480,8 +480,10 @@ class TestStreamingService:
             "sse:run-123_event_4",
         ]
 
-    async def test_stream_live_dedup_window_eviction_advances_high_water(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Evicting old live IDs from the dedup window raises last_sent_sequence so they stay deduplicated."""
+    async def test_stream_live_dedup_window_eviction_preserves_replay_cutoff(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Evicting old live IDs does not raise the replay cutoff past an earlier gap."""
         monkeypatch.setattr("aegra_api.services.streaming_service._LIVE_DEDUP_WINDOW", 2)
         service = StreamingService()
         run = Run(
@@ -497,14 +499,16 @@ class TestStreamingService:
 
         mock_broker = MagicMock()
         mock_broker.is_finished.return_value = False
-        mock_broker.replay = AsyncMock(return_value=[])
+        mock_broker.replay = AsyncMock(return_value=[("run-123_event_1", ("values", {"n": 1}))])
 
         async def mock_aiter() -> AsyncGenerator[tuple[str, Any], None]:
-            yield "run-123_event_1", ("values", {"n": 1})
-            yield "run-123_event_2", ("values", {"n": 2})
-            yield "run-123_event_3", ("values", {"n": 3})  # evicts event_1 -> last_sent_sequence becomes 1
-            yield "run-123_event_1", ("values", {"n": 1})  # skipped via updated last_sent_sequence
-            yield "run-123_event_4", ("end", {"status": "success"})
+            yield "run-123_event_3", ("values", {"n": 3})
+            yield "run-123_event_4", ("values", {"n": 4})
+            yield "run-123_event_5", ("values", {"n": 5})  # evicts event_3 from sent_ids
+            yield "run-123_event_5", ("values", {"n": 5})  # duplicate in window still skipped
+            yield "run-123_event_1", ("values", {"n": 1})  # already replayed still skipped
+            yield "run-123_event_2", ("values", {"n": 2})  # earlier gap recovered after eviction
+            yield "run-123_event_6", ("end", {"status": "success"})
 
         mock_broker.aiter = mock_aiter
 
@@ -519,9 +523,11 @@ class TestStreamingService:
 
         assert events == [
             "sse:run-123_event_1",
-            "sse:run-123_event_2",
             "sse:run-123_event_3",
             "sse:run-123_event_4",
+            "sse:run-123_event_5",
+            "sse:run-123_event_2",
+            "sse:run-123_event_6",
         ]
 
     async def test_interrupt_run_delegates_to_broker_manager(self) -> None:

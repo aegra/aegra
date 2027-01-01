@@ -176,8 +176,7 @@ class StreamingService:
                 return
 
             # Skip events already replayed (<= last_sent_sequence) or already sent live.
-            # Keep last_sent_sequence at the replayed/evicted high-water mark so an earlier
-            # event recovered from terminal replay after a later live event is not dropped.
+            # Keep last_sent_sequence at the replay cutoff so eviction never hides earlier gaps.
             current_sequence = extract_event_sequence(event_id)
             if current_sequence <= last_sent_sequence or event_id in sent_ids:
                 continue
@@ -188,9 +187,7 @@ class StreamingService:
                 sent_ids.add(event_id)
                 sent_order.append(event_id)
                 if len(sent_order) > _LIVE_DEDUP_WINDOW:
-                    evicted = sent_order.popleft()
-                    sent_ids.discard(evicted)
-                    last_sent_sequence = max(last_sent_sequence, extract_event_sequence(evicted))
+                    sent_ids.discard(sent_order.popleft())
 
     async def interrupt_run(self, run_id: str, *, emit_end_event: bool = True) -> bool:
         """Interrupt a running execution.

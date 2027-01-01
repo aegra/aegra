@@ -100,20 +100,16 @@ class StreamingService:
         """
         run_id = run.run_id
         try:
-            # Replay stored events first
-            last_sent_sequence = 0
-            if last_event_id:
-                last_sent_sequence = extract_event_sequence(last_event_id)
+            # Replay stored events first; keep resume boundary separate from replayed IDs.
+            last_sent_sequence = extract_event_sequence(last_event_id) if last_event_id else 0
+            replayed_ids: set[str] = set()
 
             async for event_id, sse_event in self._replay_stored_events(run_id, last_event_id):
-                # Track the highest replayed sequence for live dedup
-                replayed_seq = extract_event_sequence(event_id)
-                if replayed_seq > last_sent_sequence:
-                    last_sent_sequence = replayed_seq
+                replayed_ids.add(event_id)
                 yield sse_event
 
             # Stream live events if run is still active
-            async for sse_event in self._stream_live_events(run, last_sent_sequence):
+            async for sse_event in self._stream_live_events(run, last_sent_sequence, replayed_ids=replayed_ids):
                 yield sse_event
 
         except asyncio.CancelledError:
@@ -143,7 +139,13 @@ class StreamingService:
             if sse_event:
                 yield event_id, sse_event
 
-    async def _stream_live_events(self, run: Run, last_sent_sequence: int) -> AsyncIterator[str]:
+    async def _stream_live_events(
+        self,
+        run: Run,
+        last_sent_sequence: int,
+        *,
+        replayed_ids: set[str] | None = None,
+    ) -> AsyncIterator[str]:
         """Stream live events from broker."""
         run_id = run.run_id
         broker = broker_manager.get_broker(run_id)
@@ -156,6 +158,7 @@ class StreamingService:
             broker = broker_manager.get_or_create_broker(run_id)
 
         events = aiter(broker.aiter())
+        replayed = replayed_ids or set()
         sent_ids: set[str] = set()
         sent_order: deque[str] = deque()
         while True:
@@ -175,10 +178,9 @@ class StreamingService:
                 yield create_end_event(status=run.status)
                 return
 
-            # Skip events already replayed (<= last_sent_sequence) or already sent live.
-            # Keep last_sent_sequence at the replay cutoff so eviction never hides earlier gaps.
+            # Skip events before the resume boundary or already delivered in replay/live.
             current_sequence = extract_event_sequence(event_id)
-            if current_sequence <= last_sent_sequence or event_id in sent_ids:
+            if current_sequence <= last_sent_sequence or event_id in replayed or event_id in sent_ids:
                 continue
 
             sse_event = await self._convert_raw_to_sse(event_id, raw_event)

@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
@@ -621,7 +622,8 @@ class TestRedisRunBroker:
         async def poll(**_kwargs: Any) -> dict[str, str] | None:
             try:
                 return await asyncio.wait_for(messages.get(), 0.01)
-            except TimeoutError:
+            except TimeoutError as exc:
+                logging.getLogger(__name__).debug("Test poll timed out waiting for message: %s", exc)
                 return None
 
         client = MagicMock(

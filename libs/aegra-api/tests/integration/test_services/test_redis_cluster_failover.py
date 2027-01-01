@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -23,6 +24,7 @@ from aegra_api.utils import extract_event_sequence
 from tests.fixtures.fake_redis_cluster import HOST, FakeNode, FakeRedisCluster
 
 _SOCKET_TIMEOUT = 0.2
+logger = logging.getLogger(__name__)
 # Far above what a bounded client needs, far below the "forever" these tests guard against.
 _DEADLINE = 15
 
@@ -176,7 +178,8 @@ async def test_healthy_shard_stays_reachable_when_two_other_primaries_fail(
         for attempt in range(len(cluster.layout)):
             try:
                 value = await client.get(keys[healthy.port])
-            except REDIS_ERRORS:
+            except REDIS_ERRORS as exc:
+                logger.debug("Retrying healthy shard lookup after %s", exc)
                 if attempt == len(cluster.layout) - 1:
                     raise
             else:

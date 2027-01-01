@@ -5,6 +5,7 @@ Speaks just enough RESP2 for redis-py's cluster client, so failover tests need n
 
 import asyncio
 import json
+import logging
 import math
 from collections import Counter, defaultdict
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ from aegra_api.services.redis_broker import _CLUSTER_COUNTER_SCRIPT, _CLUSTER_ME
 from aegra_api.utils import extract_event_sequence
 
 HOST = "127.0.0.1"
+logger = logging.getLogger(__name__)
 _KEYED_COMMANDS = ("INCR", "INCRBY", "EXPIRE", "RPUSH", "LTRIM", "LRANGE", "GET", "BLPOP")
 
 
@@ -184,7 +186,8 @@ class FakeNode:
                 writer.write(reply)
                 asking = command == "ASKING"
                 await writer.drain()
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (ConnectionError, asyncio.IncompleteReadError) as exc:
+            logger.debug("FakeNode client disconnected on port %d: %s", self.port, exc)
             return
         finally:
             self._writers.discard(writer)

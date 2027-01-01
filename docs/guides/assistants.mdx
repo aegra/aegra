@@ -130,6 +130,8 @@ versions = await client.assistants.get_versions(assistant_id)
 await client.assistants.set_latest(assistant_id, version=2)
 ```
 
+Every version reports the assistant's owner as its `user_id`, the same value `client.assistants.get` returns, so the versions of a default assistant report `system`.
+
 ## Graph schemas
 
 Retrieve the schemas for an assistant's graph:

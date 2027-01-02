@@ -136,14 +136,19 @@ class ThreadEventSession:
         with no surviving events drains silently; one whose events survived
         but whose end frame was lost gets a synthesized terminal.
         """
-        broker = broker_manager.get_or_create_broker(run_id)
+        # A historical run has no producer left to mark a new broker finished.
+        terminal = run_status in TERMINAL_RUN_STATUSES
+        broker = broker_manager.get_replay_broker(run_id) if terminal else broker_manager.get_or_create_broker(run_id)
+        if broker is None:
+            return
+
         seen: set[str] = set()
         self._sent_interrupts = set()
         self._current_graph = graph_name
         self._open_namespaces = {}
 
         replayed = await broker.replay(None)
-        if run_status in TERMINAL_RUN_STATUSES and not replayed:
+        if terminal and not replayed:
             return
 
         for envelope in self._emit([("lifecycle", self._root_lifecycle("running"), [])], f"{run_id}:running"):
@@ -156,7 +161,7 @@ class ThreadEventSession:
             if _is_terminal(raw_event):
                 return
 
-        if run_status in TERMINAL_RUN_STATUSES:
+        if terminal:
             for envelope in self._project(f"{run_id}:status-end", ("end", {"status": run_status})):
                 yield envelope
             return

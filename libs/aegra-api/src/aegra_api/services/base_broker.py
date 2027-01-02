@@ -64,6 +64,10 @@ class BaseBrokerManager(ABC):
     def get_broker(self, run_id: str) -> BaseRunBroker | None:
         """Get an existing broker or None"""
 
+    def get_replay_broker(self, run_id: str) -> BaseRunBroker | None:
+        """Look up a finished run's replay buffer without registering a new broker."""
+        return self.get_broker(run_id)
+
     @abstractmethod
     def cleanup_broker(self, run_id: str) -> None:
         """Clean up a broker for a run"""

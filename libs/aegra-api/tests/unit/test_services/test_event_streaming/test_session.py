@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import Iterator
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -14,7 +15,7 @@ from aegra_api.services.event_streaming.session import (
     ThreadEventSession,
     validate_channels,
 )
-from aegra_api.services.redis_broker import _deserialize_payload, _serialize_payload
+from aegra_api.services.redis_broker import RedisBrokerManager, _deserialize_payload, _serialize_payload, redis_manager
 
 
 @pytest.fixture
@@ -643,8 +644,11 @@ class TestExpiredBrokerBackstop:
     """A historical run whose broker events expired must not wedge the stream:
     the persisted run status drains it instead of tailing an empty broker forever."""
 
-    async def test_terminal_run_with_empty_broker_drains_silently(self, manager: BrokerManager) -> None:
-        # run-old: success in DB, broker events long gone (empty recreated broker).
+    @pytest.mark.parametrize("since", [None, 0])
+    async def test_terminal_run_with_empty_broker_drains_silently(
+        self, manager: BrokerManager, since: int | None
+    ) -> None:
+        # run-old: success in DB, broker events long gone.
         # run-new: live events. Without the status backstop, run-old wedges forever.
         await _seed(
             manager, "run-new", [("values", _protocol_event("values", {"a": 1})), ("end", {"status": "success"})]
@@ -656,11 +660,33 @@ class TestExpiredBrokerBackstop:
                     channels={"values", "lifecycle"},
                     run_ids=("run-old", "run-new"),
                     statuses={"run-old": "success", "run-new": "success"},
+                    since=since,
                 )
             ),
             timeout=2.0,
         )
         assert [e["method"] for e in events] == ["lifecycle", "values", "lifecycle"]
+        assert manager.get_broker("run-old") is None
+        assert manager.get_broker("run-new") is not None
+
+    async def test_terminal_run_replays_redis_history_without_registering_a_broker(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manager = RedisBrokerManager()
+        monkeypatch.setattr(session_module, "broker_manager", manager)
+        client = AsyncMock()
+        client.lrange.return_value = [
+            json.dumps({"event_id": "run-old_event_1", "payload": ["values", _protocol_event("values", {"a": 1})]})
+        ]
+        monkeypatch.setattr(redis_manager, "get_client", lambda: client)
+
+        session = _make_session(
+            "t1", channels={"values"}, run_ids=("run-old",), statuses={"run-old": "success"}, since=1
+        )
+        events = await asyncio.wait_for(_collect(session), timeout=2.0)
+
+        assert [event["params"]["data"] for event in events] == [{"a": 1}]
+        assert manager.get_broker("run-old") is None
 
     async def test_terminal_run_with_lost_end_frame_gets_synthesized_terminal(self, manager: BrokerManager) -> None:
         # Events survived but the end frame was lost — client still needs closure.

@@ -97,17 +97,31 @@ class TestThreadAuthorization:
                 (await client.delete(path)).raise_for_status()
 
     @pytest.mark.asyncio
-    async def test_thread_state_update_returns_404_for_a_non_matching_team(self) -> None:
+    async def test_thread_state_update_applies_team_filter(self) -> None:
         owner = get_auth_headers(get_auth_token("alice", team_id="team456"))
         other_team = get_auth_headers(get_auth_token("alice", team_id="team789"))
         async with httpx.AsyncClient(base_url=get_server_url(), headers=owner, timeout=10.0) as client:
-            created = (await client.post("/threads", json={})).raise_for_status().json()
+            created = (
+                (await client.post("/threads", json={"metadata": {"graph_id": "stress_test"}}))
+                .raise_for_status()
+                .json()
+            )
             path = f"/threads/{created['thread_id']}"
+            state_path = f"{path}/state"
 
             try:
-                denied = await client.post(f"{path}/state", headers=other_team, json={"values": {"count": 1}})
+                allowed = await client.post(state_path, json={"values": {"step_count": 1}, "as_node": "respond"})
+                assert allowed.status_code == 200, allowed.text
+                state = (await client.get(state_path)).raise_for_status().json()
+                assert state["values"]["step_count"] == 1
+                assert state["checkpoint"]["checkpoint_id"] == allowed.json()["checkpoint"]["checkpoint_id"]
+
+                denied = await client.post(
+                    state_path, headers=other_team, json={"values": {"step_count": 2}, "as_node": "respond"}
+                )
                 assert denied.status_code == 404, denied.text
                 assert denied.json()["message"] == f"Thread '{created['thread_id']}' not found"
+                assert (await client.get(state_path)).raise_for_status().json() == state
             finally:
                 (await client.delete(path)).raise_for_status()
 

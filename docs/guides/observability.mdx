@@ -69,6 +69,14 @@ OTEL_CONSOLE_EXPORT=true
     # Optional headers (comma-separated key=value pairs)
     OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>,X-Custom=Value"
     ```
+
+    For example, to send traces to [LangWatch](https://langwatch.ai/docs/integration/opentelemetry/guide):
+
+    ```bash
+    OTEL_TARGETS="GENERIC"
+    OTEL_EXPORTER_OTLP_ENDPOINT=https://app.langwatch.ai/api/otel/v1/traces
+    OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <LANGWATCH_API_KEY>"
+    ```
   </Tab>
 </Tabs>
 

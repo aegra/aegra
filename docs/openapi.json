@@ -5097,6 +5097,18 @@
             "title": "After Seconds",
             "description": "Delayed start is not supported yet: runs start at once, and a value above 0 returns 422."
           },
+          "strict_resume": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Strict Resume",
+            "description": "Strict resume is not supported yet: unmatched resume answers are not refused, and true returns 422."
+          },
           "stream_resumable": {
             "anyOf": [
               {

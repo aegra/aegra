@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -25,9 +26,12 @@ from aegra_api.adapters.mcp_adapter import (
     short_assistant_suffix,
     tool_name_for_assistant,
 )
+from aegra_api.core.orm import Thread as ThreadORM
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
+from aegra_api.services import thread_hooks
 from aegra_api.services.run_waiters import ERROR_KEY
+from aegra_api.services.thread_hooks import ThreadDeletedEvent, ThreadHookDispatcher
 
 
 def _assistant(*, assistant_id: str = "a1", name: str = "Support Bot", graph_id: str = "agent") -> Assistant:
@@ -403,6 +407,67 @@ async def test_call_tool_for_user_closes_session_before_wait() -> None:
     assert result.isError is False
     assert json.loads(result.content[0].text) == {"ok": True}
     assert order == ["session_exit", "wait_for_run"]
+
+
+@pytest.mark.asyncio
+async def test_call_tool_for_user_cleanup_reaches_the_thread_deleted_hook(monkeypatch: pytest.MonkeyPatch) -> None:
+    """tools/call deletes its thread through delete_thread_by_id, so a configured thread_deleted hook gets the thread."""
+    user = User(identity="alice", is_authenticated=True, permissions=[])
+    service = MagicMock()
+    service.search_assistants = AsyncMock(return_value=[_assistant(name="agent")])
+    lookup_session = MagicMock()
+    lookup_session.__aenter__ = AsyncMock(return_value=MagicMock())
+    lookup_session.__aexit__ = AsyncMock(return_value=False)
+    run_threads: list[str] = []
+
+    async def _fake_wait(thread_id: str, *_args: Any, **_kwargs: Any) -> StreamingResponse:
+        run_threads.append(thread_id)
+
+        async def _body() -> AsyncIterator[bytes]:
+            yield json.dumps({"ok": True}).encode()
+
+        return StreamingResponse(_body(), media_type="application/json")
+
+    def _stored_thread(_stmt: object) -> ThreadORM:
+        return ThreadORM(thread_id=run_threads[0], user_id="alice", status="idle", metadata_json={"box": "1"})
+
+    def _deleted_row(_stmt: object) -> MagicMock:
+        # Result.first() is synchronous.
+        return MagicMock(first=MagicMock(return_value=(run_threads[0], "alice", {"box": "1"})))
+
+    cleanup_session = AsyncMock()
+    cleanup_session.scalars.return_value = MagicMock(all=MagicMock(return_value=[]))
+    cleanup_session.scalar.side_effect = _stored_thread
+    cleanup_session.execute.side_effect = _deleted_row
+    cleanup_maker = MagicMock()
+    cleanup_maker.return_value.__aenter__ = AsyncMock(return_value=cleanup_session)
+    cleanup_maker.return_value.__aexit__ = AsyncMock(return_value=False)
+    db = MagicMock()
+    db.get_checkpointer.return_value = AsyncMock()
+
+    events: list[ThreadDeletedEvent] = []
+
+    async def _hook(event: ThreadDeletedEvent) -> None:
+        events.append(event)
+
+    dispatcher = ThreadHookDispatcher()
+    dispatcher.configure(_hook)
+    monkeypatch.setattr(thread_hooks, "thread_hook_dispatcher", dispatcher)
+
+    with (
+        patch("aegra_api.adapters.mcp_adapter._get_session_maker", return_value=MagicMock(return_value=lookup_session)),
+        patch("aegra_api.adapters.mcp_adapter.get_langgraph_service", return_value=MagicMock()),
+        patch("aegra_api.adapters.mcp_adapter.AssistantService", return_value=service),
+        patch("aegra_api.adapters.mcp_adapter.wait_for_run", new_callable=AsyncMock, side_effect=_fake_wait),
+        patch("aegra_api.services.run_cleanup._get_session_maker", return_value=cleanup_maker),
+        patch("aegra_api.services.run_cleanup.db_manager", db),
+    ):
+        result = await mcp_adapter._call_tool_for_user(user, "agent", {"messages": []})
+    await dispatcher.stop()
+
+    assert result.isError is False
+    cleanup_session.commit.assert_awaited_once()
+    assert events == [{"thread_id": run_threads[0], "user_id": "alice", "metadata": {"box": "1"}}]
 
 
 @pytest.mark.asyncio

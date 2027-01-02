@@ -63,7 +63,7 @@ asyncio.run(main())
 ## How It Works
 
 1. **`tools/list`** — runs assistant search as the authenticated user (paginated; cursor is a string offset). Tool names are assistant names cleaned to MCP’s allowed character set. Duplicate names get a short `assistant_id` suffix so list and call stay consistent.
-2. **`tools/call`** — resolves the tool name to an assistant the user can see, then runs it like `POST /runs/wait` (ephemeral thread, same auth chain, wait, cleanup).
+2. **`tools/call`** — resolves the tool name to an assistant the user can see, then runs it like `POST /runs/wait` (ephemeral thread, same auth chain, wait, cleanup). Deleting that thread calls a configured [`hooks.thread_deleted`](/reference/configuration#hooks).
 3. **Auth** — `/mcp` uses the same Aegra auth backend as the Agent Protocol routes. When auth is configured, unauthenticated requests get `401`.
 4. **Transport** — `POST` only (GET/DELETE → `405`). Origin must be absent, be loopback, or match an origin you list in `http.cors.allow_origins` / `allow_origin_regex`; otherwise `403`. The CORS default of `*` does not apply here, so with no `cors` block, pages on other hosts cannot call `/mcp`. Set `"allow_origins": ["*"]` explicitly to allow every origin.
 

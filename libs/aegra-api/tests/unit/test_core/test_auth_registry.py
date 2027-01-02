@@ -190,6 +190,7 @@ _SPEC_TUPLES: dict[tuple[str, str], tuple[str, str]] = {
     ("PATCH", "/threads/{thread_id}"): ("threads", "update"),
     ("DELETE", "/threads/{thread_id}"): ("threads", "delete"),
     ("GET", "/threads/{thread_id}/state"): ("threads", "read"),
+    ("GET", "/threads/{thread_id}/stream"): ("threads", "read"),
     ("POST", "/threads/{thread_id}/state"): ("threads", "update"),
     ("GET", "/threads/{thread_id}/state/{checkpoint_id}"): ("threads", "read"),
     # POST checkpoint is a read that carries its config in the body (not a write).

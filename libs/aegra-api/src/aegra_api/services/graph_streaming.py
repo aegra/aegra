@@ -4,6 +4,7 @@ This module provides streaming functionality for LangGraph graph executions,
 handling message accumulation, event processing, and multiple stream modes.
 """
 
+import re
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing
@@ -28,6 +29,7 @@ from langgraph.errors import (
     InvalidUpdateError,
 )
 from langgraph.pregel.debug import CheckpointPayload, TaskResultPayload
+from langgraph.types import Command
 from pydantic import ValidationError
 from pydantic.v1 import ValidationError as ValidationErrorLegacy
 
@@ -198,6 +200,10 @@ async def stream_graph_events(
         "metadata",
         {"run_id": run_id, "attempt": config.get("metadata", {}).get("run_attempt", 1)},
     )
+    # Tells the thread's other clients which interrupts this run answers before
+    # the graph starts, so they stop offering them (the Agent Server's event).
+    if isinstance(input_data, Command) and _keyed_by_interrupt_id(input_data.resume):
+        yield ("interrupts", {"run_id": run_id, "answered": sorted(input_data.resume)})
 
     # Stream execution using appropriate method
     if use_astream_events:
@@ -484,3 +490,15 @@ EXPECTED_ERRORS = (
     ValidationError,
     ValidationErrorLegacy,
 )
+
+
+_INTERRUPT_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _keyed_by_interrupt_id(resume: Any) -> bool:
+    """Whether a resume value answers interrupts by id rather than as one answer."""
+    return (
+        isinstance(resume, dict)
+        and bool(resume)
+        and all(isinstance(key, str) and _INTERRUPT_ID.fullmatch(key) for key in resume)
+    )

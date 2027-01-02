@@ -804,6 +804,18 @@ class TestSetupDependencies:
         # Should not raise
         service._setup_dependencies()
 
+    def test_setup_dependencies_null_dependencies(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A null `dependencies` adds nothing, as an absent or empty one does."""
+        service = LangGraphService()
+        service.config = {"graphs": {}, "dependencies": None}
+        service.config_path = Path("aegra.json")
+        monkeypatch.setattr(sys, "path", list(sys.path))
+        before = list(sys.path)
+
+        service._setup_dependencies()
+
+        assert sys.path == before
+
     def test_setup_dependencies_no_duplicates(self, tmp_path):
         """Test that paths are not added twice to sys.path"""
         import sys

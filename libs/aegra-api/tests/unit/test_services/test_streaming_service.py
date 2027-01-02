@@ -437,6 +437,146 @@ class TestStreamingService:
             assert len(events) == 4
             assert events == ["sse5", "sse6", "sse7", "sse8"]
 
+    async def test_stream_delivers_earlier_recovered_event_after_later_live_event(self) -> None:
+        """An event missed on live pub/sub and recovered at terminal replay is not dropped."""
+        service = StreamingService()
+        run = Run(
+            run_id="run-123",
+            status="running",
+            user_id="user-1",
+            thread_id="thread-1",
+            assistant_id="agent",
+            input={"message": "hello"},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+
+        mock_broker = MagicMock()
+        mock_broker.is_finished.return_value = False
+        mock_broker.replay = AsyncMock(return_value=[("run-123_event_1", ("values", {"n": 1}))])
+
+        async def mock_aiter() -> AsyncGenerator[tuple[str, Any], None]:
+            # Event 3 arrives live while event 2 failed live publish; terminal recovery yields event 2 + end.
+            yield "run-123_event_3", ("values", {"n": 3})
+            yield "run-123_event_3", ("values", {"n": 3})  # duplicate live delivery still skipped
+            yield "run-123_event_2", ("values", {"n": 2})
+            yield "run-123_event_4", ("end", {"status": "success"})
+
+        mock_broker.aiter = mock_aiter
+
+        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
+            mock_manager.get_or_create_broker.return_value = mock_broker
+            mock_manager.get_broker.return_value = mock_broker
+            service._convert_raw_to_sse = AsyncMock(  # type: ignore[assignment]
+                side_effect=lambda eid, _raw: f"sse:{eid}"
+            )
+
+            events = [event async for event in service.stream_run_execution(run)]
+
+        assert events == [
+            "sse:run-123_event_1",
+            "sse:run-123_event_3",
+            "sse:run-123_event_2",
+            "sse:run-123_event_4",
+        ]
+
+    async def test_stream_live_dedup_window_eviction_preserves_replay_cutoff(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Evicting old live IDs does not raise the replay cutoff past an earlier gap."""
+        monkeypatch.setattr("aegra_api.services.streaming_service._LIVE_DEDUP_WINDOW", 2)
+        service = StreamingService()
+        run = Run(
+            run_id="run-123",
+            status="running",
+            user_id="user-1",
+            thread_id="thread-1",
+            assistant_id="agent",
+            input={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+
+        mock_broker = MagicMock()
+        mock_broker.is_finished.return_value = False
+        mock_broker.replay = AsyncMock(return_value=[("run-123_event_1", ("values", {"n": 1}))])
+
+        async def mock_aiter() -> AsyncGenerator[tuple[str, Any], None]:
+            yield "run-123_event_3", ("values", {"n": 3})
+            yield "run-123_event_4", ("values", {"n": 4})
+            yield "run-123_event_5", ("values", {"n": 5})  # evicts event_3 from sent_ids
+            yield "run-123_event_5", ("values", {"n": 5})  # duplicate in window still skipped
+            yield "run-123_event_1", ("values", {"n": 1})  # already replayed still skipped
+            yield "run-123_event_2", ("values", {"n": 2})  # earlier gap recovered after eviction
+            yield "run-123_event_6", ("end", {"status": "success"})
+
+        mock_broker.aiter = mock_aiter
+
+        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
+            mock_manager.get_or_create_broker.return_value = mock_broker
+            mock_manager.get_broker.return_value = mock_broker
+            service._convert_raw_to_sse = AsyncMock(  # type: ignore[assignment]
+                side_effect=lambda eid, _raw: f"sse:{eid}"
+            )
+
+            events = [event async for event in service.stream_run_execution(run)]
+
+        assert events == [
+            "sse:run-123_event_1",
+            "sse:run-123_event_3",
+            "sse:run-123_event_4",
+            "sse:run-123_event_5",
+            "sse:run-123_event_2",
+            "sse:run-123_event_6",
+        ]
+
+    async def test_stream_delivers_backfilled_gap_below_highest_initial_replay(self) -> None:
+        """Initial replay [1, 3] must not drop backfilled event 2 when terminal recovery yields [1, 2, 3, 4]."""
+        service = StreamingService()
+        run = Run(
+            run_id="run-123",
+            status="running",
+            user_id="user-1",
+            thread_id="thread-1",
+            assistant_id="agent",
+            input={},
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+
+        mock_broker = MagicMock()
+        mock_broker.is_finished.return_value = False
+        mock_broker.replay = AsyncMock(
+            return_value=[
+                ("run-123_event_1", ("values", {"n": 1})),
+                ("run-123_event_3", ("values", {"n": 3})),
+            ]
+        )
+
+        async def mock_aiter() -> AsyncGenerator[tuple[str, Any], None]:
+            yield "run-123_event_1", ("values", {"n": 1})
+            yield "run-123_event_2", ("values", {"n": 2})
+            yield "run-123_event_3", ("values", {"n": 3})
+            yield "run-123_event_4", ("end", {"status": "success"})
+
+        mock_broker.aiter = mock_aiter
+
+        with patch("aegra_api.services.streaming_service.broker_manager") as mock_manager:
+            mock_manager.get_or_create_broker.return_value = mock_broker
+            mock_manager.get_broker.return_value = mock_broker
+            service._convert_raw_to_sse = AsyncMock(  # type: ignore[assignment]
+                side_effect=lambda eid, _raw: f"sse:{eid}"
+            )
+
+            events = [event async for event in service.stream_run_execution(run)]
+
+        assert events == [
+            "sse:run-123_event_1",
+            "sse:run-123_event_3",
+            "sse:run-123_event_2",
+            "sse:run-123_event_4",
+        ]
+
     async def test_interrupt_run_delegates_to_broker_manager(self) -> None:
         """Test run interruption delegates to broker_manager"""
         service = StreamingService()

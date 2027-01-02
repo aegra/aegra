@@ -21,6 +21,7 @@ from typing import Any
 import structlog
 from sqlalchemy import (
     TIMESTAMP,
+    BigInteger,
     Boolean,
     Float,
     ForeignKey,
@@ -209,6 +210,8 @@ class Run(Base):
     # whose leases have expired (worker crashed).
     claimed_by: Mapped[str | None] = mapped_column(Text, nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True), nullable=True)
+    # Redis Cluster fallback IDs can precede replay recovery and must survive a worker handover.
+    event_sequence_high_water: Mapped[int] = mapped_column(BigInteger, server_default=text("0"), nullable=False)
 
     # Indexes for performance
     __table_args__ = (

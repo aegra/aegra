@@ -14,6 +14,7 @@ from aegra_api.models.run_job import RunBehavior, RunExecution, RunIdentity, Run
 from aegra_api.models.runs import Durability
 from aegra_api.services import run_executor as run_executor_module
 from aegra_api.services import webhook_delivery
+from aegra_api.services.redis_broker import RedisBrokerManager
 from aegra_api.services.run_executor import (
     _GraphResult,
     _lease_loss_cancellations,
@@ -200,6 +201,27 @@ class TestExecuteRunException:
         error_args = mock_streaming.signal_run_error.await_args
         assert "RuntimeError" in error_args.args[1]
         assert "execution failed" in error_args.args[1]
+
+    @pytest.mark.asyncio
+    async def test_execute_run_starts_redis_run_sequence(self) -> None:
+        redis_bm = MagicMock(spec=RedisBrokerManager)
+        redis_bm.start_run_sequence = AsyncMock()
+        mock_start = AsyncMock(return_value=True)
+        mock_finalize = AsyncMock(return_value=True)
+
+        with (
+            patch("aegra_api.services.run_executor.start_run", mock_start),
+            patch("aegra_api.services.run_executor.finalize_run", mock_finalize),
+            patch("aegra_api.services.run_executor.broker_manager", redis_bm),
+            patch("aegra_api.services.run_executor._signal_run_done", new_callable=AsyncMock),
+            patch("aegra_api.services.run_executor._stream_graph", new_callable=AsyncMock, return_value=_GraphResult()),
+            patch("aegra_api.services.run_executor.flush_otel_spans"),
+            patch("aegra_api.services.run_executor.streaming_service") as mock_streaming,
+        ):
+            mock_streaming.cleanup_run = AsyncMock()
+            await execute_run(_make_job())
+
+        redis_bm.start_run_sequence.assert_awaited_once_with("run-1", "user-1")
 
 
 def _v3_stream(*events: tuple[str, dict]):  # type: ignore[no-untyped-def]

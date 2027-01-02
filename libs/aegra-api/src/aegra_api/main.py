@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute, APIRouter
 from packaging.specifiers import SpecifierSet
+from redis.exceptions import RedisClusterException
 from starlette.requests import HTTPConnection
 from starlette.routing import compile_path
 
@@ -134,7 +135,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if settings.redis.REDIS_BROKER_ENABLED:
             try:
                 await redis_manager.initialize()
-            except (ConnectionError, OSError) as e:
+            except (ConnectionError, OSError, RedisClusterException) as e:
                 logger.error(
                     "Cannot connect to Redis. "
                     "Set REDIS_BROKER_ENABLED=false for single-instance mode without Redis, "

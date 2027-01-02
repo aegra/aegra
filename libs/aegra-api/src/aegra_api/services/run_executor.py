@@ -21,6 +21,7 @@ from aegra_api.services.broker import broker_manager
 from aegra_api.services.event_streaming.native_stream import stream_native_v3_events
 from aegra_api.services.graph_streaming import stream_graph_events
 from aegra_api.services.langgraph_service import create_run_config, create_thread_config, get_langgraph_service
+from aegra_api.services.redis_broker import RedisBrokerManager
 from aegra_api.services.run_status import finalize_run, start_run
 from aegra_api.services.streaming_service import streaming_service
 from aegra_api.services.thread_state_service import ThreadStateService, ThreadValues
@@ -64,6 +65,8 @@ async def execute_run(job: RunJob) -> None:
             logger.info("Run became terminal before execution started", run_id=run_id)
             return
         started_at = datetime.now(UTC)
+        if isinstance(broker_manager, RedisBrokerManager):
+            await broker_manager.start_run_sequence(run_id, user_id)
 
         final_output = await _stream_graph(job, result)
 

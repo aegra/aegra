@@ -13,6 +13,7 @@ from aegra_api.settings import (
     RedisSettings,
     ThreadTTLSettings,
     WorkerSettings,
+    _split_hosts,
 )
 
 
@@ -580,6 +581,16 @@ class TestRedisSettingsValidation:
         assert redis.REDIS_HEALTH_CHECK_INTERVAL == 0
         assert redis.REDIS_RETRY_ATTEMPTS == 0
 
+    def test_cluster_socket_timeout_defaults_to_a_bound(self) -> None:
+        assert RedisSettings(_env_file=None).REDIS_CLUSTER_SOCKET_TIMEOUT == 5.0
+
+    @pytest.mark.parametrize("value", ["0", "-1"])
+    def test_cluster_socket_timeout_must_be_positive(self, monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+        monkeypatch.setenv("REDIS_CLUSTER_SOCKET_TIMEOUT", value)
+
+        with pytest.raises(ValidationError, match="REDIS_CLUSTER_SOCKET_TIMEOUT"):
+            RedisSettings(_env_file=None)
+
     def test_sentinel_socket_timeout_defaults_to_a_bound(self) -> None:
         assert RedisSettings(_env_file=None).REDIS_SENTINEL_SOCKET_TIMEOUT == 5.0
 
@@ -960,6 +971,14 @@ class TestRedisRedactedURL:
                 "rediss+sentinel://:datapw@[::1]:26379/mymaster?sentinel_password=sentpw&ssl_ca_certs=/ca.pem",
                 "rediss+sentinel://[::1]:26379",
             ),
+            (
+                "redis+cluster://u:datapw@a.example:6379,b.example:6380/0",
+                "redis+cluster://a.example:6379,b.example:6380",
+            ),
+            (
+                "rediss+cluster://:datapw@[::1]:6379?ssl_ca_certs=/ca.pem",
+                "rediss+cluster://[::1]:6379",
+            ),
         ],
     )
     def test_keeps_only_scheme_and_hosts(self, monkeypatch: pytest.MonkeyPatch, url: str, expected: str) -> None:
@@ -970,3 +989,130 @@ class TestRedisRedactedURL:
 
         assert redacted == expected
         assert "pw" not in redacted
+
+
+class TestRedisClusterURL:
+    """Test the optional redis+cluster:// and rediss+cluster:// schemes on REDIS_URL."""
+
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "redis://localhost:6379/0",
+            "rediss://cache.example.com:6380/0",
+            "redis+sentinel://a.example:26379/mymaster/0",
+        ],
+    )
+    def test_non_cluster_urls_have_no_cluster_config(self, monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+        """Direct and sentinel schemes leave cluster config unset."""
+        monkeypatch.setenv("REDIS_URL", url)
+        assert RedisSettings(_env_file=None).cluster is None
+
+    def test_parses_multiple_seeds_and_default_port(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Comma-separated seed endpoints default bare hosts to port 6379."""
+        monkeypatch.setenv("REDIS_URL", "redis+cluster://a.example,b.example:6380,c.example:6381")
+
+        cluster = RedisSettings(_env_file=None).cluster
+
+        assert cluster is not None
+        assert cluster.hosts == (("a.example", 6379), ("b.example", 6380), ("c.example", 6381))
+        assert cluster.username is None
+        assert cluster.password is None
+        assert cluster.ssl is False
+        assert cluster.ssl_options == {}
+
+    def test_parses_bracketed_ipv6_and_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """IPv6 literals and percent-encoded userinfo parse cleanly."""
+        monkeypatch.setenv("REDIS_URL", "redis+cluster://appuser:p%40ss%23word@[::1]:6379,[fd00::2]/0")
+
+        cluster = RedisSettings(_env_file=None).cluster
+
+        assert cluster is not None
+        assert cluster.hosts == (("::1", 6379), ("fd00::2", 6379))
+        assert cluster.username == "appuser"
+        assert cluster.password == "p@ss#word"
+
+    @pytest.mark.parametrize("path", ["", "/", "/0"])
+    def test_accepts_empty_or_db_zero_path(self, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+        """Cluster mode allows omitted path or explicit /0."""
+        monkeypatch.setenv("REDIS_URL", f"redis+cluster://a.example:6379{path}")
+        assert RedisSettings(_env_file=None).cluster is not None
+
+    @pytest.mark.parametrize(
+        ("url", "match"),
+        [
+            ("redis+cluster://a.example:6379/1", "only supports database 0"),
+            ("redis+cluster://a.example:6379/notadb", "Non-integer database index"),
+            ("redis+cluster://a.example:6379/0/extra", "too many path segments"),
+            ("redis+cluster://", "names no cluster endpoints"),
+            ("redis+cluster://a.example:99999", "Port out of range"),
+            ("redis+cluster://a.example:abc", "Non-integer port"),
+            ("redis+cluster://a.example:6379?ssl_ca_certs=/ca.pem", r"need the rediss\+cluster:// scheme"),
+            ("redis+cluster://a.example:6379?unknown=1", "Unsupported query parameters"),
+            ("rediss+cluster://a.example:6379?ssl_ca_path=/certs", "Unsupported query parameters"),
+            ("rediss+cluster://a.example:6379?ssl_password=secret", "Unsupported query parameters"),
+        ],
+    )
+    def test_rejects_invalid_cluster_urls_at_startup(
+        self, monkeypatch: pytest.MonkeyPatch, url: str, match: str
+    ) -> None:
+        """Malformed cluster URLs fail validation before any connection attempt."""
+        monkeypatch.setenv("REDIS_URL", url)
+
+        with pytest.raises(ValidationError, match=match):
+            RedisSettings(_env_file=None)
+
+    def test_rejects_an_endpoint_without_a_host(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("REDIS_URL", "redis+cluster://a.example:6379,:6380")
+
+        with pytest.raises(ValidationError, match="Cluster endpoint in REDIS_URL is missing a host: `:6380`"):
+            RedisSettings(_env_file=None)
+
+    @pytest.mark.parametrize(
+        ("hosts", "match"),
+        [
+            ("[::1", "Malformed IPv6 cluster endpoint in REDIS_URL: `\\[::1` -- missing closing bracket"),
+            ("[::1]6379", "Malformed cluster endpoint in REDIS_URL: `\\[::1]6379`"),
+        ],
+    )
+    def test_split_hosts_rejects_malformed_ipv6(self, hosts: str, match: str) -> None:
+        """urlsplit rejects these before the helper sees them, so only a direct call reaches the guard."""
+        with pytest.raises(ValueError, match=match):
+            _split_hosts(hosts, default_port=6379, kind="cluster")
+
+    def test_validation_error_does_not_echo_password(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """hide_input_in_errors keeps cluster passwords out of validation errors."""
+        monkeypatch.setenv("REDIS_URL", "redis+cluster://user:s3cr3tpass@a.example:6379/1")
+
+        with pytest.raises(ValidationError) as exc_info:
+            RedisSettings(_env_file=None)
+
+        assert "s3cr3tpass" not in str(exc_info.value)
+
+    def test_tls_scheme_parses_options_and_pins_check_hostname(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """rediss+cluster:// forwards supported ssl_* options and enables hostname checks by default."""
+        monkeypatch.setenv(
+            "REDIS_URL",
+            "rediss+cluster://a.example:6379?ssl_ca_certs=/certs/ca.pem&ssl_certfile=/certs/c.pem"
+            "&ssl_keyfile=/certs/k.pem&ssl_cert_reqs=required",
+        )
+
+        cluster = RedisSettings(_env_file=None).cluster
+
+        assert cluster is not None
+        assert cluster.ssl is True
+        assert cluster.ssl_options == {
+            "ssl_ca_certs": "/certs/ca.pem",
+            "ssl_cert_reqs": "required",
+            "ssl_certfile": "/certs/c.pem",
+            "ssl_check_hostname": True,
+            "ssl_keyfile": "/certs/k.pem",
+        }
+
+    def test_tls_scheme_allows_disabling_hostname_verification(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Operators can opt out of hostname verification when CLUSTER SLOTS announces IPs."""
+        monkeypatch.setenv("REDIS_URL", "rediss+cluster://a.example:6379?ssl_check_hostname=false")
+
+        cluster = RedisSettings(_env_file=None).cluster
+
+        assert cluster is not None
+        assert cluster.ssl_options["ssl_check_hostname"] is False

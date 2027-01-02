@@ -180,7 +180,7 @@ class BrokerManager(BaseBrokerManager):
             await broker.put(event_id, ("end", {"status": "interrupted"}))
             self.cleanup_broker(run_id)
 
-    async def allocate_event_id(self, run_id: str) -> str:
+    async def allocate_event_id(self, run_id: str, *, user_id: str | None = None) -> str:
         """Allocate the next event ID using an in-memory counter."""
         seq = self._event_counters.get(run_id, 0) + 1
         self._event_counters[run_id] = seq

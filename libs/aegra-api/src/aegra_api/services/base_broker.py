@@ -104,7 +104,7 @@ class BaseBrokerManager(ABC):
         when they need to inject events into a run's stream.
         """
 
-    async def allocate_event_id(self, run_id: str) -> str:
+    async def allocate_event_id(self, run_id: str, *, user_id: str | None = None) -> str:
         """Atomically allocate the next event sequence number and return event_id.
 
         Default implementation uses get_event_sequence + 1 (not atomic).

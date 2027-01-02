@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from redis import ConnectionError as RedisConnectionError
 from redis import TimeoutError as RedisTimeoutError
+from redis.exceptions import RedisClusterException
 
 from aegra_api.core.active_runs import active_runs, explicit_run_cancellations
 from aegra_api.core.orm import Run as RunORM
@@ -22,6 +23,7 @@ from aegra_api.services.worker_executor import (
     _is_valid_run_id,
     _load_webhook_job,
     _LoadedRun,
+    _push_back,
     _release_lease,
     _requeue_drained_runs,
     _restore_trace_context,
@@ -543,6 +545,24 @@ class TestWorkerExecutorWaitForCompletion:
             await executor.wait_for_completion("run-1")
 
         mock_client.exists.assert_awaited_once_with("aegra:agent-foo:run:done:run-1")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [RedisConnectionError("down"), RedisClusterException("no slots")])
+    async def test_falls_back_to_postgres_while_redis_is_down(self, error: Exception) -> None:
+        mock_client = AsyncMock()
+        mock_client.exists = AsyncMock(side_effect=error)
+
+        with (
+            patch(f"{MODULE}.redis_manager") as mock_redis,
+            patch(f"{MODULE}._is_run_terminal", new_callable=AsyncMock, return_value=True) as mock_terminal,
+            patch(f"{MODULE}.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            mock_redis.get_client.return_value = mock_client
+
+            await WorkerExecutor().wait_for_completion("run-1")
+
+        assert mock_client.exists.await_count == 2
+        mock_terminal.assert_awaited_once_with("run-1")
 
 
 # ------------------------------------------------------------------
@@ -1078,6 +1098,26 @@ class TestRequeueDrainedRuns:
             await _requeue_drained_runs(["run-1"])
 
         mock_redis.get_client.assert_not_called()
+
+
+class TestPushBack:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [RedisConnectionError("down"), RedisClusterException("no slots")])
+    async def test_redis_outage_leaves_the_run_to_the_reaper(self, error: Exception) -> None:
+        """The row is still pending, so a failed push must not break the shutdown."""
+        mock_client = AsyncMock()
+        mock_client.rpush = AsyncMock(side_effect=error)
+
+        with (
+            patch(f"{MODULE}.redis_manager") as mock_redis,
+            patch(f"{MODULE}.logger.warning") as mock_warning,
+        ):
+            mock_redis.get_client.return_value = mock_client
+
+            await _push_back("run-1")
+
+        mock_client.rpush.assert_awaited_once()
+        mock_warning.assert_called_once()
 
 
 class TestStopRequeuesDrainedRuns:

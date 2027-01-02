@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import FastAPI
+from redis.exceptions import RedisClusterException
 
 import aegra_api.main as main_module
 from aegra_api.config import ConfigError, HttpConfig
@@ -545,6 +546,35 @@ async def test_redis_connect_failure_logs_url_without_credentials(
     assert logged_url == "redis+sentinel://a.example:26379,b.example:26379"
     assert "datapw" not in str(mock_logger.error.call_args)
     assert "sentpw" not in str(mock_logger.error.call_args)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_redis_cluster_exception_logs_redacted_url(
+    monkeypatch: pytest.MonkeyPatch, lifespan_events: list[str]
+) -> None:
+    """RedisClusterException on startup logs the redacted cluster URL without credentials."""
+    monkeypatch.setattr(
+        main_module.settings.redis,
+        "REDIS_URL",
+        "redis+cluster://user:clusterpw@node1.example:6379,node2.example:6379/0",
+    )
+    failing_redis = MagicMock()
+    failing_redis.initialize = _recording(
+        lifespan_events, "redis.initialize", error=RedisClusterException("cluster not enabled")
+    )
+    monkeypatch.setattr(main_module, "redis_manager", failing_redis)
+    mock_logger = MagicMock()
+    monkeypatch.setattr(main_module, "logger", mock_logger)
+
+    with pytest.raises(RedisClusterException, match="cluster not enabled"):
+        async with main_module.lifespan(MagicMock()):
+            pass
+
+    mock_logger.error.assert_called_once()
+    logged_url = mock_logger.error.call_args.kwargs["redis_url"]
+    assert logged_url == "redis+cluster://node1.example:6379,node2.example:6379"
+    assert "clusterpw" not in str(mock_logger.error.call_args)
 
 
 @pytest.mark.unit

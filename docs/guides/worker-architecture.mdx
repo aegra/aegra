@@ -246,6 +246,9 @@ That path interrupts the run, clears its lease, and marks the thread idle in one
 The API still broadcasts a best-effort cancellation after this transaction because an expired worker may be delayed rather than dead.
 It emits the terminal stream event itself so connected clients always receive a definitive end event.
 When the run has a live owner, the API leaves the database state unchanged and uses Redis pub/sub to ask that worker to cancel its task and finalize the run.
+If the instance that received the request is itself running the run, it cancels the task directly and does not depend on its own subscription.
+A subscriber checks replay in the background for a missed end event while it continues to receive live messages. Recovery emits saved events the subscriber missed before emitting the stored end. These events can follow live events already delivered.
+In cluster mode, the run owner records fallback event IDs in Postgres. It also records Redis-allocated IDs before publishing events that could not be stored for replay, so a replacement worker can continue past them. If Postgres is also unavailable, event IDs fall back to the local clock and cannot be coordinated across workers.
 Requests for runs that are already terminal are no-ops, so a late cancellation cannot overwrite a successful or failed result.
 Worker finalization is also conditional on the run remaining active, which prevents a delayed worker from overwriting a terminal state committed by the API.
 The response contains the currently persisted state; set `wait=1` to wait for a live worker to finalize the run before returning.
@@ -309,7 +312,7 @@ All worker settings are configured via environment variables. See the [environme
 | Variable | Default | Description |
 |:---------|:--------|:------------|
 | `REDIS_BROKER_ENABLED` | `false` | Enable Redis workers and broker |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. Use `redis+sentinel://host:26379/<master>` for a Sentinel-managed HA Redis ([reference](/reference/environment-variables#sentinel)) |
+| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL. Use `redis+sentinel://host:26379/<master>` for Sentinel HA ([reference](/reference/environment-variables#sentinel)) or `redis+cluster://host:6379/0` for Redis Cluster ([reference](/reference/environment-variables#cluster)) |
 | `WORKER_COUNT` | `3` | Worker loops per instance |
 | `N_JOBS_PER_WORKER` | `10` | Concurrent runs per worker loop |
 | `BG_JOB_TIMEOUT_SECS` | `3600` | Max execution time per run (1 hour) |

@@ -1,6 +1,7 @@
 """Streaming service for orchestrating SSE streaming."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any
 
@@ -16,6 +17,7 @@ from aegra_api.utils import extract_event_sequence
 logger = structlog.getLogger(__name__)
 
 _FINISHED_RUN_EVENT_GRACE_SECS = 5.0
+_LIVE_DEDUP_WINDOW = 1000
 
 
 class StreamingService:
@@ -52,7 +54,7 @@ class StreamingService:
         self._next_event_counter(run_id, event_id)
         await broker.put(event_id, raw_event)
 
-    async def signal_run_cancelled(self, run_id: str) -> None:
+    async def signal_run_cancelled(self, run_id: str, *, user_id: str | None = None) -> None:
         """Signal that a run was cancelled.
 
         Uses get_or_create_broker so this works cross-instance: any instance
@@ -62,7 +64,7 @@ class StreamingService:
         if broker.is_finished():
             return
 
-        event_id = await broker_manager.allocate_event_id(run_id)
+        event_id = await broker_manager.allocate_event_id(run_id, user_id=user_id)
         await broker.put(event_id, ("end", {"status": "interrupted"}))
         broker_manager.cleanup_broker(run_id)
 
@@ -98,20 +100,16 @@ class StreamingService:
         """
         run_id = run.run_id
         try:
-            # Replay stored events first
-            last_sent_sequence = 0
-            if last_event_id:
-                last_sent_sequence = extract_event_sequence(last_event_id)
+            # Replay stored events first; keep resume boundary separate from replayed IDs.
+            last_sent_sequence = extract_event_sequence(last_event_id) if last_event_id else 0
+            replayed_ids: set[str] = set()
 
             async for event_id, sse_event in self._replay_stored_events(run_id, last_event_id):
-                # Track the highest replayed sequence for live dedup
-                replayed_seq = extract_event_sequence(event_id)
-                if replayed_seq > last_sent_sequence:
-                    last_sent_sequence = replayed_seq
+                replayed_ids.add(event_id)
                 yield sse_event
 
             # Stream live events if run is still active
-            async for sse_event in self._stream_live_events(run, last_sent_sequence):
+            async for sse_event in self._stream_live_events(run, last_sent_sequence, replayed_ids=replayed_ids):
                 yield sse_event
 
         except asyncio.CancelledError:
@@ -141,7 +139,13 @@ class StreamingService:
             if sse_event:
                 yield event_id, sse_event
 
-    async def _stream_live_events(self, run: Run, last_sent_sequence: int) -> AsyncIterator[str]:
+    async def _stream_live_events(
+        self,
+        run: Run,
+        last_sent_sequence: int,
+        *,
+        replayed_ids: set[str] | None = None,
+    ) -> AsyncIterator[str]:
         """Stream live events from broker."""
         run_id = run.run_id
         broker = broker_manager.get_broker(run_id)
@@ -154,6 +158,9 @@ class StreamingService:
             broker = broker_manager.get_or_create_broker(run_id)
 
         events = aiter(broker.aiter())
+        replayed = replayed_ids or set()
+        sent_ids: set[str] = set()
+        sent_order: deque[str] = deque()
         while True:
             try:
                 # A finished run's last events can still be in flight right after its commit, but the
@@ -171,15 +178,18 @@ class StreamingService:
                 yield create_end_event(status=run.status)
                 return
 
-            # Skip duplicates that were already replayed
+            # Skip events before the resume boundary or already delivered in replay/live.
             current_sequence = extract_event_sequence(event_id)
-            if current_sequence <= last_sent_sequence:
+            if current_sequence <= last_sent_sequence or event_id in replayed or event_id in sent_ids:
                 continue
 
             sse_event = await self._convert_raw_to_sse(event_id, raw_event)
             if sse_event:
                 yield sse_event
-                last_sent_sequence = current_sequence
+                sent_ids.add(event_id)
+                sent_order.append(event_id)
+                if len(sent_order) > _LIVE_DEDUP_WINDOW:
+                    sent_ids.discard(sent_order.popleft())
 
     async def interrupt_run(self, run_id: str, *, emit_end_event: bool = True) -> bool:
         """Interrupt a running execution.

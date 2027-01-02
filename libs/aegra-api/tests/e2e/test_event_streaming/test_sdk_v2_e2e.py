@@ -18,6 +18,7 @@ import pytest
 from langgraph_sdk import get_client
 from langgraph_sdk._async.stream import AsyncThreadStream, InterruptPayload
 
+from aegra_api.core.redis_manager import RedisManager
 from aegra_api.settings import settings
 from tests.e2e._utils import elog
 
@@ -475,6 +476,68 @@ def _parse_sse_frames(buffer: str) -> tuple[list[dict], str]:
         if "data" in frame:
             frames.append(frame)
     return frames, leftover
+
+
+@pytest.mark.e2e
+@pytest.mark.prod_only
+@pytest.mark.asyncio
+async def test_reconnect_replays_available_history_after_an_earlier_run_expires() -> None:
+    if not await _v2_enabled():
+        pytest.skip("FF_V2_EVENT_STREAMING is disabled on the server under test")
+
+    client = get_client(url=_base_url())
+    assistant_id = await _ensure_assistant()
+    thread_id = (await client.threads.create())["thread_id"]
+    completed: list[str] = []
+
+    async def _read_completions(http: httpx.AsyncClient, count: int, since: int | None = None) -> list[dict]:
+        body = {"channels": ["lifecycle"], "since": since}
+        terminal: list[dict] = []
+        buffer = ""
+        async with (
+            asyncio.timeout(10),
+            http.stream("POST", f"/threads/{thread_id}/stream/events", json=body) as response,
+        ):
+            response.raise_for_status()
+            async for chunk in response.aiter_text():
+                frames, buffer = _parse_sse_frames(buffer + chunk)
+                terminal.extend(
+                    frame["data"] for frame in frames if frame["data"]["params"]["data"]["event"] == "completed"
+                )
+                if len(terminal) >= count:
+                    break
+        return terminal
+
+    async with httpx.AsyncClient(base_url=_base_url()) as http:
+        for command_id in (1, 2):
+            response = await http.post(
+                f"/threads/{thread_id}/commands",
+                json={
+                    "id": command_id,
+                    "method": "run.start",
+                    "params": {
+                        "assistant_id": assistant_id,
+                        "input": {"messages": [{"role": "user", "content": '{"delay": 0, "steps": 1}'}]},
+                    },
+                },
+            )
+            response.raise_for_status()
+            run_id = response.json()["result"]["run_id"]
+            await client.runs.join(thread_id, run_id)
+            completed.append(run_id)
+
+        initial = await _read_completions(http, 2)
+        manager = RedisManager()
+        try:
+            await manager.initialize()
+            cache_key = f"{settings.redis.REDIS_CHANNEL_PREFIX}cache:{completed[0]}"
+            deleted = await manager.get_client().delete(cache_key)
+            assert deleted == 1
+        finally:
+            await manager.close()
+        resumed = await _read_completions(http, 1, initial[-1]["seq"])
+
+    assert [event["event_id"] for event in resumed] == [initial[-1]["event_id"]]
 
 
 @pytest.mark.e2e

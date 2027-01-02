@@ -26,6 +26,7 @@ from aegra_api.services.event_streaming.channels import is_supported_channel
 from aegra_api.services.event_streaming.namespaces import NamespacePrefixes
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
+    normalize_checkpoint,
     normalize_input_requested,
     normalize_state_payload,
     normalize_updates,
@@ -217,6 +218,8 @@ class ThreadEventSession:
         data = params.get("data")
         namespace = params.get("namespace") or []
 
+        if method == "checkpoints" and isinstance(data, dict):
+            return [(method, normalize_checkpoint(data), namespace)]
         if method == "values":
             return self._values_events(data, params.get("interrupts"), namespace)
         if method == "updates":

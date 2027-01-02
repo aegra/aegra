@@ -54,6 +54,21 @@ def lifecycle_status(run_status: str) -> str:
     return "running"
 
 
+def normalize_checkpoint(payload: dict[str, Any]) -> dict[str, Any]:
+    """Project a LangGraph state snapshot onto the v2 checkpoint channel."""
+    match payload:
+        case {
+            "config": {"configurable": {"checkpoint_id": checkpoint_id}},
+            "metadata": {"step": step, "source": source},
+        }:
+            checkpoint = {"id": checkpoint_id, "step": step, "source": source}
+            match payload.get("parent_config"):
+                case {"configurable": {"checkpoint_id": parent_id}} if parent_id is not None:
+                    checkpoint["parent_id"] = parent_id
+            return checkpoint
+    return payload
+
+
 def normalize_updates(payload: Any) -> dict[str, Any]:
     """Extract ``node`` + ``values`` from an updates payload (``{node: values}``)."""
     if isinstance(payload, dict) and len(payload) == 1:

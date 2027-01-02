@@ -2,6 +2,7 @@
 
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
+    normalize_checkpoint,
     normalize_input_requested,
     normalize_state_payload,
     normalize_updates,
@@ -23,6 +24,12 @@ class TestLifecycleStatus:
         """An in-progress/unknown status maps to running, never completed."""
         assert lifecycle_status("pending") == "running"
         assert lifecycle_status("anything") == "running"
+
+
+class TestNormalizeCheckpoint:
+    def test_protocol_checkpoint_passes_through(self) -> None:
+        checkpoint = {"id": "c2", "parent_id": "c1", "step": 1, "source": "loop"}
+        assert normalize_checkpoint(checkpoint.copy()) == checkpoint
 
 
 class TestNormalizeUpdates:

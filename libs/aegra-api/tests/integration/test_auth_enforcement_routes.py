@@ -13,6 +13,7 @@ from __future__ import annotations
 import inspect
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -30,9 +31,11 @@ from aegra_api.core.auth_enforcement import (
     reset_dispatch_state,
 )
 from aegra_api.core.database import db_manager
+from aegra_api.core.orm import Cron as CronORM
 from aegra_api.core.orm import get_session
 from aegra_api.models.auth import User
-from aegra_api.services.cron_service import CronService
+from aegra_api.models.crons import CronCreate, CronResponse
+from aegra_api.services.cron_service import CronService, get_cron_service
 from aegra_api.services.event_streaming import commands as v2_commands
 from tests.fixtures.session_fixtures import ThreadSession, override_session_dependency
 
@@ -226,6 +229,107 @@ def test_self_dispatching_route_keeps_value_mutation(monkeypatch: pytest.MonkeyP
     )
 
 
+def _inject_team_id(value: dict[str, Any]) -> None:
+    # Mirrors the thread handler above: metadata may be absent or None.
+    if value.get("metadata") is None:
+        value["metadata"] = {}
+    value["metadata"]["team_id"] = "team999"
+
+
+@pytest.mark.parametrize(
+    "client_metadata",
+    [
+        pytest.param({"a": 1}, id="handler-adds-a-key"),
+        pytest.param({"a": 1, "team_id": "spoofed"}, id="handler-wins-over-the-clients-value"),
+    ],
+)
+def test_cron_create_keeps_value_mutation(client_metadata: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """A crons.create handler injecting metadata in place must reach the stored cron."""
+    auth = Auth()
+
+    @auth.on.crons.create
+    async def inject(ctx: Any, value: Any) -> bool:
+        _inject_team_id(value)
+        return True
+
+    app = _build_app(auth, monkeypatch)
+
+    async def create_cron(request: CronCreate, user_identity: str, *, thread_id: str | None = None) -> CronORM:
+        now = datetime.now(UTC)
+        return CronORM(
+            cron_id="cron-1",
+            assistant_id=request.assistant_id,
+            thread_id=thread_id,
+            user_id=user_identity,
+            schedule=request.schedule,
+            payload={},
+            metadata_dict=request.metadata or {},
+            enabled=False,
+            created_at=now,
+            updated_at=now,
+        )
+
+    service = AsyncMock()
+    service.create_cron.side_effect = create_cron
+    app.dependency_overrides[get_cron_service] = lambda: service
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/runs/crons",
+            json={
+                "assistant_id": "agent",
+                "schedule": "0 0 * * *",
+                "input": {},
+                "enabled": False,
+                "metadata": client_metadata,
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["metadata"] == {"a": 1, "team_id": "team999"}, (
+        "Handler metadata injection was lost; the route stored the request without the handler's edits"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "merge_metadata"),
+    [
+        # The client sent no metadata, so the stamp merges onto the stored metadata instead of replacing it.
+        pytest.param({"enabled": False}, True, id="handler-only-metadata-merges"),
+        pytest.param({"metadata": {"team_id": "spoofed"}}, False, id="handler-wins-over-the-clients-value"),
+    ],
+)
+def test_cron_update_keeps_value_mutation(
+    body: dict[str, Any], merge_metadata: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A crons.update handler injecting metadata in place must reach the stored cron."""
+    auth = Auth()
+
+    @auth.on.crons.update
+    async def inject(ctx: Any, value: Any) -> bool:
+        _inject_team_id(value)
+        return True
+
+    app = _build_app(auth, monkeypatch)
+    now = datetime.now(UTC)
+    service = AsyncMock()
+    service.get_owned_cron.return_value = SimpleNamespace(
+        assistant_id="agent", thread_id=None, payload={"input": {}}, enabled=False
+    )
+    service.update_cron.return_value = CronResponse(
+        cron_id="cron-1", assistant_id="agent", schedule="0 0 * * *", created_at=now, updated_at=now
+    )
+    app.dependency_overrides[get_cron_service] = lambda: service
+
+    with TestClient(app) as client:
+        response = client.patch("/runs/crons/cron-1", json=body)
+
+    assert response.status_code == 200, response.text
+    request = service.update_cron.await_args.args[1]
+    assert request.metadata == {"team_id": "team999"}
+    assert service.update_cron.await_args.kwargs["merge_metadata"] is merge_metadata
+
+
 def test_cron_create_authorizes_every_layer_of_its_chain(monkeypatch: pytest.MonkeyPatch) -> None:
     """Cron creation checks crons, then the assistant, then the thread.
 
@@ -362,6 +466,39 @@ def test_cron_update_create_run_handler_sees_the_merged_run(monkeypatch: pytest.
         client.patch("/runs/crons/cron-1", json={"input": {"q": 2}})
 
     assert seen == [{**seen[0], "assistant_id": "agent", "input": {"q": 2}, "context": {"a": 1}, "thread_id": "t-1"}]
+
+
+def test_cron_update_handler_context_edit_reaches_neither_the_authorized_run_nor_the_cron(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Context comes from threads.create_run, so the run that handler authorizes is the run the cron keeps."""
+    auth = Auth()
+    seen: list[dict[str, Any]] = []
+
+    @auth.on.crons.update
+    async def add_context(ctx: Any, value: Any) -> None:
+        value["context"] = {**(value.get("context") or {}), "tier": "gold"}
+
+    @auth.on.threads.create_run
+    async def record(ctx: Any, value: Any) -> bool:
+        seen.append(dict(value))
+        return True
+
+    stored = SimpleNamespace(
+        assistant_id="agent", thread_id="t-1", payload={"input": {"q": 1}, "context": {"a": 1}}, enabled=True
+    )
+    monkeypatch.setattr(CronService, "get_owned_cron", AsyncMock(return_value=stored))
+    update_cron = AsyncMock(side_effect=RuntimeError("stop after update"))
+    monkeypatch.setattr(CronService, "update_cron", update_cron)
+    app = _build_app(auth, monkeypatch)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.patch("/runs/crons/cron-1", json={"enabled": True})
+
+    assert seen[0]["context"] == {"a": 1}
+    call = update_cron.await_args
+    assert call is not None
+    assert call.args[1].context is None
 
 
 def _recording_auth(seen: list[tuple[str, str]]) -> Auth:

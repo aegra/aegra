@@ -26,6 +26,7 @@ from langgraph.graph import StateGraph
 from langgraph.pregel import Pregel
 from langgraph_sdk.auth.types import BaseUser
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from aegra_api.constants import ASSISTANT_NAMESPACE_UUID, SYSTEM_USER_ID
 from aegra_api.core.auth_middleware import auth_module_configured
@@ -280,59 +281,70 @@ class LangGraphService:
         session_gen = get_session()
         session = await anext(session_gen)
         try:
+            # Under a stricter database default, losing the insert race raises instead of doing nothing.
+            await session.connection(execution_options={"isolation_level": "READ COMMITTED"})
             for graph_id, graph_config in self._graph_registry.items():
                 assistant_id = str(uuid5(NS, graph_id))
                 description = graph_config.get("description", f"Default assistant for graph '{graph_id}'")
-                existing = await session.scalar(
-                    select(AssistantORM).where(AssistantORM.assistant_id == assistant_id).with_for_update()
-                )
-                if existing:
-                    if existing.user_id == SYSTEM_USER_ID and existing.description != description:
-                        max_version = await session.scalar(
-                            select(func.max(AssistantVersionORM.version)).where(
-                                AssistantVersionORM.assistant_id == assistant_id
-                            )
+                lookup = select(AssistantORM).where(AssistantORM.assistant_id == assistant_id).with_for_update()
+                existing = await session.scalar(lookup)
+                if existing is None:
+                    # Replicas start together: the row lock above can't guard a row that doesn't exist yet.
+                    insert_stmt = (
+                        pg_insert(AssistantORM)
+                        .values(
+                            assistant_id=assistant_id,
+                            name=graph_id,
+                            description=description,
+                            graph_id=graph_id,
+                            config={},
+                            user_id=SYSTEM_USER_ID,
+                            metadata_dict={"created_by": "system"},
                         )
-                        new_version = max(existing.version, max_version or 0) + 1
-                        now = datetime.now(UTC)
+                        .on_conflict_do_nothing()
+                        .returning(AssistantORM.assistant_id)
+                    )
+                    if (await session.scalars(insert_stmt)).first() is not None:
                         session.add(
                             AssistantVersionORM(
                                 assistant_id=assistant_id,
-                                version=new_version,
-                                name=existing.name,
+                                version=1,
+                                name=graph_id,
                                 description=description,
-                                graph_id=existing.graph_id,
-                                config=existing.config,
-                                context=existing.context,
-                                metadata_dict=existing.metadata_dict,
-                                created_at=now,
+                                graph_id=graph_id,
+                                metadata_dict={"created_by": "system"},
                             )
                         )
-                        existing.description = description
-                        existing.version = new_version
-                        existing.updated_at = now
-                    continue
-                session.add(
-                    AssistantORM(
-                        assistant_id=assistant_id,
-                        name=graph_id,
-                        description=description,
-                        graph_id=graph_id,
-                        config={},
-                        user_id=SYSTEM_USER_ID,
-                        metadata_dict={"created_by": "system"},
+                        continue
+                    # No conflict target: naming assistant_id lets the race surface on the other
+                    # unique indexes. So check that the row we skipped for is really this one.
+                    existing = await session.scalar(lookup)
+                    if existing is None:
+                        raise RuntimeError(f"Another system assistant already uses graph '{graph_id}'")
+                if existing.user_id == SYSTEM_USER_ID and existing.description != description:
+                    max_version = await session.scalar(
+                        select(func.max(AssistantVersionORM.version)).where(
+                            AssistantVersionORM.assistant_id == assistant_id
+                        )
                     )
-                )
-                session.add(
-                    AssistantVersionORM(
-                        assistant_id=assistant_id,
-                        version=1,
-                        name=graph_id,
-                        description=description,
-                        graph_id=graph_id,
-                        metadata_dict={"created_by": "system"},
+                    new_version = max(existing.version, max_version or 0) + 1
+                    now = datetime.now(UTC)
+                    session.add(
+                        AssistantVersionORM(
+                            assistant_id=assistant_id,
+                            version=new_version,
+                            name=existing.name,
+                            description=description,
+                            graph_id=existing.graph_id,
+                            config=existing.config,
+                            context=existing.context,
+                            metadata_dict=existing.metadata_dict,
+                            created_at=now,
+                        )
                     )
-                )
+                    existing.description = description
+                    existing.version = new_version
+                    existing.updated_at = now
             await session.commit()
         finally:
             await session.close()

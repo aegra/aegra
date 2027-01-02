@@ -1,5 +1,7 @@
 """Tests for v2 payload normalizers (interrupts, updates, state messages, lifecycle)."""
 
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+
 from aegra_api.services.event_streaming.normalizers import (
     lifecycle_status,
     normalize_input_requested,
@@ -124,6 +126,20 @@ class TestNormalizeStatePayload:
 
     def test_non_message_values_untouched(self) -> None:
         assert normalize_state_payload({"count": 3, "flag": True}) == {"count": 3, "flag": True}
+
+    def test_langchain_message_objects_are_normalized(self) -> None:
+        out = normalize_state_payload(
+            {
+                "messages": [
+                    HumanMessage(content="hi", id="h1"),
+                    AIMessage(content="hello", id="a1"),
+                    ToolMessage(content="ok", tool_call_id="c1", id="t1"),
+                ]
+            }
+        )
+        assert [message["type"] for message in out["messages"]] == ["human", "ai", "tool"]
+        assert out["messages"][0] == {"type": "human", "content": "hi", "id": "h1"}
+        assert out["messages"][2]["tool_call_id"] == "c1"
 
 
 class TestContentBlockCoverage:

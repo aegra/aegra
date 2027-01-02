@@ -87,7 +87,7 @@ def _require_v2_enabled() -> None:
 _V2_ERROR_RESPONSES: dict[int | str, dict[str, str]] = {
     400: {"description": "Invalid request (unsupported channels, malformed command)"},
     404: {"description": "Thread owned by another user"},
-    503: {"description": "v2 disabled by flag, or runtime too old for native v3 events"},
+    503: {"description": "v2 disabled by flag, or runtime too old for content-block streaming"},
 }
 
 
@@ -143,7 +143,7 @@ async def stream_thread_events(
     responses={
         200: {"description": "Protocol response envelope (success or error)"},
         404: {"description": "Thread owned by another user"},
-        503: {"description": "v2 disabled by flag, or runtime too old for native v3 events"},
+        503: {"description": "v2 disabled by flag, or runtime too old for content-block streaming"},
     },
 )
 async def post_thread_command(

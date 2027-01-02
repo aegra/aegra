@@ -20,14 +20,10 @@ from aegra_api.settings import settings
 
 # (module, attribute) pairs that a v2 run depends on. Submodule paths are
 # intentional — these are not re-exported from the package top level.
+# langgraph.stream is omitted: v2 now drives graph.astream(version="v2").
 _REQUIRED_SYMBOLS: tuple[tuple[str, str], ...] = (
-    ("langgraph.pregel._messages", "StreamMessagesHandlerV2"),
-    ("langgraph.pregel._tools", "StreamToolCallHandler"),
-    ("langgraph.stream._mux", "StreamMux"),
-    ("langgraph.stream.transformers", "LifecycleTransformer"),
-    ("langchain_core.language_models.chat_model_stream", "ChatModelStream"),
-    ("langchain_core.language_models.chat_model_stream", "AsyncChatModelStream"),
     ("langchain_core.language_models._compat_bridge", "message_to_events"),
+    ("langchain_core.language_models._compat_bridge", "chunks_to_events"),
 )
 
 
@@ -53,8 +49,8 @@ class V2Capabilities:
             "Agent Protocol v2 event streaming is not supported by the installed "
             "langgraph/langchain-core version. Missing symbol(s): "
             + ", ".join(self.missing)
-            + ". Upgrade langgraph and langchain-core to releases that ship the "
-            "new streaming framework."
+            + ". Upgrade langchain-core to a release that can convert chat "
+            "messages into content-block stream events."
         )
 
 

@@ -13,7 +13,7 @@ import contextlib
 import json
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import structlog
@@ -197,9 +197,10 @@ class RedisRunBroker(BaseRunBroker):
         attempt = 0
         while not self._finished:
             try:
-                async for event_id, payload in self._subscribe_and_listen():
-                    attempt = 0
-                    yield event_id, payload
+                async with contextlib.aclosing(self._subscribe_and_listen()) as events:
+                    async for event_id, payload in events:
+                        attempt = 0
+                        yield event_id, payload
                 # Clean exit from _subscribe_and_listen (end event or finished)
                 break
             except RedisError as e:
@@ -211,7 +212,7 @@ class RedisRunBroker(BaseRunBroker):
                 )
                 await asyncio.sleep(delay)
 
-    async def _subscribe_and_listen(self) -> AsyncIterator[tuple[str, Any]]:
+    async def _subscribe_and_listen(self) -> AsyncGenerator[tuple[str, Any], None]:
         """Subscribe to the channel and yield events until end or disconnect."""
         async with _subscribed(self._channel) as pubsub:
             # After subscribing, check if the run already ended (closes the race where

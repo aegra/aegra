@@ -116,6 +116,10 @@ def _run_events() -> AsyncIterator[tuple[str, Any]]:
     return RedisRunBroker("run-1", _CHANNEL, "cache", "counter")._subscribe_and_listen()
 
 
+def _run_events_with_retry() -> AsyncIterator[tuple[str, Any]]:
+    return RedisRunBroker("run-1", _CHANNEL, "cache", "counter").aiter()
+
+
 async def _read_run_stream() -> None:
     async for _ in _run_events():
         pass
@@ -242,10 +246,11 @@ async def test_returns_connection_when_run_ends(pool: aioredis.ConnectionPool, s
     await _assert_all_connections_returned_once(pool)
 
 
+@pytest.mark.parametrize("stream", [_run_events, _run_events_with_retry])
 async def test_returns_connection_when_generator_is_closed(
-    pool: aioredis.ConnectionPool, server: FakeRedisServer
+    stream: Callable[[], AsyncIterator[tuple[str, Any]]], pool: aioredis.ConnectionPool, server: FakeRedisServer
 ) -> None:
-    events = _run_events()
+    events = stream()
     first = asyncio.ensure_future(anext(events))
     await server.wait_for("LRANGE")
     server.push("evt-1", ["values", {}])

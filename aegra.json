@@ -8,6 +8,7 @@
     "agent_hitl": "./examples/react_agent_hitl/graph.py:graph",
     "subgraph_agent": "./examples/subgraph_agent/graph.py:graph",
     "subgraph_hitl_agent": "./examples/subgraph_hitl_agent/graph.py:graph",
+    "nested_subgraph_agent": "./examples/subgraph_hitl_agent/graph.py:nested_graph",
     "factory": "./examples/factory/graph.py:graph",
     "stress_test": "./examples/stress_test/graph.py:graph",
     "stress_tool_agent": "./examples/stress_tool_agent/graph.py:graph",

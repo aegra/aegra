@@ -702,6 +702,18 @@ class AssistantService(Authenticated):
         except Exception as e:
             raise HTTPException(400, f"Failed to get subgraphs: {str(e)}") from e
 
+    async def get_assistant_subgraph(
+        self,
+        assistant_id: str,
+        namespace: str,
+        recurse: bool = False,
+    ) -> dict[str, Any]:
+        # LangGraph's recursive namespace filter can stop at a sibling with a shared prefix.
+        subgraphs = await self.get_assistant_subgraphs(assistant_id, namespace=None, recurse=recurse)
+        if namespace not in subgraphs:
+            raise HTTPException(404, detail=f"Subgraph namespace '{namespace}' not found")
+        return {namespace: subgraphs[namespace]}
+
 
 def get_assistant_service(
     session: AsyncSession = Depends(get_session),

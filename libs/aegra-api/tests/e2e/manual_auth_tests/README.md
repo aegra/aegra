@@ -52,8 +52,9 @@ This starts Docker (dev executor + [`aegra.auth.json`](../../../../../aegra.auth
 
 Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 
-- Graphs: `examples/react_agent` (`agent`) and `examples/stress_test` (`stress_test`, no LLM calls)
+- Graphs: `examples/react_agent` (`agent`), `examples/cron_example` (`cron_example`) and `examples/stress_test` (`stress_test`, no LLM calls)
 - Auth: `examples/jwt_mock_auth_example.py:auth`
+- Cron user resolver: `examples/jwt_mock_auth_example.py:cron_user`
 - Custom HTTP app: `examples/custom_routes_example.py:app`
 
 ## Test files
@@ -61,6 +62,7 @@ Root [`aegra.auth.json`](../../../../../aegra.auth.json) registers:
 - `test_auth_e2e.py` — Core auth flow (JWT, custom routes, error handling)
 - `test_authorization_handlers_e2e.py` — `@auth.on.*` authorization handlers
 - `test_thread_user_isolation_e2e.py` — Per-user thread isolation
+- `test_cron_user_e2e.py` — Scheduled cron firings run as the user `auth.cron_user` returns. The server needs `CRON_ALLOW_SECONDS_SCHEDULE=true`, otherwise the test skips, and a `CRON_POLL_INTERVAL_SECONDS` short enough for a firing within the test's 75-second wait, otherwise it fails (the CI job sets both; for `make e2e-auth`, put them in `.env`)
 - `test_handler_column_filters_e2e.py` — Handler filters on `graph_id` (assistants) and `status` (threads) match the real columns
 - `test_run_config_isolation_e2e.py` — A run's config or checkpoint cannot move it to another user's thread
 

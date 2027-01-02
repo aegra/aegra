@@ -92,6 +92,13 @@ class TestLoadAuthConfig:
         with pytest.raises(ConfigError, match="must be a string"):
             load_auth_config()
 
+    @pytest.mark.parametrize("cron_user", [None, False, 0, [], {}, ["./auth.py:cron_user"]])
+    def test_non_string_cron_user_refuses(self, project: Path, cron_user: Any) -> None:
+        _write_config(project, {"auth": {"path": "./auth.py:auth", "cron_user": cron_user}})
+
+        with pytest.raises(ConfigError, match="'auth.cron_user' must be a string"):
+            load_auth_config()
+
     def test_langgraph_only_keys_are_accepted(self, project: Path) -> None:
         auth = {"path": "./auth.py:auth", "openapi": {"securitySchemes": {}}, "cache": {"ttl_seconds": 60}}
         _write_config(project, {"auth": auth})

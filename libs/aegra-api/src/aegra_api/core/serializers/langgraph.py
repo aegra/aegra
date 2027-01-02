@@ -4,11 +4,72 @@ import json
 from typing import Any
 
 import structlog
+from langchain_core.messages import BaseMessage
 
 from aegra_api.core.serializers.base import SerializationError, Serializer
 from aegra_api.core.serializers.general import GeneralSerializer
 
 logger = structlog.getLogger(__name__)
+
+_LANGCHAIN_MESSAGE_ROLES = frozenset(
+    {"ai", "assistant", "developer", "function", "human", "remove", "system", "tool", "user"}
+)
+
+
+def _with_message_role(message: Any) -> Any:
+    if isinstance(message, BaseMessage):
+        message = message.model_dump()
+    elif not isinstance(message, dict) or not {"content", "additional_kwargs", "response_metadata"} <= message.keys():
+        return message
+
+    if "role" in message or not isinstance(message_type := message.get("type"), str):
+        return message
+    return {**message, "role": message_type}
+
+
+def _normalize_message(message: Any) -> Any:
+    if (
+        isinstance(message, dict)
+        and "content" in message
+        and isinstance(role := message.get("role"), str)
+        and role == message.get("type")
+        and role in _LANGCHAIN_MESSAGE_ROLES
+    ):
+        return {key: value for key, value in message.items() if key != "type"}
+    return message
+
+
+def normalize_messages(messages: Any) -> Any:
+    """Avoid passing a mirrored type to LangChain as extra message metadata."""
+    # add_messages accepts a bare message as well as a list.
+    if isinstance(messages, list):
+        return [_normalize_message(message) for message in messages]
+    return _normalize_message(messages)
+
+
+def normalize_message_roles(values: Any) -> Any:
+    if not isinstance(values, dict) or "messages" not in values:
+        return values
+    return {**values, "messages": normalize_messages(values["messages"])}
+
+
+def _messages_with_roles(messages: Any) -> Any:
+    if isinstance(messages, (list, tuple)):
+        return [_with_message_role(message) for message in messages]
+    if isinstance(messages, dict) and isinstance(messages.get("$writes"), list):
+        return {**messages, "$writes": [_messages_with_roles(write) for write in messages["$writes"]]}
+    return _with_message_role(messages)
+
+
+def with_message_roles(values: Any) -> Any:
+    """Expose the roles of LangGraph messages in HTTP state and run results."""
+    if not isinstance(values, dict) or "messages" not in values:
+        return values
+    messages = values["messages"]
+    converted = _messages_with_roles(messages)
+    if converted is messages:
+        return values
+    return {**values, "messages": converted}
 
 
 class LangGraphSerializer(Serializer):

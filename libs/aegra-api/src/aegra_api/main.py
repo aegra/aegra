@@ -68,6 +68,8 @@ OPENAPI_TAGS: list[dict[str, Any]] = [
 
 setup_logging()
 logger = structlog.getLogger(__name__)
+# Keep in sync with the `mcp` extra in pyproject.toml.
+_MCP_SDK_VERSIONS = SpecifierSet(">=1.30,<3,!=2.0.*,!=2.1.*,!=2.2.*")
 _MCP_INSTALL_HINT = "Install aegra-api[mcp] or aegra-cli[mcp] to enable /mcp."
 
 # Default CORS headers required for LangGraph SDK stream reconnection
@@ -481,7 +483,8 @@ def _mcp_enabled(http_config: HttpConfig | None) -> bool:
         sdk_version = version("mcp")
     except PackageNotFoundError:
         sdk_version = None
-    if sdk_version and sdk_version in SpecifierSet(">=1.30,<2"):
+    # A pre-release can lack APIs the adapter needs, and a failed adapter import stops the boot.
+    if sdk_version and _MCP_SDK_VERSIONS.contains(sdk_version, prereleases=False):
         return True
 
     if disabled is False:

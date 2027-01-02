@@ -548,7 +548,7 @@ async def test_redis_connect_failure_logs_url_without_credentials(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("sdk_version", [None, "1.29.0", "2.3.0"])
+@pytest.mark.parametrize("sdk_version", [None, "1.29.0", "2.0.0rc1", "2.2.0", "2.3.0rc1", "3.0.0"])
 def test_mcp_unavailable(monkeypatch: pytest.MonkeyPatch, sdk_version: str | None) -> None:
     def sdk_metadata(name: str) -> str:
         if sdk_version is None:
@@ -573,8 +573,9 @@ def test_mcp_disabled_skips_sdk_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.unit
-def test_mcp_installed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(main_module, "version", lambda name: "1.30.0")
+@pytest.mark.parametrize("sdk_version", ["1.30.0", "2.3.0", "2.4.1"])
+def test_mcp_installed_by_default(monkeypatch: pytest.MonkeyPatch, sdk_version: str) -> None:
+    monkeypatch.setattr(main_module, "version", lambda name: sdk_version)
     assert main_module._mcp_enabled(None)
     assert main_module._mcp_enabled({"disable_mcp": False})
 

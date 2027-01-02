@@ -4,6 +4,7 @@ import json
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
+from importlib.metadata import version
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -11,6 +12,7 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from langgraph_sdk import Auth
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from aegra_api.adapters.mcp_adapter import mount_mcp
 from aegra_api.core import auth_handlers
@@ -18,6 +20,14 @@ from aegra_api.core.route_merger import mcp_lifespan
 from aegra_api.models.assistants import Assistant
 from aegra_api.models.auth import User
 from aegra_api.services.assistant_service import AssistantService
+
+try:
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+except ImportError:
+    if not version("mcp").startswith("1."):
+        raise
 
 MCP_HEADERS: dict[str, str] = {
     "Content-Type": "application/json",
@@ -335,3 +345,38 @@ def test_tools_list_and_call_over_10000_same_named_assistants_return_quickly(
     assert call_resp.status_code == 200, call_resp.text
     assert _parse_mcp_response(call_resp)["error"]["code"] == -32602
     assert elapsed < 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(version("mcp").startswith("1."), reason="needs the MCP SDK 2.x client")
+@pytest.mark.parametrize(("mode", "protocol"), [("auto", "2026-07-28"), ("legacy", "2025-11-25")])
+async def test_sdk_v2_client_lists_and_calls_tools(monkeypatch: pytest.MonkeyPatch, mode: str, protocol: str) -> None:
+    """The stateless 2026-07-28 protocol and the older handshake both reach the caller's tools."""
+    calls: list[tuple[str, str]] = []
+
+    async def call_tool(user: User, tool_name: str, arguments: dict[str, Any] | None) -> CallToolResult:
+        calls.append(("call", user.identity))
+        return CallToolResult(content=[TextContent(type="text", text=f"{tool_name} {arguments}")])
+
+    async def list_tools(user: User, *, cursor: str | None) -> ListToolsResult:
+        calls.append(("list", user.identity))
+        return ListToolsResult(tools=[Tool(name="agent", inputSchema={"type": "object"})])
+
+    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._call_tool_for_user", call_tool)
+    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._list_tools_for_user", list_tools)
+    monkeypatch.setattr("aegra_api.adapters.mcp_adapter._authenticate_scope", AsyncMock(return_value=_auth_user()))
+
+    app = _make_mcp_app()
+    async with (
+        mcp_lifespan(app),
+        httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http_client,
+        Client(streamable_http_client("http://localhost/mcp", http_client=http_client), mode=mode) as client,
+    ):
+        tools = await client.list_tools()
+        result = await client.call_tool("agent", {"x": 1})
+        assert client.protocol_version == protocol
+
+    assert [tool.name for tool in tools.tools] == ["agent"]
+    assert result.content[0].text == "agent {'x': 1}"
+    # One listing, from the client: the SDK must not list again to serve the call.
+    assert calls == [("list", "alice"), ("call", "alice")]

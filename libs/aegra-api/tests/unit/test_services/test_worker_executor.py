@@ -261,6 +261,101 @@ class TestHeartbeatLoop:
         # Loop continued despite DB errors (2 iterations before cancel on 3rd sleep)
         assert session.execute.await_count == 2
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("redis_enabled", "interval", "expected"), [(True, 601, 300), (False, 601, 601), (True, 10, 10)]
+    )
+    async def test_heartbeat_interval_for_replay(self, redis_enabled: bool, interval: int, expected: int) -> None:
+        with (
+            patch(f"{MODULE}._get_session_maker"),
+            patch(f"{MODULE}.settings") as config,
+            patch(f"{MODULE}.asyncio.sleep", side_effect=asyncio.CancelledError) as sleep,
+        ):
+            config.redis.REDIS_BROKER_ENABLED = redis_enabled
+            config.worker.HEARTBEAT_INTERVAL_SECONDS = interval
+            config.worker.LEASE_DURATION_SECONDS = 1500
+            with pytest.raises(asyncio.CancelledError):
+                await _heartbeat_loop("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+        sleep.assert_awaited_once_with(expected)
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_refreshes_replay_ttl(self) -> None:
+        session = AsyncMock()
+        session.execute = AsyncMock()
+        session.commit = AsyncMock()
+        maker = _make_session_maker(session)
+
+        call_count = 0
+
+        async def counting_sleep(delay: float) -> None:
+            """Cancel after counting iterations."""
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise asyncio.CancelledError
+
+        with (
+            patch(f"{MODULE}._get_session_maker", return_value=maker),
+            patch(f"{MODULE}.settings") as mock_settings,
+            patch(f"{MODULE}.asyncio.sleep", side_effect=counting_sleep),
+            patch(f"{MODULE}.broker_manager.refresh_replay_ttl", new_callable=AsyncMock) as mock_refresh,
+        ):
+            mock_settings.worker.HEARTBEAT_INTERVAL_SECONDS = 1
+            mock_settings.worker.LEASE_DURATION_SECONDS = 30
+
+            with pytest.raises(asyncio.CancelledError):
+                await _heartbeat_loop("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+
+        mock_refresh.assert_awaited_once_with("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_propagates_unexpected_refresh_errors(self) -> None:
+        session = AsyncMock()
+        session.execute.return_value.rowcount = 1
+        with (
+            patch(f"{MODULE}._get_session_maker", return_value=_make_session_maker(session)),
+            patch(f"{MODULE}.asyncio.sleep", new_callable=AsyncMock),
+            patch(f"{MODULE}.broker_manager.refresh_replay_ttl", side_effect=TypeError("bad broker")),
+            pytest.raises(TypeError, match="bad broker"),
+        ):
+            await _heartbeat_loop("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_continues_when_refresh_replay_ttl_times_out(self) -> None:
+        session = AsyncMock()
+        session.execute = AsyncMock()
+        session.commit = AsyncMock()
+        maker = _make_session_maker(session)
+
+        call_count = 0
+
+        async def counting_sleep(delay: float) -> None:
+            """Cancel after counting iterations."""
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise asyncio.CancelledError
+
+        async def slow_refresh(run_id: str) -> None:
+            """Simulate a hanging refresh operation."""
+            await asyncio.Event().wait()
+
+        with (
+            patch(f"{MODULE}._get_session_maker", return_value=maker),
+            patch(f"{MODULE}.settings") as mock_settings,
+            patch(f"{MODULE}.asyncio.sleep", side_effect=counting_sleep),
+            patch(f"{MODULE}._HEARTBEAT_TTL_REFRESH_TIMEOUT_SECONDS", 0.01),
+            patch(f"{MODULE}.broker_manager.refresh_replay_ttl", side_effect=slow_refresh),
+        ):
+            mock_settings.worker.HEARTBEAT_INTERVAL_SECONDS = 1
+            mock_settings.worker.LEASE_DURATION_SECONDS = 30
+
+            with pytest.raises(asyncio.CancelledError):
+                await _heartbeat_loop("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "worker-0")
+
+        assert session.execute.await_count == 1
+        assert session.commit.await_count == 1
+
 
 # ------------------------------------------------------------------
 # _is_run_terminal

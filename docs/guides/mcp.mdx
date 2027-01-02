@@ -75,6 +75,8 @@ Client-facing MCP errors: HTTP 4xx from the auth/run path map to `INVALID_PARAMS
 
 Configure Aegra auth as usual (`auth.path` in `aegra.json`). MCP does not have a separate auth provider or `mcp.*` config block — pass the same credentials your REST clients use (for example an `Authorization` bearer header). Without an auth backend configured, `/mcp` follows the same open-access behavior as the rest of the Agent Protocol API.
 
+With `auth.assistant_access` set to `handler`, the tools include every assistant your `assistants.search` handler admits, other users' assistants included, and `tools/call` runs them with their stored `config` and `context`. See [sharing assistants](/guides/authentication#sharing-assistants).
+
 ## Disabling MCP
 
 ```json

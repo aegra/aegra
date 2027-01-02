@@ -4,12 +4,17 @@ Orchestrates trace generation and fan-out export to multiple targets.
 """
 
 import logging
+import os
 from typing import Any
 
 from openinference.instrumentation.langchain import LangChainInstrumentor
 from opentelemetry import trace
+from opentelemetry.sdk.environment_variables import (
+    OTEL_ATTRIBUTE_COUNT_LIMIT,
+    OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT,
+)
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, ConsoleSpanExporter
 
 from aegra_api.observability.base import ObservabilityProvider
@@ -24,6 +29,16 @@ from aegra_api.observability.targets import (
 from aegra_api.settings import settings
 
 logger = logging.getLogger(__name__)
+
+# OpenInference's own TracerProvider default: LLM spans carry attributes per message and per tool,
+# so the SDK default of 128 drops attributes of long or tool-heavy calls.
+_DEFAULT_SPAN_ATTRIBUTE_COUNT_LIMIT = 10_000
+
+
+def _span_limits() -> SpanLimits:
+    if os.getenv(OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, "").strip() or os.getenv(OTEL_ATTRIBUTE_COUNT_LIMIT, "").strip():
+        return SpanLimits()
+    return SpanLimits(max_span_attributes=_DEFAULT_SPAN_ATTRIBUTE_COUNT_LIMIT)
 
 
 class OpenTelemetryProvider(ObservabilityProvider):
@@ -103,6 +118,7 @@ class OpenTelemetryProvider(ObservabilityProvider):
         self._tracer_provider = TracerProvider(
             resource=resource,
             id_generator=RunIdAwareIdGenerator(),
+            span_limits=_span_limits(),
         )
         self._tracer_provider.add_span_processor(SpanEnrichmentProcessor())
         processors_count = 0

@@ -290,6 +290,7 @@ When enabled, a `/metrics` endpoint serves standard HTTP request metrics (reques
 | `OTEL_TARGETS` | `""` | Comma-separated list: `LANGFUSE`, `PHOENIX`, `GENERIC` |
 | `OTEL_CONSOLE_EXPORT` | `false` | Log traces to console |
 | `OTEL_TRACE_ID_FROM_RUN_ID` | `true` | Seed OTEL `trace_id` from `run_id` (auto-disabled for ratio samplers) |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` | `10000` | Maximum attributes per span; when it and `OTEL_ATTRIBUTE_COUNT_LIMIT` are both unset, Aegra uses 10,000 in place of OpenTelemetry's 128 |
 
 ### Langfuse
 

@@ -187,6 +187,9 @@ The main variables you'll need:
 | `OTEL_SERVICE_NAME` | Service name for traces (default: `aegra-backend`) |
 | `OTEL_CONSOLE_EXPORT` | Log traces to console (`true`/`false`) |
 | `OTEL_TRACE_ID_FROM_RUN_ID` | Seed `trace_id` from `run_id` (default `true`; auto-off with ratio samplers) |
+| `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` | Maximum attributes per span (default `10000`) |
+
+Aegra raises OpenTelemetry's default of 128 attributes per span to 10,000, the default OpenInference uses for its own tracer provider, because an LLM span carries attributes for every input message and bound tool, and past the limit the SDK drops attributes such as the token counts or the ones Aegra sets when the span starts; setting `OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT` or `OTEL_ATTRIBUTE_COUNT_LIMIT` replaces that default.
 
 Each provider has its own set of variables (endpoints, API keys). See the [environment variables reference](/reference/environment-variables) for the full list including all Langfuse, Phoenix, and generic OTLP variables.
 

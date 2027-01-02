@@ -212,14 +212,15 @@ def make_run_trace_context(
     graph_id: str,
     user_identity: str | None,
     *,
+    assistant_id: str | None = None,
     extra_metadata: dict[str, Any] | None = None,
 ) -> contextvars.Context:
     """Return an isolated context copy with trace context pre-set for a run.
 
     Creates a copy of the current context and populates it with both the
     per-request OTEL span attributes and the structlog context vars
-    (``run_id``, ``thread_id``, ``graph_id``, ``user_id``).  Pass the
-    returned context to ``asyncio.create_task(..., context=ctx)`` so the
+    (``run_id``, ``thread_id``, ``graph_id``, ``assistant_id``, ``user_id``).
+    Pass the returned context to ``asyncio.create_task(..., context=ctx)`` so the
     background task starts with the correct trace data and every log line
     it emits carries the run identifiers automatically — mirroring the
     worker path's ``_restore_trace_context``.
@@ -249,10 +250,11 @@ def make_run_trace_context(
     # ``user_id`` is only bound when present, matching the OTEL path above
     # (``set_trace_context`` guards on truthy ``user_id``) — anonymous runs
     # omit the key rather than logging ``user_id=None``.
-    structlog_bindings: dict[str, str] = {
+    structlog_bindings: dict[str, str | None] = {
         "run_id": run_id,
         "thread_id": thread_id,
         "graph_id": graph_id,
+        "assistant_id": assistant_id,
     }
     if user_identity is not None:
         structlog_bindings["user_id"] = user_identity

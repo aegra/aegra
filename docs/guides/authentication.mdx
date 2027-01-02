@@ -255,7 +255,7 @@ as their parent, so one rule covers a whole family of endpoints:
 
 | Handler | Also covers |
 |---------|-------------|
-| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, a `POST /threads/{id}/state` that only reads the state, `GET` a run, its `/join` and `/stream`, and a run started on an existing thread |
+| `@auth.on.threads.read` | `GET /threads/{id}`, `/state`, `/state/{checkpoint_id}`, `/history`, a `POST /threads/{id}/state` that only reads the state, `GET` a run, its `/join` and `/stream`, a run started on an existing thread, and a v2 `input.inject` on one |
 | `@auth.on.threads.update` | `PATCH /threads/{id}`, `POST /threads/{id}/state`, `PATCH` a run, `POST .../runs/{id}/cancel`, `POST /runs/cancel` |
 | `@auth.on.threads.delete` | `DELETE /threads/{id}`, `DELETE` a run |
 | `@auth.on.threads.create_run` | `POST /threads/{id}/runs`, `/runs/stream`, `/runs/wait`, `/threads/{id}/commands`, and the stateless `POST /runs`, `/runs/stream`, `/runs/wait` |
@@ -310,6 +310,15 @@ The v2 `run.start` and `input.respond` commands authorize the same way: the
 `config`, `context`) at the top level of `value`, not the command envelope, and
 any `config` or `context` it returns is applied to the run. A denied command
 returns a `permission_denied` error envelope.
+
+The v2 `input.inject` command starts no run, so its `threads.create_run` handler
+gets the command body (`id`, `method`, `params`) plus the `thread_id` from the URL
+as `value`. The handler's result shapes the message the run receives: a returned
+dict wins over an edited `value`, and its `params.message` fields merge over the
+client's message. A denied inject also returns a `permission_denied` error
+envelope, and no message is stored. On an existing thread the inject also checks
+`threads.read`, as starting a run there does: a thread that filter excludes
+returns a `no_such_run` error envelope, and no message is stored.
 
 Handlers may also inject data by mutating `value` in place. Setting
 `value["metadata"]["team_id"]` in an `@auth.on.threads.create` handler stores

@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from alembic.script import ScriptDirectory
 
 from aegra_api.core import migrations as migrations_mod
 from aegra_api.core.migrations import find_alembic_ini, get_alembic_config
@@ -327,3 +328,13 @@ class TestIsDatabaseUpToDate:
         from aegra_api.settings import settings
 
         assert passed_url == settings.db.database_url_sync
+
+
+class TestRevisionChain:
+    """Tests for the bundled revision files themselves."""
+
+    def test_revisions_have_a_single_head(self) -> None:
+        """Startup and ``aegra db upgrade`` upgrade to "head", which fails once two revisions share a parent."""
+        script = ScriptDirectory.from_config(get_alembic_config())
+
+        assert len(script.get_heads()) == 1
